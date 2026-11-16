@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+Collider Topology Diagnostics & GPU-Assisted Streaming Stability Self-Check
+for GPU XPBD Garment Solver (Blender 5.3+).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+
+from .binding import GpuXpbdStats
+
+
+@dataclass(frozen=True)
+class ColliderTopologyReport:
+    has_collider: bool
+    has_warning: bool
+    open_edges: int
+    nonmanifold_edges: int
+    max_edge_mm: float
+    cloth_avg_edge_mm: float
+    welded_verts: int
+    raw_verts: int
+    num_tris: int
+    summary: str
+
+
+@dataclass(frozen=True)
+class BakeStabilityReport:
+    passed: bool
+    max_edge_ratio: float
+    max_edge_frame: int
+    jitter_verts: int
+    total_verts: int
+    max_jitter_mm: float
+    summary: str
+
+
+def analyze_collider_topology(stats: GpuXpbdStats) -> ColliderTopologyReport:
+    """Inspect collider mesh quality (open holes, non-manifold edges, coarse triangles)."""
+    if stats.num_collider_tris <= 0 or stats.num_collider_verts <= 0:
+        return ColliderTopologyReport(
+            has_collider=False,
+            has_warning=False,
+            open_edges=0,
+            nonmanifold_edges=0,
+            max_edge_mm=0.0,
+            cloth_avg_edge_mm=stats.cloth_avg_edge * 1000.0,
+            welded_verts=0,
+            raw_verts=0,
+            num_tris=0,
+            summary="No active body collider",
+        )
+
+    open_e = int(stats.collider_open_edges)
+    nonman_e = int(stats.collider_nonmanifold_edges)
+    max_e = float(stats.collider_max_edge)
+    cloth_e = max(1e-5, float(stats.cloth_avg_edge))
+    coarse_ratio = max_e / cloth_e
+    is_coarse = coarse_ratio > 8.0
+
+    notes: list[str] = []
+    if open_e > 0:
+        notes.append(f"{open_e} open rim edges (rim-safe mode)")
+    if nonman_e > 0:
+        notes.append(f"{nonman_e} non-manifold/flipped edges")
+    if is_coarse:
+        notes.append(f"coarse tris (max {max_e * 1000.0:.0f}mm vs {cloth_e * 1000.0:.0f}mm cloth)")
+
+    has_warn = bool(notes)
+    if has_warn:
+        summary = "Collider Warning: " + "; ".join(notes)
+    else:
+        summary = (
+            f"Collider OK: Watertight manifold "
+            f"({stats.collider_welded_verts:,} verts, {stats.num_collider_tris:,} tris)"
+        )
+
+    return ColliderTopologyReport(
+        has_collider=True,
+        has_warning=has_warn,
+        open_edges=open_e,
+        nonmanifold_edges=nonman_e,
+        max_edge_mm=max_e * 1000.0,
+        cloth_avg_edge_mm=cloth_e * 1000.0,
+        welded_verts=int(stats.collider_welded_verts),
+        raw_verts=int(stats.num_collider_verts),
+        num_tris=int(stats.num_collider_tris),
+        summary=summary,
+    )
+
+
+def extract_unique_cloth_edges(
+    rest_positions: np.ndarray, triangles: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return unique undirected edge index pairs (E, 2) and non-zero rest lengths (E,)."""
+    tris = np.asarray(triangles, dtype=np.int64)
+    if tris.size == 0:
+        return np.zeros((0, 2), dtype=np.int32), np.zeros((0,), dtype=np.float32)
+
+    e01 = np.sort(tris[:, [0, 1]], axis=1)
+    e12 = np.sort(tris[:, [1, 2]], axis=1)
+    e20 = np.sort(tris[:, [2, 0]], axis=1)
+    all_edges = np.vstack([e01, e12, e20])
+
+    keys = (all_edges[:, 0] << 32) | all_edges[:, 1]
+    uniq_keys = np.unique(keys)
+    u = (uniq_keys >> 32).astype(np.int32)
+    v = (uniq_keys & 0xFFFFFFFF).astype(np.int32)
+
+    diff = rest_positions[u] - rest_positions[v]
+    lengths = np.linalg.norm(diff, axis=1).astype(np.float32)
+    valid = lengths > 1e-6
+    edges = np.stack([u[valid], v[valid]], axis=1)
+    return edges, lengths[valid]
+
+
+class StabilityMonitor:
+    """
+    Streaming stability analyzer run frame-by-frame during GPU cache baking.
+    Accepts GPU-reduced max edge stretch ratio in O(1) to eliminate per-frame O(E) CPU overhead,
+    while tracking persistent frame-to-frame reversal chatter in O(V).
+    """
+
+    def __init__(
+        self,
+        rest_world_pos: np.ndarray,
+        triangles: np.ndarray,
+        start_frame: int = 1,
+        stretch_warn_limit: float = 1.50,
+        jitter_threshold_mm: float = 2.0,
+        use_gpu_stretch: bool = False,
+    ) -> None:
+        self.num_verts = int(rest_world_pos.shape[0])
+        if use_gpu_stretch:
+            self.edges = np.zeros((0, 2), dtype=np.int32)
+            self.rest_lengths = np.zeros((0,), dtype=np.float32)
+        else:
+            self.edges, self.rest_lengths = extract_unique_cloth_edges(rest_world_pos, triangles)
+        self.start_frame = int(start_frame)
+        self.stretch_warn_limit = float(stretch_warn_limit)
+        self.jitter_threshold_m = float(jitter_threshold_mm) * 1e-3
+
+        self.max_edge_ratio: float = 1.0
+        self.max_edge_frame: int = int(start_frame)
+
+        self._prev_pos: Optional[np.ndarray] = None
+        self._prev_dx: Optional[np.ndarray] = None
+        self._prev_len: Optional[np.ndarray] = None
+        self._rev_streak = np.zeros(self.num_verts, dtype=np.int32)
+        self._sig_streak = np.zeros(self.num_verts, dtype=np.int32)
+        self._rev_counts = np.zeros(self.num_verts, dtype=np.int32)
+        self._vert_max_osc_m = np.zeros(self.num_verts, dtype=np.float32)
+        self._jitter_mask = np.zeros(self.num_verts, dtype=bool)
+
+    def update(
+        self,
+        frame: int,
+        world_pos: np.ndarray,
+        gpu_max_edge_ratio: Optional[float] = None,
+    ) -> None:
+        pos = np.asarray(world_pos, dtype=np.float32)
+
+        # 1. Edge stretch ratio check (O(1) via GPU atomicMax when available)
+        if gpu_max_edge_ratio is not None:
+            frame_max_ratio = float(gpu_max_edge_ratio)
+            if frame_max_ratio > self.max_edge_ratio:
+                self.max_edge_ratio = frame_max_ratio
+                self.max_edge_frame = int(frame)
+        elif self.edges.shape[0] > 0:
+            diff = pos[self.edges[:, 0]] - pos[self.edges[:, 1]]
+            cur_len = np.linalg.norm(diff, axis=1)
+            frame_max_ratio = float(np.max(cur_len / self.rest_lengths))
+            if frame_max_ratio > self.max_edge_ratio:
+                self.max_edge_ratio = frame_max_ratio
+                self.max_edge_frame = int(frame)
+
+        # 2. Persistent frame-to-frame reversal chatter check (A -> B -> A -> B)
+        if self._prev_pos is not None:
+            dx = pos - self._prev_pos
+            dlen = np.linalg.norm(dx, axis=1)
+
+            if self._prev_dx is not None and self._prev_len is not None:
+                dot = np.sum(self._prev_dx * dx, axis=1)
+                denom = self._prev_len * dlen
+                is_rev = (denom > 1e-10) & (dot < -0.35 * denom)
+                osc_amp = np.where(is_rev, np.minimum(self._prev_len, dlen), 0.0)
+
+                self._rev_streak = np.where(is_rev, self._rev_streak + 1, 0)
+                persistent_osc = self._rev_streak >= 3
+                self._vert_max_osc_m = np.maximum(
+                    self._vert_max_osc_m,
+                    np.where(persistent_osc, osc_amp, 0.0),
+                )
+
+                sig_rev = is_rev & (osc_amp > self.jitter_threshold_m)
+                self._sig_streak = np.where(sig_rev, self._sig_streak + 1, 0)
+                self._rev_counts += sig_rev.astype(np.int32)
+                sig_chatter = (self._sig_streak >= 3) | (self._rev_counts >= 5)
+                self._jitter_mask |= sig_chatter
+
+            self._prev_dx = dx
+            self._prev_len = dlen
+
+        self._prev_pos = pos.copy()
+
+    def finalize(self) -> BakeStabilityReport:
+        jitter_verts = int(np.sum(self._jitter_mask))
+        max_jitter_mm = float(np.max(self._vert_max_osc_m) * 1000.0) if self.num_verts > 0 else 0.0
+
+        vert_limit = max(5, int(0.01 * self.num_verts))
+        stretch_bad = self.max_edge_ratio > self.stretch_warn_limit
+        jitter_bad = (jitter_verts > vert_limit) or (max_jitter_mm > 10.0)
+        passed = not (stretch_bad or jitter_bad)
+
+        if passed:
+            summary = (
+                f"Stability PASS: max stretch {self.max_edge_ratio:.2f}x (F{self.max_edge_frame}), "
+                f"jitter verts {jitter_verts}/{self.num_verts} (max {max_jitter_mm:.2f} mm)"
+            )
+        else:
+            issues = []
+            if stretch_bad:
+                issues.append(
+                    f"max edge stretch {self.max_edge_ratio:.2f}x > {self.stretch_warn_limit:.2f}x at F{self.max_edge_frame}"
+                )
+            if jitter_bad:
+                issues.append(
+                    f"jittering verts {jitter_verts}/{self.num_verts} (max {max_jitter_mm:.1f} mm)"
+                )
+            summary = "Stability WARNING: " + "; ".join(issues)
+
+        return BakeStabilityReport(
+            passed=passed,
+            max_edge_ratio=self.max_edge_ratio,
+            max_edge_frame=self.max_edge_frame,
+            jitter_verts=jitter_verts,
+            total_verts=self.num_verts,
+            max_jitter_mm=max_jitter_mm,
+            summary=summary,
+        )

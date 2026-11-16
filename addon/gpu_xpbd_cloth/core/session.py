@@ -1,0 +1,563 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v1.6).
+Shared by both Timeline Cache Baking (synchronous & modal) and Real-Time Live Drape:
+  - Canonical order-independent multi-garment discovery & per-garment GPU material configs
+  - Native C++ per-garment UV-seam welding (eliminates duplicate Python KDTree welding)
+  - Automatic unparented-Armature transform sync & missing vertex-group diagnostics
+  - GPU-reduced peak stretch telemetry feeding O(V) StabilityMonitor
+"""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+import weakref
+
+import bpy
+import numpy as np
+
+from .binding import GpuClothSolver, GpuXpbdGarmentConfig, GpuXpbdParams
+from .diagnostics import BakeStabilityReport, StabilityMonitor, analyze_collider_topology
+from .extractor import (
+    ClothMeshData,
+    ColliderSet,
+    build_collider_set,
+    extract_cloth_topology,
+    gather_collider_objects,
+    is_rna_alive,
+    sample_cloth_skinned_world_positions,
+    suspend_post_cloth_state,
+    update_collider_world_verts,
+    world_to_local_points,
+)
+from .pc2_io import (
+    CACHE_MODIFIER_NAME,
+    LIVE_SHAPEKEY_NAME,
+    POST_CLOTH_MODIFIER_TYPES,
+    Pc2StreamWriter,
+    default_cache_path_for_object,
+    ensure_mesh_cache_modifier,
+)
+
+
+def scene_fps(scene: bpy.types.Scene) -> float:
+    base = float(scene.render.fps_base) if scene.render.fps_base > 0 else 1.0
+    return float(scene.render.fps) / base
+
+
+def resolve_pc2_path(obj: bpy.types.Object) -> Path:
+    cfg = obj.gpuxpbd
+    if cfg.custom_cache_path.strip():
+        p = Path(bpy.path.abspath(cfg.custom_cache_path.strip()))
+        if p.suffix.lower() != ".pc2":
+            p = p.with_suffix(".pc2")
+        return p
+    return default_cache_path_for_object(obj)
+
+
+def discover_coupled_garments(
+    scene: bpy.types.Scene,
+    primary_obj: bpy.types.Object,
+) -> List[bpy.types.Object]:
+    """
+    Deterministically discovers all coupled Cloth Garment objects in canonical `(name, ptr)` order.
+    Guarantees 100% bit-identical co-simulation regardless of which garment is active when starting Bake/Live.
+    """
+    if not primary_obj.gpuxpbd.collide_other_garments:
+        return [primary_obj]
+
+    cands: List[bpy.types.Object] = []
+    seen = set()
+    for ob in [primary_obj] + list(scene.objects):
+        if (
+            ob is not None
+            and ob.type == "MESH"
+            and (ob == primary_obj or not ob.hide_get())
+            and getattr(ob, "gpuxpbd", None) is not None
+            and ob.gpuxpbd.role == "CLOTH"
+            and ob.gpuxpbd.collide_other_garments
+            and ob.as_pointer() not in seen
+        ):
+            seen.add(ob.as_pointer())
+            cands.append(ob)
+
+    cands.sort(key=lambda o: (o.name, o.as_pointer()))
+    return cands
+
+
+@dataclass
+class BakeFinalizeSummary:
+    total_frames: int
+    avg_step_ms: float
+    primary_stability: BakeStabilityReport
+    has_any_warning: bool
+    warning_summary: str
+    primary_pc2_path: Path
+    num_garments: int
+
+
+_ACTIVE_SESSIONS: "weakref.WeakSet[SimulationSession]" = weakref.WeakSet()
+
+
+def close_all_active_sessions() -> int:
+    """Safely closes any active Bake / Live Drape GPU sessions (invoked on .blend load_pre & addon unregister)."""
+    closed = 0
+    for sess in list(_ACTIVE_SESSIONS):
+        try:
+            sess.close()
+            closed += 1
+        except Exception:
+            pass
+    _ACTIVE_SESSIONS.clear()
+    return closed
+
+
+class SimulationSession:
+    """Lifecycle-managed multi-garment GPU XPBD session used by both Bake and Live Drape."""
+
+    def __init__(
+        self,
+        context: bpy.types.Context,
+        primary_obj: bpy.types.Object,
+        for_bake: bool,
+        f_start: int = 1,
+    ) -> None:
+        self.scene = context.scene
+        self.primary_obj = primary_obj
+        self.for_bake = for_bake
+        self.f_start = int(f_start)
+        self.fps = max(1.0, scene_fps(self.scene))
+
+        self.garment_objs: List[bpy.types.Object] = discover_coupled_garments(self.scene, primary_obj)
+        self.primary_idx: int = self.garment_objs.index(primary_obj)
+        self.num_garments: int = len(self.garment_objs)
+        self.pc2_paths: List[Path] = [resolve_pc2_path(g) for g in self.garment_objs]
+
+        self._stack = ExitStack()
+        self.solver: Optional[GpuClothSolver] = None
+        self.cloth_datas: List[ClothMeshData] = []
+        self.render_slices: List[Tuple[int, int]] = []
+        self.orig_mws: List = []
+        self.auto_arms: List[Optional[bpy.types.Object]] = []
+        self.arm_start_mws: List[Optional[np.ndarray]] = []
+        self.arm_moved_flags: List[bool] = []
+        self.coll_set: Optional[ColliderSet] = None
+        self.coll_buf: Optional[np.ndarray] = None
+        self.pin_buf: Optional[np.ndarray] = None
+        self.local_out_bufs: List[np.ndarray] = []
+        self._cloth_scratch_1d: Optional[np.ndarray] = None
+        self._coll_scratch_1d: Optional[np.ndarray] = None
+        self.monitors: List[StabilityMonitor] = []
+        self.writers: List[Pc2StreamWriter] = []
+        self.step_times: List[float] = []
+        self._closed = False
+
+    def are_objects_valid(self, scene: Optional[bpy.types.Scene] = None) -> bool:
+        """Returns False if Undo, deletion, or .blend reload invalidated any participating StructRNA handle."""
+        sc = scene if scene is not None else self.scene
+        if not is_rna_alive(sc):
+            return False
+        try:
+            for g in self.garment_objs:
+                if not is_rna_alive(g) or sc.objects.get(g.name) != g:
+                    return False
+            for a in self.auto_arms:
+                if a is not None and not is_rna_alive(a):
+                    return False
+            if self.coll_set is not None:
+                for co in self.coll_set.objects:
+                    if not is_rna_alive(co):
+                        return False
+            return True
+        except ReferenceError:
+            return False
+
+    def open(self, context: bpy.types.Context) -> "SimulationSession":
+        _ACTIVE_SESSIONS.add(self)
+        try:
+            if self.for_bake:
+                self.scene.frame_set(self.f_start)
+                context.view_layer.update()
+
+            self.orig_mws = [g.matrix_world.copy() for g in self.garment_objs]
+            self.arm_moved_flags = [False] * self.num_garments
+
+            init_stack = self._stack if self.for_bake else ExitStack()
+            with ExitStack() as temp_live_stack:
+                target_stack = init_stack if self.for_bake else temp_live_stack
+                self.auto_arms = [
+                    target_stack.enter_context(
+                        suspend_post_cloth_state(g, mute_armature=False, auto_parent_armature=self.for_bake)
+                    )
+                    for g in self.garment_objs
+                ]
+                depsgraph = context.evaluated_depsgraph_get()
+                self.arm_start_mws = [
+                    np.asarray(a.evaluated_get(depsgraph).matrix_world, dtype=np.float32).copy()
+                    if a is not None
+                    else None
+                    for a in self.auto_arms
+                ]
+
+                self.cloth_datas = [
+                    extract_cloth_topology(
+                        g,
+                        depsgraph,
+                        pin_group_name=g.gpuxpbd.pin_group,
+                        invert_pin=g.gpuxpbd.invert_pin,
+                        enable_sewing=g.gpuxpbd.enable_sewing,
+                    )
+                    for g in self.garment_objs
+                ]
+
+                garment_ptrs = {g.as_pointer() for g in self.garment_objs}
+                coll_seen = set()
+                coll_objs: List[bpy.types.Object] = []
+                for g in self.garment_objs:
+                    if g.gpuxpbd.enable_body_collision:
+                        for co in gather_collider_objects(self.scene, g):
+                            if co.as_pointer() not in garment_ptrs and co.as_pointer() not in coll_seen:
+                                coll_seen.add(co.as_pointer())
+                                coll_objs.append(co)
+                coll_objs.sort(key=lambda o: (o.name, o.as_pointer()))
+                self.coll_set = build_collider_set(coll_objs, depsgraph)
+
+            # Build combined render-mesh buffers with explicit per-vertex garment_ids
+            rest_chunks: List[np.ndarray] = []
+            tri_chunks: List[np.ndarray] = []
+            sew_chunks: List[np.ndarray] = []
+            pin_chunks: List[np.ndarray] = []
+            gid_chunks: List[np.ndarray] = []
+            densities: List[float] = []
+            weld_tols: List[float] = []
+            self.render_slices = []
+
+            v_off = 0
+            for gi, (g, cd) in enumerate(zip(self.garment_objs, self.cloth_datas)):
+                nv = cd.rest_world_pos.shape[0]
+                rest_chunks.append(cd.rest_world_pos)
+                tri_chunks.append(cd.triangles + v_off)
+                if cd.sewing_edges.shape[0] > 0:
+                    sew_chunks.append(cd.sewing_edges + v_off)
+                pin_chunks.append(cd.pin_weights)
+                gid_chunks.append(np.full(nv, gi, dtype=np.int32))
+                densities.append(float(g.gpuxpbd.fabric_density))
+                weld_tols.append(float(g.gpuxpbd.weld_distance) if g.gpuxpbd.weld_uv_seams else 0.0)
+                self.render_slices.append((v_off, v_off + nv))
+                v_off += nv
+
+            comb_rest = np.ascontiguousarray(np.vstack(rest_chunks), dtype=np.float32)
+            comb_tris = np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32)
+            comb_sew = (
+                np.ascontiguousarray(np.vstack(sew_chunks), dtype=np.int32)
+                if sew_chunks
+                else np.empty((0, 2), dtype=np.int32)
+            )
+            comb_pin = np.ascontiguousarray(np.concatenate(pin_chunks), dtype=np.float32)
+            comb_gids = np.ascontiguousarray(np.concatenate(gid_chunks), dtype=np.int32)
+
+            def _concat_vmap(attr: str) -> Optional[np.ndarray]:
+                if not any(getattr(cd, attr) is not None for cd in self.cloth_datas):
+                    return None
+                out = np.ones(v_off, dtype=np.float32)
+                for (r0, r1), cd in zip(self.render_slices, self.cloth_datas):
+                    arr = getattr(cd, attr)
+                    if arr is not None:
+                        out[r0:r1] = arr
+                return out
+
+            self.solver = self._stack.enter_context(
+                GpuClothSolver(
+                    rest_positions=comb_rest,
+                    triangles=comb_tris,
+                    sewing_edges=comb_sew,
+                    pin_weights=comb_pin,
+                    collider_verts=self.coll_set.world_verts,
+                    collider_tris=self.coll_set.triangles,
+                    stretch_compliance_mult=_concat_vmap("stretch_comp_mult"),
+                    bend_compliance_mult=_concat_vmap("bend_comp_mult"),
+                    thickness_mult=_concat_vmap("thickness_mult"),
+                    friction_mult=_concat_vmap("friction_mult"),
+                    garment_ids=comb_gids,
+                    garment_densities=densities,
+                    garment_weld_tols=weld_tols,
+                    backend=self.scene.gpuxpbd.compute_backend,
+                )
+            )
+
+            self.pin_buf = comb_rest.copy()
+            self.coll_buf = (
+                self.coll_set.world_verts.copy() if self.coll_set.world_verts.size > 0 else None
+            )
+            max_gv = max((cd.base_local_pos.shape[0] for cd in self.cloth_datas), default=0)
+            self._cloth_scratch_1d = np.empty(max_gv * 3, dtype=np.float32) if max_gv > 0 else None
+            self.local_out_bufs = [
+                np.empty((cd.base_local_pos.shape[0], 3), dtype=np.float32) for cd in self.cloth_datas
+            ]
+            max_cv = max(self.coll_set.vert_counts, default=0) if self.coll_set else 0
+            self._coll_scratch_1d = np.empty(max_cv * 3, dtype=np.float32) if max_cv > 0 else None
+            self.sync_parameters()
+
+            if self.for_bake:
+                self._run_preroll(comb_rest)
+                self.monitors = [
+                    StabilityMonitor(
+                        rest_world_pos=cd.rest_world_pos,
+                        triangles=cd.triangles,
+                        start_frame=self.f_start,
+                        stretch_warn_limit=g.gpuxpbd.stretch_warn_limit,
+                        jitter_threshold_mm=g.gpuxpbd.jitter_warn_mm,
+                        use_gpu_stretch=True,
+                    )
+                    for g, cd in zip(self.garment_objs, self.cloth_datas)
+                ]
+                self.writers = [
+                    self._stack.enter_context(
+                        Pc2StreamWriter(p_path, cd.base_local_pos.shape[0], self.f_start, 1.0)
+                    )
+                    for p_path, cd in zip(self.pc2_paths, self.cloth_datas)
+                ]
+
+            return self
+        except Exception:
+            self.close()
+            raise
+
+    def sync_parameters(self, preroll_step: Optional[Tuple[int, int]] = None) -> None:
+        assert self.solver is not None
+        self.fps = max(1.0, scene_fps(self.scene))
+
+        # Global substep / iteration schedule
+        g_params = self.garment_objs[0].gpuxpbd.to_c_params(self.fps)
+        g_params.substeps = max(g.gpuxpbd.substeps for g in self.garment_objs)
+        g_params.constraint_iters = max(g.gpuxpbd.constraint_iters for g in self.garment_objs)
+        g_params.self_collision_interval = min(g.gpuxpbd.self_collision_interval for g in self.garment_objs)
+        g_params.frame_dt = 1.0 / max(1.0, self.fps)
+        self.solver.set_params(g_params)
+
+        # Exact per-garment physical material & collision configs
+        g_cfgs: List[GpuXpbdGarmentConfig] = []
+        for g in self.garment_objs:
+            sew_override = None
+            if preroll_step is not None and g.gpuxpbd.enable_sewing and g.gpuxpbd.pre_roll_frames > 1:
+                pr_idx, pr_total = preroll_step
+                prog = min(1.0, float(pr_idx + 1) / float(max(1, g.gpuxpbd.pre_roll_frames)))
+                sew_override = (1.0 - prog) + prog * g.gpuxpbd.sew_rest_scale
+            g_cfgs.append(g.gpuxpbd.to_garment_config(sew_scale_override=sew_override))
+        self.solver.set_garment_configs(g_cfgs)
+
+    def _run_preroll(self, comb_rest: np.ndarray) -> None:
+        assert self.solver is not None
+        pre_roll = max(g.gpuxpbd.pre_roll_frames for g in self.garment_objs)
+        if pre_roll <= 0:
+            return
+        any_sew_ramp = any(
+            g.gpuxpbd.enable_sewing and g.gpuxpbd.pre_roll_frames > 1 for g in self.garment_objs
+        )
+        for pr in range(pre_roll):
+            if any_sew_ramp:
+                self.sync_parameters(preroll_step=(pr, pre_roll))
+            self.solver.step_frame(comb_rest, self.coll_buf)
+        if any_sew_ramp:
+            self.sync_parameters(preroll_step=None)
+
+    def format_missing_groups_warning(self, gi: int) -> str:
+        missing = self.cloth_datas[gi].missing_vertex_groups
+        if not missing:
+            return ""
+        items = ", ".join(f"{slot}='{name}'" for slot, name in missing)
+        return f"Missing vertex group(s): {items} (ignored)"
+
+    def collect_all_missing_group_warnings(self) -> List[str]:
+        msgs: List[str] = []
+        for gi, g in enumerate(self.garment_objs):
+            w = self.format_missing_groups_warning(gi)
+            if w:
+                msgs.append(f"{g.name}: {w}")
+        return msgs
+
+    def step_bake_frame(self, context: bpy.types.Context, frame: int) -> None:
+        assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
+        self.scene.frame_set(frame)
+        depsgraph = context.evaluated_depsgraph_get()
+
+        for gi, (auto_arm, arm_mw0) in enumerate(zip(self.auto_arms, self.arm_start_mws)):
+            if auto_arm is not None and arm_mw0 is not None and not self.arm_moved_flags[gi]:
+                cur_mw = np.asarray(auto_arm.evaluated_get(depsgraph).matrix_world, dtype=np.float32)
+                if float(np.max(np.abs(cur_mw - arm_mw0))) > 1e-4:
+                    self.arm_moved_flags[gi] = True
+
+        for (r0, r1), g, cd in zip(self.render_slices, self.garment_objs, self.cloth_datas):
+            sample_cloth_skinned_world_positions(
+                g,
+                depsgraph,
+                cd.base_local_pos,
+                cd.has_pre_deformers,
+                out=self.pin_buf[r0:r1],
+                scratch_1d=self._cloth_scratch_1d,
+            )
+
+        if self.coll_set.objects:
+            self.coll_buf = update_collider_world_verts(
+                self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
+            )
+
+        sim_out = self.solver.step_frame(self.pin_buf, self.coll_buf)
+        gpu_stretches = self.solver.get_garment_max_stretch()
+        st = self.solver.get_stats()
+        self.step_times.append(st.last_step_ms)
+
+        for gi, ((r0, r1), mon, wr, omw, lbuf) in enumerate(
+            zip(self.render_slices, self.monitors, self.writers, self.orig_mws, self.local_out_bufs)
+        ):
+            g_world = sim_out[r0:r1]
+            mon.update(frame, g_world, gpu_max_edge_ratio=float(gpu_stretches[gi]))
+            wr.append_frame(world_to_local_points(g_world, omw, out=lbuf))
+
+    def step_live_frame(self, context: bpy.types.Context) -> Tuple[np.ndarray, float]:
+        """Advances 1 interactive frame across all coupled garments, supporting posed Armatures."""
+        assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
+        self.sync_parameters()
+
+        any_deform = any(cd.has_pre_deformers for cd in self.cloth_datas)
+        if any_deform:
+            with ExitStack() as sample_stack:
+                for g, cd in zip(self.garment_objs, self.cloth_datas):
+                    if cd.has_pre_deformers:
+                        # Temporarily unmute ARMATURE & mute post-cloth modifiers + live shapekey to sample posed pins
+                        for m in g.modifiers:
+                            if m.type == "ARMATURE":
+                                m.show_viewport = True
+                        sample_stack.enter_context(
+                            suspend_post_cloth_state(g, mute_armature=False, auto_parent_armature=True)
+                        )
+                depsgraph = context.evaluated_depsgraph_get()
+                for (r0, r1), g, cd in zip(self.render_slices, self.garment_objs, self.cloth_datas):
+                    sample_cloth_skinned_world_positions(
+                        g,
+                        depsgraph,
+                        cd.base_local_pos,
+                        cd.has_pre_deformers,
+                        out=self.pin_buf[r0:r1],
+                        scratch_1d=self._cloth_scratch_1d,
+                    )
+                if self.coll_set.objects:
+                    self.coll_buf = update_collider_world_verts(
+                        self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
+                    )
+            # Re-mute ARMATURE on cloth garments so live shape key isn't double-transformed
+            for g, cd in zip(self.garment_objs, self.cloth_datas):
+                if cd.has_pre_deformers:
+                    for m in g.modifiers:
+                        if m.type == "ARMATURE":
+                            m.show_viewport = False
+        else:
+            depsgraph = context.evaluated_depsgraph_get()
+            for (r0, r1), g, cd in zip(self.render_slices, self.garment_objs, self.cloth_datas):
+                sample_cloth_skinned_world_positions(
+                    g,
+                    depsgraph,
+                    cd.base_local_pos,
+                    False,
+                    out=self.pin_buf[r0:r1],
+                    scratch_1d=self._cloth_scratch_1d,
+                )
+            if self.coll_set.objects:
+                self.coll_buf = update_collider_world_verts(
+                    self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
+                )
+
+        sim_out = self.solver.step_frame(self.pin_buf, self.coll_buf)
+        st = self.solver.get_stats()
+        return sim_out, st.last_step_ms
+
+    def finalize_bake(self, baked_frames: int) -> BakeFinalizeSummary:
+        assert self.solver is not None
+        final_stats = self.solver.get_stats()
+        coll_rep = analyze_collider_topology(final_stats)
+        avg_step_ms = float(np.mean(self.step_times)) if self.step_times else final_stats.last_step_ms
+        stab_reps = [m.finalize() for m in self.monitors]
+
+        any_warn = False
+        for gi, (g, srep, (r0, r1)) in enumerate(
+            zip(self.garment_objs, stab_reps, self.render_slices)
+        ):
+            gcfg = g.gpuxpbd
+            notes: List[str] = []
+            missing_note = self.format_missing_groups_warning(gi)
+            if missing_note:
+                notes.append(missing_note)
+            if coll_rep.has_collider and coll_rep.summary:
+                notes.append(coll_rep.summary)
+            if self.num_garments > 1:
+                others = [o.name for o in self.garment_objs if o != g]
+                notes.append(f"Co-simulated with {', '.join(others)}")
+            if self.arm_moved_flags[gi]:
+                notes.append("Auto-synced unparented Armature object transform (tip: parent cloth to Armature)")
+
+            has_g_warn = bool(missing_note) or coll_rep.has_warning or self.arm_moved_flags[gi]
+            if has_g_warn:
+                any_warn = True
+
+            gcfg.stat_sim_verts = (
+                final_stats.num_sim_verts if self.num_garments == 1 else (r1 - r0)
+            )
+            gcfg.stat_constraints = (
+                final_stats.num_stretch_constraints
+                + final_stats.num_bend_constraints
+                + final_stats.num_sew_constraints
+            )
+            gcfg.stat_colors = final_stats.num_stretch_colors
+            gcfg.stat_last_ms = avg_step_ms
+            gcfg.stat_baked_frames = baked_frames
+
+            gcfg.stat_max_stretch = srep.max_edge_ratio
+            gcfg.stat_max_stretch_frame = srep.max_edge_frame
+            gcfg.stat_jitter_verts = srep.jitter_verts
+            gcfg.stat_max_jitter_mm = srep.max_jitter_mm
+            gcfg.stat_stability_passed = srep.passed
+            gcfg.stat_stability_summary = srep.summary
+            gcfg.stat_collider_warning = has_g_warn
+            gcfg.stat_collider_summary = " | ".join(notes)
+
+        # Close solver & flush .pc2 files + restore suspended modifier/parent state BEFORE binding MeshCache
+        self.close()
+
+        for g, p_path in zip(self.garment_objs, self.pc2_paths):
+            if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
+                g.data.shape_keys.key_blocks[LIVE_SHAPEKEY_NAME].mute = True
+            ensure_mesh_cache_modifier(g, p_path, self.f_start)
+
+        p_idx = self.primary_idx
+        p_cfg = self.garment_objs[p_idx].gpuxpbd
+        return BakeFinalizeSummary(
+            total_frames=baked_frames,
+            avg_step_ms=avg_step_ms,
+            primary_stability=stab_reps[p_idx],
+            has_any_warning=any_warn or p_cfg.stat_collider_warning,
+            warning_summary=p_cfg.stat_collider_summary,
+            primary_pc2_path=self.pc2_paths[p_idx],
+            num_garments=self.num_garments,
+        )
+
+    def close(self) -> None:
+        _ACTIVE_SESSIONS.discard(self)
+        if not self._closed:
+            self._closed = True
+            try:
+                self._stack.close()
+            finally:
+                if self.solver is not None:
+                    self.solver.close()
+                    self.solver = None
+                self.auto_arms = []
+                self.coll_set = None
+
+    def __enter__(self) -> "SimulationSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v1.6).
+"""
+
+from __future__ import annotations
+
+import bpy
+from bpy.props import (
+    BoolProperty,
+    EnumProperty,
+    FloatProperty,
+    FloatVectorProperty,
+    IntProperty,
+    PointerProperty,
+    StringProperty,
+)
+
+from .core.binding import GpuXpbdGarmentConfig, GpuXpbdParams
+from .core.mac_adapter import backend_enum_items
+from .presets import FABRIC_PRESETS, PRESET_ENUM_ITEMS
+
+
+def _on_preset_changed(self, _context) -> None:
+    preset = FABRIC_PRESETS.get(self.fabric_preset)
+    if not preset:
+        return
+    self.fabric_density = preset["fabric_density"]
+    self.stretch_compliance = preset["stretch_compliance"]
+    self.bend_compliance = preset["bend_compliance"]
+    self.damping = preset["damping"]
+    self.cloth_thickness = preset["cloth_thickness"]
+    self.body_friction = preset["body_friction"]
+    self.self_friction = preset["self_friction"]
+    self.shrink_factor = preset["shrink_factor"]
+    self.tether_max_scale = preset["tether_max_scale"]
+    self.air_drag = preset["air_drag"]
+    self.air_lift = preset["air_lift"]
+
+
+class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
+    role: EnumProperty(
+        name="Physics Role",
+        description="Assign this mesh as a GPU simulated garment or collision obstacle",
+        items=[
+            ("NONE", "None", "Not participating in GPU XPBD cloth simulation"),
+            ("CLOTH", "Cloth Garment", "Simulated on GPU via XPBD solver (CUDA / Vulkan)"),
+            ("COLLIDER", "Collision Obstacle", "Deforming/animated body or obstacle mesh"),
+        ],
+        default="NONE",
+    )
+
+    collider_enabled: BoolProperty(
+        name="Enabled",
+        description="Include this obstacle in scene-wide garment collision",
+        default=True,
+    )
+
+    fabric_preset: EnumProperty(
+        name="Fabric Preset",
+        description="Select a calibrated garment material preset",
+        items=PRESET_ENUM_ITEMS,
+        default="COTTON",
+        update=_on_preset_changed,
+    )
+
+    # Solver Quality & Substeps
+    substeps: IntProperty(
+        name="Substeps",
+        description="GPU simulation substeps per frame (Small-Steps XPBD: higher = stiffer & safer fast motion)",
+        default=16,
+        min=1,
+        max=128,
+    )
+    constraint_iters: IntProperty(
+        name="Constraint Iters",
+        description="Graph-colored Gauss-Seidel iterations per substep",
+        default=3,
+        min=1,
+        max=32,
+    )
+    sor_omega: FloatProperty(
+        name="SOR Relaxation",
+        description="Successive Over-Relaxation factor for parallel Gauss-Seidel stretch solver",
+        default=1.05,
+        min=0.5,
+        max=1.35,
+    )
+    pre_roll_frames: IntProperty(
+        name="Pre-Roll Frames",
+        description="Drape & sew settle steps on start frame before timeline bake begins (0 = start directly from rest pose)",
+        default=0,
+        min=0,
+        max=300,
+    )
+
+    # Garment Topology & Pinning
+    weld_uv_seams: BoolProperty(
+        name="Weld Split UV Seams",
+        description="Automatically weld colocated split UV-seam vertices in physics while preserving render UVs",
+        default=True,
+    )
+    weld_distance: FloatProperty(
+        name="Weld Tolerance",
+        description="Distance threshold (meters) for merging split seam vertices",
+        default=0.0002,
+        min=0.0,
+        max=0.01,
+        precision=5,
+        subtype="DISTANCE",
+    )
+    pin_group: StringProperty(
+        name="Pin Group",
+        description="Vertex group controlling pinned/skinned attachment (1.0 = locked to rig/body, 0.0 = free cloth)",
+        default="",
+    )
+    invert_pin: BoolProperty(
+        name="Invert Pin",
+        description="Invert vertex group weights (only active when a valid Pin Group is selected)",
+        default=False,
+    )
+    hard_pin_mode: BoolProperty(
+        name="Kinematic Full Pins",
+        description="Vertices with weight >= 0.999 strictly follow animated skinning without lag",
+        default=True,
+    )
+    pin_compliance: FloatProperty(
+        name="Soft Pin Compliance",
+        description="Compliance for partially-weighted (0 < w < 1) transition vertices",
+        default=1e-5,
+        min=0.0,
+        max=1.0,
+        precision=6,
+    )
+
+    # Per-Vertex Weight Maps (Stiffness, Thickness, Friction)
+    stretch_stiffness_group: StringProperty(
+        name="Stretch Stiffness Group",
+        description="Vertex group scaling structural stretch stiffness (weight 0 = base preset, weight 1 = scaled by Stretch Stiffness Scale)",
+        default="",
+    )
+    invert_stretch_stiffness: BoolProperty(
+        name="Invert Stretch Group",
+        description="Invert stretch stiffness vertex group weights",
+        default=False,
+    )
+    stretch_stiffness_scale: FloatProperty(
+        name="Stretch Stiffness Scale",
+        description="Stretch stiffness multiplier at weight = 1.0 (> 1 = stiffer/less elastic, < 1 = softer/more stretchy)",
+        default=10.0,
+        min=0.01,
+        max=1000.0,
+    )
+
+    bend_stiffness_group: StringProperty(
+        name="Bend Stiffness Group",
+        description="Vertex group scaling dihedral bending stiffness (e.g. stiff collars, cuffs, belts at weight = 1.0)",
+        default="",
+    )
+    invert_bend_stiffness: BoolProperty(
+        name="Invert Bend Group",
+        description="Invert bending stiffness vertex group weights",
+        default=False,
+    )
+    bend_stiffness_scale: FloatProperty(
+        name="Bend Stiffness Scale",
+        description="Bending stiffness multiplier at weight = 1.0 (> 1 = crisp structured folds, < 1 = softer drape)",
+        default=20.0,
+        min=0.01,
+        max=1000.0,
+    )
+
+    thickness_group: StringProperty(
+        name="Thickness Group",
+        description="Vertex group scaling cloth collision half-thickness (weight 0 = base Cloth Half-Thickness, weight 1 = scaled by Thickness Scale)",
+        default="",
+    )
+    invert_thickness: BoolProperty(
+        name="Invert Thickness Group",
+        description="Invert thickness vertex group weights",
+        default=False,
+    )
+    thickness_scale: FloatProperty(
+        name="Thickness Scale",
+        description="Cloth half-thickness multiplier at weight = 1.0 (> 1 = padded collar/hem, < 1 = thin sheer border)",
+        default=2.0,
+        min=0.1,
+        max=10.0,
+    )
+
+    friction_group: StringProperty(
+        name="Friction Group",
+        description="Vertex group scaling body, garment, and ground friction (weight 0 = base friction, weight 1 = scaled by Friction Scale)",
+        default="",
+    )
+    invert_friction: BoolProperty(
+        name="Invert Friction Group",
+        description="Invert friction vertex group weights",
+        default=False,
+    )
+    friction_scale: FloatProperty(
+        name="Friction Scale",
+        description="Friction multiplier at weight = 1.0 (0.0 = slippery zero-friction lining, > 1.0 = anti-slip belt/shoulder)",
+        default=2.0,
+        min=0.0,
+        max=10.0,
+    )
+
+    # Material & Garment Shaping
+    fabric_density: FloatProperty(
+        name="Area Density (kg/m²)",
+        description="Physical mass per square meter of fabric",
+        default=0.18,
+        min=0.01,
+        max=5.0,
+    )
+    stretch_compliance: FloatProperty(
+        name="Stretch Compliance",
+        description="XPBD inverse stretch stiffness (0 = inextensible, 0.01..1.0 = elastic stretch)",
+        default=5e-6,
+        min=0.0,
+        soft_max=1.0,
+        max=50.0,
+        precision=7,
+    )
+    bend_compliance: FloatProperty(
+        name="Bend Compliance",
+        description="XPBD out-of-plane dihedral bending compliance (lower preserves crisp pleats & structured folds)",
+        default=0.04,
+        min=0.0,
+        soft_max=10.0,
+        max=1000.0,
+        precision=5,
+    )
+    shrink_factor: FloatProperty(
+        name="Shrink / Swell",
+        description="Rest edge length multiplier (< 1.0 gathers/tightens garment fit, > 1.0 loosens)",
+        default=1.0,
+        min=0.5,
+        max=1.5,
+    )
+
+    # Pattern Sewing
+    enable_sewing: BoolProperty(
+        name="Pattern Sewing Springs",
+        description="Pull loose mesh edges (0-face sewing lines) closed to stitch flat garment panels",
+        default=True,
+    )
+    sew_compliance: FloatProperty(
+        name="Sewing Compliance",
+        description="Inverse stiffness of loose sewing springs",
+        default=1e-5,
+        min=0.0,
+        max=1.0,
+        precision=6,
+    )
+    sew_rest_scale: FloatProperty(
+        name="Seam Gap Scale",
+        description="Target fraction of initial sewing edge length (0.0 stitches panels flush together)",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+    )
+
+    # Long-Range Attachment (LRA)
+    enable_tether: BoolProperty(
+        name="LRA Anti-Stretch Tethers",
+        description="Geodesic Long-Range Attachment from pinned anchors (automatically relaxes for high elastic Stretch Compliance)",
+        default=True,
+    )
+    tether_max_scale: FloatProperty(
+        name="Max Geodesic Stretch",
+        description="Maximum allowed geodesic distance ratio from nearest pinned anchor (e.g. 1.06 = max 6% stretch)",
+        default=1.06,
+        min=1.0,
+        max=2.0,
+    )
+    tether_stiffness: FloatProperty(
+        name="Tether Stiffness",
+        description="Projection strength when geodesic tether limit is exceeded",
+        default=0.85,
+        min=0.0,
+        max=1.0,
+    )
+
+    # Collisions
+    enable_body_collision: BoolProperty(
+        name="Body / Obstacle Collision",
+        description="Collide against animated character body or obstacle meshes using GPU SAH BVH",
+        default=True,
+    )
+    collider_object: PointerProperty(
+        name="Body Collider",
+        description="Primary collision body mesh (e.g. rigged character body)",
+        type=bpy.types.Object,
+        poll=lambda _self, obj: obj.type == "MESH",
+    )
+    collider_collection: PointerProperty(
+        name="Collider Collection",
+        description="Optional collection of additional collision meshes",
+        type=bpy.types.Collection,
+    )
+    collision_margin: FloatProperty(
+        name="Body Margin",
+        description="Outer contact clearance distance from body surface (meters; clamped per vertex to rest-pose clearance)",
+        default=0.008,
+        min=0.0002,
+        max=0.1,
+        precision=4,
+        subtype="DISTANCE",
+    )
+    body_friction: FloatProperty(
+        name="Body Friction",
+        description="Coulomb friction coefficient against moving character body",
+        default=0.38,
+        min=0.0,
+        max=2.0,
+    )
+
+    enable_self_collision: BoolProperty(
+        name="Self-Collision (GPU Hash)",
+        description="Prevent cloth layers and pleats from interpenetrating via GPU spatial hashing",
+        default=True,
+    )
+    collide_other_garments: BoolProperty(
+        name="Collide Other Garments",
+        description="Co-simulate all Cloth Garment objects in the scene together on GPU with order-independent per-garment materials",
+        default=True,
+    )
+    self_collision_interval: IntProperty(
+        name="Self-Coll Substep Stride",
+        description="Run self-collision every N substeps (1 = highest quality, 2 = faster)",
+        default=1,
+        min=1,
+        max=8,
+    )
+    cloth_thickness: FloatProperty(
+        name="Cloth Half-Thickness",
+        description="Particle collision radius (self-collision separation = 2x thickness)",
+        default=0.0035,
+        min=0.0003,
+        max=0.05,
+        precision=4,
+        subtype="DISTANCE",
+    )
+    self_friction: FloatProperty(
+        name="Self Friction",
+        description="Tangential friction between colliding cloth layers",
+        default=0.28,
+        min=0.0,
+        max=2.0,
+    )
+
+    enable_ground: BoolProperty(
+        name="Ground Plane",
+        description="Collide with an infinite horizontal floor plane",
+        default=False,
+    )
+    ground_z: FloatProperty(
+        name="Ground Z",
+        description="World Z height of ground plane",
+        default=0.0,
+        subtype="DISTANCE",
+    )
+    ground_friction: FloatProperty(
+        name="Ground Friction",
+        default=0.5,
+        min=0.0,
+        max=2.0,
+    )
+
+    # Forces & Wind Aerodynamics
+    gravity: FloatVectorProperty(
+        name="Gravity",
+        description="World-space gravity acceleration (m/s²)",
+        default=(0.0, 0.0, -9.81),
+        size=3,
+        subtype="ACCELERATION",
+    )
+    damping: FloatProperty(
+        name="Velocity Damping",
+        description="Global velocity energy damping rate (1/s)",
+        default=1.4,
+        min=0.0,
+        max=20.0,
+    )
+    max_speed: FloatProperty(
+        name="Max Speed Clamp",
+        description="Safety velocity cap (m/s) to prevent blowups during sudden character teleports",
+        default=25.0,
+        min=1.0,
+        max=200.0,
+    )
+    sleep_threshold: FloatProperty(
+        name="Micro-Sleep Velocity",
+        description="Resting velocity threshold (m/s) that damps sub-millimeter float32 tremor to complete stillness",
+        default=0.006,
+        min=0.0,
+        max=0.2,
+        precision=4,
+    )
+    stretch_warn_limit: FloatProperty(
+        name="Stretch Alert Ratio",
+        description="Post-bake stability self-check threshold for maximum edge length ratio (L / L_rest)",
+        default=1.50,
+        min=1.05,
+        max=5.0,
+    )
+    jitter_warn_mm: FloatProperty(
+        name="Jitter Alert (mm)",
+        description="Minimum frame-to-frame reversal amplitude (mm) counted as vertex jitter in post-bake self-check",
+        default=2.0,
+        min=0.2,
+        max=50.0,
+    )
+    enable_wind: BoolProperty(
+        name="Aerodynamic Wind",
+        description="Apply triangle-normal aerodynamic wind drag and lift forces",
+        default=False,
+    )
+    wind_velocity: FloatVectorProperty(
+        name="Wind Velocity",
+        description="World-space wind velocity vector (m/s)",
+        default=(2.5, 0.5, 0.2),
+        size=3,
+        subtype="VELOCITY",
+    )
+    air_drag: FloatProperty(
+        name="Air Drag",
+        description="Aerodynamic normal pressure drag coefficient",
+        default=0.45,
+        min=0.0,
+        max=5.0,
+    )
+    air_lift: FloatProperty(
+        name="Air Lift",
+        description="Aerodynamic tangential flutter/lift coefficient",
+        default=0.10,
+        min=0.0,
+        max=2.0,
+    )
+
+    # Cache & Telemetry
+    custom_cache_path: StringProperty(
+        name="Cache File (.pc2)",
+        description="Optional custom path for baked .pc2 point cache (leave empty for automatic path)",
+        default="",
+        subtype="FILE_PATH",
+    )
+    keep_live_drape_on_stop: BoolProperty(
+        name="Keep Live Drape on Stop",
+        description="Preserve the simulated GPU_Live_Drape shape key when exiting interactive live mode",
+        default=True,
+    )
+
+    # Read-only runtime telemetry & stability self-check stored for UI display
+    stat_last_ms: FloatProperty(name="Last GPU Step (ms)", default=0.0)
+    stat_sim_verts: IntProperty(name="Welded Particles", default=0)
+    stat_constraints: IntProperty(name="Total Constraints", default=0)
+    stat_colors: IntProperty(name="GS Graph Colors", default=0)
+    stat_baked_frames: IntProperty(name="Baked Frames", default=0)
+    stat_max_stretch: FloatProperty(name="Max Edge Stretch Ratio", default=1.0)
+    stat_max_stretch_frame: IntProperty(name="Peak Stretch Frame", default=0)
+    stat_jitter_verts: IntProperty(name="Jittering Vertices", default=0)
+    stat_max_jitter_mm: FloatProperty(name="Max Jitter Amplitude (mm)", default=0.0)
+    stat_stability_passed: BoolProperty(name="Stability Self-Check Passed", default=True)
+    stat_stability_summary: StringProperty(name="Stability Summary", default="")
+    stat_collider_warning: BoolProperty(name="Collider Irregularity Warning", default=False)
+    stat_collider_summary: StringProperty(name="Collider Topology Summary", default="")
+
+    def to_c_params(self, fps: float) -> GpuXpbdParams:
+        p = GpuXpbdParams()
+        p.substeps = self.substeps
+        p.constraint_iters = self.constraint_iters
+        p.frame_dt = 1.0 / max(1.0, float(fps))
+        p.stretch_compliance = self.stretch_compliance
+        p.bend_compliance = self.bend_compliance
+        p.sew_compliance = self.sew_compliance
+        p.pin_compliance = self.pin_compliance
+        p.shrink_factor = self.shrink_factor
+        p.sew_rest_scale = self.sew_rest_scale
+        p.sor_omega = self.sor_omega
+        p.hard_pin_mode = 1 if self.hard_pin_mode else 0
+        p.enable_tether = 1 if self.enable_tether else 0
+        p.tether_max_scale = self.tether_max_scale
+        p.tether_stiffness = self.tether_stiffness
+        p.gravity[:] = (self.gravity[0], self.gravity[1], self.gravity[2])
+        p.damping = self.damping
+        p.max_speed = self.max_speed
+        p.sleep_threshold = self.sleep_threshold
+        p.enable_wind = 1 if self.enable_wind else 0
+        p.wind_vel[:] = (self.wind_velocity[0], self.wind_velocity[1], self.wind_velocity[2])
+        p.air_drag = self.air_drag
+        p.air_lift = self.air_lift
+        p.enable_self_collision = 1 if self.enable_self_collision else 0
+        p.self_collision_interval = self.self_collision_interval
+        p.cloth_thickness = self.cloth_thickness
+        p.self_friction = self.self_friction
+        p.enable_body_collision = 1 if self.enable_body_collision else 0
+        p.collision_margin = self.collision_margin
+        p.body_friction = self.body_friction
+        p.enable_ground = 1 if self.enable_ground else 0
+        p.ground_z = self.ground_z
+        p.ground_friction = self.ground_friction
+        return p
+
+    def to_garment_config(self, sew_scale_override: float | None = None) -> GpuXpbdGarmentConfig:
+        gc = GpuXpbdGarmentConfig()
+        gc.stretch_compliance = self.stretch_compliance
+        gc.bend_compliance = self.bend_compliance
+        gc.sew_compliance = self.sew_compliance
+        gc.pin_compliance = self.pin_compliance
+        gc.shrink_factor = self.shrink_factor
+        gc.sew_rest_scale = self.sew_rest_scale if sew_scale_override is None else float(sew_scale_override)
+        gc.sor_omega = self.sor_omega
+        gc.hard_pin_mode = 1 if self.hard_pin_mode else 0
+        gc.enable_tether = 1 if self.enable_tether else 0
+        gc.tether_max_scale = self.tether_max_scale
+        gc.tether_stiffness = self.tether_stiffness
+        gc.avg_edge_length = 0.015
+        gc.gravity[:] = (self.gravity[0], self.gravity[1], self.gravity[2])
+        gc.damping = self.damping
+        gc.max_speed = self.max_speed
+        gc.sleep_threshold = self.sleep_threshold
+        gc.enable_wind = 1 if self.enable_wind else 0
+        gc.wind_vel[:] = (self.wind_velocity[0], self.wind_velocity[1], self.wind_velocity[2])
+        gc.air_drag = self.air_drag
+        gc.air_lift = self.air_lift
+        gc.enable_self_collision = 1 if self.enable_self_collision else 0
+        gc.collide_other_garments = 1 if self.collide_other_garments else 0
+        gc.cloth_thickness = self.cloth_thickness
+        gc.self_friction = self.self_friction
+        gc.enable_body_collision = 1 if self.enable_body_collision else 0
+        gc.collision_margin = self.collision_margin
+        gc.body_friction = self.body_friction
+        gc.enable_ground = 1 if self.enable_ground else 0
+        gc.ground_z = self.ground_z
+        gc.ground_friction = self.ground_friction
+        return gc
+
+
+def _on_backend_changed(self, _context) -> None:
+    self.gpu_summary = ""
+
+
+class GPUXPBD_SceneSettings(bpy.types.PropertyGroup):
+    compute_backend: EnumProperty(
+        name="Compute Backend",
+        description="GPU compute backend: Auto prefers NVIDIA CUDA fast path and falls back to Universal Vulkan Compute",
+        items=backend_enum_items(),
+        default="AUTO",
+        update=_on_backend_changed,
+    )
+    live_running: BoolProperty(
+        name="Live Simulation Running",
+        default=False,
+    )
+    live_object_name: StringProperty(
+        name="Live Active Object",
+        default="",
+    )
+    bake_running: BoolProperty(
+        name="Modal Bake Running",
+        default=False,
+    )
+    bake_progress_text: StringProperty(
+        name="Bake Progress",
+        default="",
+    )
+    gpu_summary: StringProperty(
+        name="GPU Device Summary",
+        default="",
+    )

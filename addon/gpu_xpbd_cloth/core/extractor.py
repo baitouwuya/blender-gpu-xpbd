@@ -1,0 +1,516 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+Fast zero-loop NumPy mesh, sewing-edge, single-pass vertex-group batch, and
+animated-collider extraction for Blender 5.3 evaluated dependency graphs.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Dict, Iterator, List, Optional, Tuple
+
+import bpy
+import numpy as np
+
+from .pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES
+
+
+def is_rna_alive(rna_obj: object) -> bool:
+    """Safely verifies that a Blender StructRNA object has not been invalidated by Undo or file reload."""
+    if rna_obj is None:
+        return False
+    try:
+        _ = rna_obj.as_pointer()  # type: ignore[attr-defined]
+        return True
+    except (ReferenceError, AttributeError, TypeError):
+        return False
+
+
+def transform_points(
+    points: np.ndarray,
+    matrix_4x4,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Applies a Blender 4x4 Matrix to an (N, 3) float32 array in vectorized C speed (zero-alloc when `out` given)."""
+    m = np.asarray(matrix_4x4, dtype=np.float32)
+    rot_t = np.ascontiguousarray(m[:3, :3].T, dtype=np.float32)
+    trans = m[:3, 3]
+    if (
+        out is not None
+        and out.shape == points.shape
+        and out.dtype == np.float32
+        and out.flags.c_contiguous
+        and not np.shares_memory(points, out)
+    ):
+        np.matmul(points, rot_t, out=out)
+        out += trans
+        return out
+    res = np.empty(points.shape, dtype=np.float32)
+    np.matmul(points, rot_t, out=res)
+    res += trans
+    return res
+
+
+def world_to_local_points(
+    world_points: np.ndarray,
+    matrix_world,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    inv_m = matrix_world.inverted_safe()
+    return transform_points(world_points, inv_m, out=out)
+
+
+def find_unparented_armature_target(obj: bpy.types.Object) -> Optional[bpy.types.Object]:
+    """
+    Detect if `obj` has an active ARMATURE modifier while `obj.parent` is None.
+    In Blender, object-level animation on an Armature (e.g. a 360-degree turntable on
+    `armature.rotation_euler`) does NOT rigidly rotate an unparented mesh (`M_arm @ I @ M_arm^-1 == I`),
+    leaving collar/bodice pins frozen in world space while parented body colliders spin.
+    """
+    if obj.parent is not None:
+        return None
+    for mod in obj.modifiers:
+        if mod.type == "ARMATURE" and mod.show_viewport and getattr(mod, "object", None) is not None:
+            return mod.object
+    return None
+
+
+@contextmanager
+def suspend_post_cloth_state(
+    obj: bpy.types.Object,
+    mute_armature: bool = False,
+    auto_parent_armature: bool = False,
+) -> Iterator[Optional[bpy.types.Object]]:
+    """Temporarily disables post-cloth modifiers, live drape shapekey, and optionally binds unparented Armature."""
+    saved_mods: List[Tuple[str, bool, bool]] = []
+    for mod in obj.modifiers:
+        should_mute = (
+            mod.name == CACHE_MODIFIER_NAME
+            or mod.type in POST_CLOTH_MODIFIER_TYPES
+            or mod.type in ("CLOTH", "COLLISION")
+            or (mute_armature and mod.type == "ARMATURE")
+        )
+        if should_mute and (mod.show_viewport or mod.show_render):
+            saved_mods.append((mod.name, mod.show_viewport, mod.show_render))
+            mod.show_viewport = False
+            mod.show_render = False
+
+    saved_sk_mute: Optional[bool] = None
+    me = obj.data
+    if isinstance(me, bpy.types.Mesh) and me.shape_keys and me.shape_keys.key_blocks:
+        kb = me.shape_keys.key_blocks.get(LIVE_SHAPEKEY_NAME)
+        if kb is not None and not kb.mute:
+            saved_sk_mute = kb.mute
+            kb.mute = True
+
+    temp_arm: Optional[bpy.types.Object] = None
+    saved_mw = None
+    saved_mpi = None
+    if auto_parent_armature and not mute_armature:
+        temp_arm = find_unparented_armature_target(obj)
+        if temp_arm is not None:
+            bpy.context.view_layer.update()
+            saved_mw = obj.matrix_world.copy()
+            saved_mpi = obj.matrix_parent_inverse.copy()
+            obj.parent = temp_arm
+            obj.parent_type = "OBJECT"
+            obj.matrix_parent_inverse = temp_arm.matrix_world.inverted_safe()
+            bpy.context.view_layer.update()
+
+    try:
+        yield temp_arm
+    finally:
+        if is_rna_alive(obj):
+            if temp_arm is not None:
+                try:
+                    obj.parent = None
+                    if saved_mpi is not None:
+                        obj.matrix_parent_inverse = saved_mpi
+                    if saved_mw is not None:
+                        obj.matrix_world = saved_mw
+                except ReferenceError:
+                    pass
+            if saved_sk_mute is not None:
+                try:
+                    me_cur = obj.data
+                    if isinstance(me_cur, bpy.types.Mesh) and me_cur.shape_keys and me_cur.shape_keys.key_blocks:
+                        kb_cur = me_cur.shape_keys.key_blocks.get(LIVE_SHAPEKEY_NAME)
+                        if kb_cur is not None:
+                            kb_cur.mute = saved_sk_mute
+                except ReferenceError:
+                    pass
+            for mod_name, sv, sr in saved_mods:
+                try:
+                    mod_cur = obj.modifiers.get(mod_name)
+                    if mod_cur is not None:
+                        mod_cur.show_viewport = sv
+                        mod_cur.show_render = sr
+                except ReferenceError:
+                    pass
+
+
+@dataclass
+class ClothMeshData:
+    rest_world_pos: np.ndarray       # (V, 3) float32
+    base_local_pos: np.ndarray       # (V, 3) float32
+    triangles: np.ndarray            # (T, 3) int32
+    sewing_edges: np.ndarray         # (S, 2) int32
+    pin_weights: np.ndarray          # (V,) float32
+    has_pre_deformers: bool
+    stretch_comp_mult: Optional[np.ndarray] = None  # (V,) float32
+    bend_comp_mult: Optional[np.ndarray] = None     # (V,) float32
+    thickness_mult: Optional[np.ndarray] = None     # (V,) float32
+    friction_mult: Optional[np.ndarray] = None      # (V,) float32
+    missing_vertex_groups: List[Tuple[str, str]] = field(default_factory=list)
+
+
+def extract_vertex_groups_batch(
+    obj: bpy.types.Object,
+    num_verts: int,
+    specs: List[Tuple[str, str, bool]],
+) -> Tuple[Dict[str, Optional[np.ndarray]], List[Tuple[str, str]]]:
+    """
+    Extracts multiple vertex groups in a SINGLE pass over `obj.data.vertices`.
+    Each spec is `(slot_label, group_name, invert)`.
+    Safety guarantees:
+      1. Empty `group_name` -> returns `None` (never inverted to 1.0).
+      2. Non-empty `group_name` missing from `obj.vertex_groups` -> recorded in `missing`
+         and returns `None` (never silently inverted to 1.0!).
+    """
+    results: Dict[str, Optional[np.ndarray]] = {}
+    missing: List[Tuple[str, str]] = []
+    idx_to_targets: Dict[int, List[np.ndarray]] = {}
+    invert_targets: List[Tuple[str, np.ndarray]] = []
+
+    for label, raw_name, invert in specs:
+        gname = raw_name.strip() if raw_name else ""
+        if not gname:
+            results[label] = None
+            continue
+        vg = obj.vertex_groups.get(gname)
+        if vg is None:
+            missing.append((label, gname))
+            results[label] = None
+            continue
+        arr = np.zeros(num_verts, dtype=np.float32)
+        results[label] = arr
+        idx_to_targets.setdefault(vg.index, []).append(arr)
+        if invert:
+            invert_targets.append((label, arr))
+
+    if idx_to_targets:
+        verts_seq = obj.data.vertices
+        if len(idx_to_targets) == 1:
+            target_idx, target_arrs = next(iter(idx_to_targets.items()))
+            t0 = target_arrs[0]
+            for vi in range(num_verts):
+                for g in verts_seq[vi].groups:
+                    if g.group == target_idx:
+                        t0[vi] = g.weight
+                        break
+            for extra in target_arrs[1:]:
+                extra[:] = t0
+        else:
+            for vi in range(num_verts):
+                for g in verts_seq[vi].groups:
+                    arrs = idx_to_targets.get(g.group)
+                    if arrs is not None:
+                        w = g.weight
+                        for a in arrs:
+                            a[vi] = w
+
+        for arrs in idx_to_targets.values():
+            for a in arrs:
+                np.clip(a, 0.0, 1.0, out=a)
+
+        for label, arr in invert_targets:
+            results[label] = (1.0 - arr).astype(np.float32)
+
+    return results, missing
+
+
+def extract_vertex_group_weights(
+    obj: bpy.types.Object,
+    num_verts: int,
+    group_name: str,
+    invert: bool = False,
+) -> Optional[np.ndarray]:
+    """Single-group convenience wrapper with safe missing-group handling."""
+    res, _ = extract_vertex_groups_batch(obj, num_verts, [("Group", group_name, invert)])
+    return res["Group"]
+
+
+def extract_cloth_topology(
+    obj: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+    pin_group_name: str = "",
+    invert_pin: bool = False,
+    enable_sewing: bool = True,
+) -> ClothMeshData:
+    if obj.type != "MESH" or not isinstance(obj.data, bpy.types.Mesh):
+        raise TypeError(f"Object '{obj.name}' is not a Mesh object.")
+
+    base_mesh: bpy.types.Mesh = obj.data
+    num_verts = len(base_mesh.vertices)
+    if num_verts == 0:
+        raise ValueError(f"Mesh '{obj.name}' has 0 vertices.")
+
+    base_local = np.empty(num_verts * 3, dtype=np.float32)
+    base_mesh.vertices.foreach_get("co", base_local)
+    base_local = base_local.reshape((num_verts, 3))
+
+    base_mesh.calc_loop_triangles()
+    num_tris = len(base_mesh.loop_triangles)
+    if num_tris == 0:
+        raise ValueError(f"Mesh '{obj.name}' has 0 triangles (only loose verts/edges).")
+
+    tris = np.empty(num_tris * 3, dtype=np.int32)
+    base_mesh.loop_triangles.foreach_get("vertices", tris)
+    tris = tris.reshape((num_tris, 3))
+
+    if enable_sewing and len(base_mesh.edges) > 0:
+        num_edges = len(base_mesh.edges)
+        loose_flags = np.empty(num_edges, dtype=bool)
+        base_mesh.edges.foreach_get("is_loose", loose_flags)
+        if np.any(loose_flags):
+            all_edges = np.empty(num_edges * 2, dtype=np.int32)
+            base_mesh.edges.foreach_get("vertices", all_edges)
+            sew_edges = np.ascontiguousarray(all_edges.reshape((num_edges, 2))[loose_flags], dtype=np.int32)
+        else:
+            sew_edges = np.empty((0, 2), dtype=np.int32)
+    else:
+        sew_edges = np.empty((0, 2), dtype=np.int32)
+
+    cfg = getattr(obj, "gpuxpbd", None)
+    specs: List[Tuple[str, str, bool]] = [("Pin", pin_group_name, invert_pin)]
+    if cfg is not None:
+        specs.extend([
+            ("Stretch", cfg.stretch_stiffness_group, cfg.invert_stretch_stiffness),
+            ("Bend", cfg.bend_stiffness_group, cfg.invert_bend_stiffness),
+            ("Thickness", cfg.thickness_group, cfg.invert_thickness),
+            ("Friction", cfg.friction_group, cfg.invert_friction),
+        ])
+
+    vg_maps, missing_groups = extract_vertex_groups_batch(obj, num_verts, specs)
+    pin_w_opt = vg_maps.get("Pin")
+    pin_weights = pin_w_opt if pin_w_opt is not None else np.zeros(num_verts, dtype=np.float32)
+
+    stretch_comp_mult: Optional[np.ndarray] = None
+    bend_comp_mult: Optional[np.ndarray] = None
+    thickness_mult: Optional[np.ndarray] = None
+    friction_mult: Optional[np.ndarray] = None
+
+    if cfg is not None:
+        w_st = vg_maps.get("Stretch")
+        if w_st is not None:
+            s_scale = max(1e-4, float(cfg.stretch_stiffness_scale))
+            stretch_comp_mult = np.power(s_scale, -w_st).astype(np.float32)
+
+        w_bd = vg_maps.get("Bend")
+        if w_bd is not None:
+            b_scale = max(1e-4, float(cfg.bend_stiffness_scale))
+            bend_comp_mult = np.power(b_scale, -w_bd).astype(np.float32)
+
+        w_th = vg_maps.get("Thickness")
+        if w_th is not None:
+            t_scale = max(0.05, float(cfg.thickness_scale))
+            thickness_mult = ((1.0 - w_th) + w_th * t_scale).astype(np.float32)
+
+        w_fr = vg_maps.get("Friction")
+        if w_fr is not None:
+            f_scale = max(0.0, float(cfg.friction_scale))
+            friction_mult = ((1.0 - w_fr) + w_fr * f_scale).astype(np.float32)
+
+    has_deformers = any(
+        m.show_viewport
+        and m.name != CACHE_MODIFIER_NAME
+        and m.type not in POST_CLOTH_MODIFIER_TYPES
+        and m.type not in ("CLOTH", "COLLISION")
+        for m in obj.modifiers
+    ) or bool(base_mesh.shape_keys and len(base_mesh.shape_keys.key_blocks) > 1)
+
+    if has_deformers:
+        eval_world = sample_cloth_skinned_world_positions(obj, depsgraph, base_local, True)
+    else:
+        eval_world = transform_points(base_local, obj.matrix_world)
+
+    return ClothMeshData(
+        rest_world_pos=eval_world,
+        base_local_pos=base_local,
+        triangles=tris,
+        sewing_edges=sew_edges,
+        pin_weights=pin_weights,
+        has_pre_deformers=has_deformers,
+        stretch_comp_mult=stretch_comp_mult,
+        bend_comp_mult=bend_comp_mult,
+        thickness_mult=thickness_mult,
+        friction_mult=friction_mult,
+        missing_vertex_groups=missing_groups,
+    )
+
+
+def sample_cloth_skinned_world_positions(
+    obj: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+    base_local_pos: np.ndarray,
+    has_pre_deformers: bool,
+    out: Optional[np.ndarray] = None,
+    scratch_1d: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Evaluates pre-cloth deformed positions (e.g. Armature skinning) in World Space."""
+    if not has_pre_deformers:
+        return transform_points(base_local_pos, obj.matrix_world, out=out)
+
+    ev_obj = obj.evaluated_get(depsgraph)
+    ev_mesh = ev_obj.to_mesh()
+    try:
+        nv = len(ev_mesh.vertices)
+        if nv == base_local_pos.shape[0]:
+            need = nv * 3
+            if scratch_1d is not None and scratch_1d.dtype == np.float32 and scratch_1d.size >= need:
+                buf = scratch_1d[:need]
+            else:
+                buf = np.empty(need, dtype=np.float32)
+            ev_mesh.vertices.foreach_get("co", buf)
+            return transform_points(buf.reshape((nv, 3)), ev_obj.matrix_world, out=out)
+    finally:
+        ev_obj.to_mesh_clear()
+
+    return transform_points(base_local_pos, obj.matrix_world, out=out)
+
+
+@dataclass
+class ColliderSet:
+    objects: List[bpy.types.Object]
+    vert_counts: List[int]
+    world_verts: np.ndarray  # (Vc, 3) float32
+    triangles: np.ndarray    # (Tc, 3) int32
+
+
+def gather_collider_objects(scene: bpy.types.Scene, cloth_obj: bpy.types.Object) -> List[bpy.types.Object]:
+    """Collects unique mesh collider objects from object settings, collection, and scene role."""
+    cfg = cloth_obj.gpuxpbd
+    seen = set()
+    result: List[bpy.types.Object] = []
+
+    def add_candidate(o: Optional[bpy.types.Object]) -> None:
+        if o is None or o == cloth_obj or o.type != "MESH":
+            return
+        if o.as_pointer() in seen:
+            return
+        seen.add(o.as_pointer())
+        result.append(o)
+
+    if cfg.collider_object is not None:
+        add_candidate(cfg.collider_object)
+
+    if cfg.collider_collection is not None:
+        for o in cfg.collider_collection.all_objects:
+            add_candidate(o)
+
+    for o in scene.objects:
+        if getattr(o, "gpuxpbd", None) is not None and o.gpuxpbd.role == "COLLIDER" and o.gpuxpbd.collider_enabled:
+            add_candidate(o)
+
+    return result
+
+
+def build_collider_set(
+    collider_objects: List[bpy.types.Object],
+    depsgraph: bpy.types.Depsgraph,
+) -> ColliderSet:
+    if not collider_objects:
+        return ColliderSet(
+            objects=[],
+            vert_counts=[],
+            world_verts=np.empty((0, 3), dtype=np.float32),
+            triangles=np.empty((0, 3), dtype=np.int32),
+        )
+
+    vert_chunks: List[np.ndarray] = []
+    tri_chunks: List[np.ndarray] = []
+    valid_objs: List[bpy.types.Object] = []
+    vert_counts: List[int] = []
+    v_offset = 0
+
+    for ob in collider_objects:
+        ev_ob = ob.evaluated_get(depsgraph)
+        ev_me = ev_ob.to_mesh()
+        try:
+            nv = len(ev_me.vertices)
+            ev_me.calc_loop_triangles()
+            nt = len(ev_me.loop_triangles)
+            if nv == 0 or nt == 0:
+                continue
+
+            v_buf = np.empty(nv * 3, dtype=np.float32)
+            ev_me.vertices.foreach_get("co", v_buf)
+            w_verts = transform_points(v_buf.reshape((nv, 3)), ev_ob.matrix_world)
+
+            t_buf = np.empty(nt * 3, dtype=np.int32)
+            ev_me.loop_triangles.foreach_get("vertices", t_buf)
+            tris = t_buf.reshape((nt, 3)) + v_offset
+
+            vert_chunks.append(w_verts)
+            tri_chunks.append(tris)
+            valid_objs.append(ob)
+            vert_counts.append(nv)
+            v_offset += nv
+        finally:
+            ev_ob.to_mesh_clear()
+
+    if not valid_objs:
+        return ColliderSet(
+            objects=[],
+            vert_counts=[],
+            world_verts=np.empty((0, 3), dtype=np.float32),
+            triangles=np.empty((0, 3), dtype=np.int32),
+        )
+
+    return ColliderSet(
+        objects=valid_objs,
+        vert_counts=vert_counts,
+        world_verts=np.ascontiguousarray(np.vstack(vert_chunks), dtype=np.float32),
+        triangles=np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32),
+    )
+
+
+def update_collider_world_verts(
+    cset: ColliderSet,
+    depsgraph: bpy.types.Depsgraph,
+    out_buf: Optional[np.ndarray] = None,
+    scratch_1d: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Fast per-frame update of animated/skinned collider world-space vertex positions."""
+    total_v = sum(cset.vert_counts)
+    if total_v == 0:
+        return np.empty((0, 3), dtype=np.float32)
+
+    if out_buf is None or out_buf.shape != (total_v, 3):
+        out_buf = np.empty((total_v, 3), dtype=np.float32)
+
+    offset = 0
+    for ob, expected_nv in zip(cset.objects, cset.vert_counts):
+        if is_rna_alive(ob):
+            ev_ob = ob.evaluated_get(depsgraph)
+            ev_me = ev_ob.to_mesh()
+            try:
+                nv = len(ev_me.vertices)
+                if nv == expected_nv:
+                    need = nv * 3
+                    if scratch_1d is not None and scratch_1d.dtype == np.float32 and scratch_1d.size >= need:
+                        raw = scratch_1d[:need]
+                    else:
+                        raw = np.empty(need, dtype=np.float32)
+                    ev_me.vertices.foreach_get("co", raw)
+                    transform_points(
+                        raw.reshape((nv, 3)),
+                        ev_ob.matrix_world,
+                        out=out_buf[offset : offset + nv],
+                    )
+            finally:
+                ev_ob.to_mesh_clear()
+        offset += expected_nv
+
+    return out_buf

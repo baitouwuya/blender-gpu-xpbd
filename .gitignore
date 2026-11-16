@@ -1,0 +1,20 @@
+# Native build artifacts & intermediates
+build/
+dist/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Blender backups & simulation point caches
+*.blend1
+*.blend2
+*.pc2
+blendcache_*/

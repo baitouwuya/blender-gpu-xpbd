@@ -1,0 +1,23 @@
+schema_version = "1.0.0"
+
+id = "gpu_xpbd_cloth"
+version = "0.1.0"
+name = "GPU XPBD Cloth"
+tagline = "High-speed GPU XPBD cloth solver (CUDA & Vulkan Compute)"
+maintainer = "GPU XPBD Cloth Contributors"
+type = "add-on"
+
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-2.0-or-later"]
+platforms = ["windows-x64"]
+tags = ["Physics", "Animation", "Mesh"]
+
+[permissions]
+files = "Read and write binary simulation point caches (.pc2)"
+
+[build]
+paths_exclude_pattern = [
+    "__pycache__/",
+    ".*",
+    "*.pyc",
+]
