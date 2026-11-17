@@ -232,7 +232,7 @@ static const char g_apple_msl_reduce_stretch[] = R"MSL(
 #include <metal_simdgroup>
 using namespace metal;
 
-struct ReduceStretchPC { int num_edges; };
+struct ReduceStretchPC { int num_edges; int write_vert_ratios; };
 
 kernel void main0(
     const device int2* pairs2 [[buffer(0)]],
@@ -257,13 +257,19 @@ kernel void main0(
             int2 uv = pairs2[gid];
             float3 du = float3(pos[uv.x]) - float3(pos[uv.y]);
             ratio = length(du) / l0;
-            g = garment_id[uv.x];
-            if (ratio > 0.0f) {
+            if (pc.write_vert_ratios != 0 && ratio > 1.0f) {
                 int rbits = as_type<int>(ratio);
                 atomic_fetch_max_explicit(&out_vert_ratio_bits[uv.x], rbits, memory_order_relaxed);
                 atomic_fetch_max_explicit(&out_vert_ratio_bits[uv.y], rbits, memory_order_relaxed);
             }
+            if (pc.write_vert_ratios == 2) {
+                return;
+            }
+            g = garment_id[uv.x];
         }
+    }
+    if (pc.write_vert_ratios == 2) {
+        return;
     }
 
     // Fast path: when active lanes in this 32-wide SIMD-group belong to one garment, reduce in hardware registers!
@@ -305,12 +311,12 @@ kernel void main0(
 }
 )MSL";
 
-// 8. Coalesced Render Scatter (`packed_float3` 12-byte vector load/store + per-vertex stretch scatter)
+// 8. Coalesced Render Scatter (`packed_float3` 12-byte vector load/store + on-demand per-vertex stretch scatter)
 static const char g_apple_msl_scatter_render[] = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
-struct ScatterPC { int num_render_verts; };
+struct ScatterPC { int num_render_verts; int mode; };
 
 kernel void main0(
     const device int* render_to_sim [[buffer(0)]],
@@ -323,10 +329,14 @@ kernel void main0(
 ) {
     if (int(gid) >= pc.num_render_verts) return;
     int s = render_to_sim[gid];
-    out_render_pos[gid] = sim_pos[s];
-    int sb = sim_vert_ratio_bits[s];
-    float sr = (sb > 0) ? as_type<float>(sb) : 1.0f;
-    out_render_stretch[gid] = fmax(1.0f, sr);
+    if (pc.mode != 2) {
+        out_render_pos[gid] = sim_pos[s];
+    }
+    if (pc.mode != 0) {
+        int sb = sim_vert_ratio_bits[s];
+        float sr = (sb > 0) ? as_type<float>(sb) : 1.0f;
+        out_render_stretch[gid] = fmax(1.0f, sr);
+    }
 }
 )MSL";
 

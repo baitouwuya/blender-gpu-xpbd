@@ -197,8 +197,8 @@ struct MetalSharedRuntime {
             {g_msl_sh_apply_sc,            5,  8, 256},
             {g_msl_solve_contacts,        12, 12, 256},
             {g_msl_update_vel,            15, 16, 256},
-            {g_apple_msl_reduce_stretch,   6,  4, 256},
-            {g_apple_msl_scatter_render,   5,  4, 256},
+            {g_apple_msl_reduce_stretch,   6,  8, 256},
+            {g_apple_msl_scatter_render,   5,  8, 256},
             {g_apple_msl_clear_u32,        1,  8, 256},
             {g_apple_msl_copy_u32,         2,  4, 256},
         };
@@ -433,6 +433,8 @@ public:
     MtlBindingSet bs_sh_count, bs_sh_scan_blocks, bs_sh_scan_top, bs_sh_scan_add, bs_sh_scatter;
     MtlBindingSet bs_sh_solve_sc, bs_sh_solve_ee, bs_sh_apply_sc;
     MtlBindingSet bs_solve_contacts, bs_update_vel, bs_reduce_stretch, bs_scatter_render;
+    bool want_vert_stretch = false;
+    bool vert_stretch_dirty = false;
 
     ~MetalSolverBackend() override {
         @autoreleasepool {
@@ -869,6 +871,8 @@ public:
             fill_f32(thick_mult, static_cast<size_t>(V), 1.0f);
             fill_f32(fric_mult, static_cast<size_t>(V), 1.0f);
             fill_f32(render_stretch_out, static_cast<size_t>(c.num_render_verts), 1.0f);
+            want_vert_stretch = false;
+            vert_stretch_dirty = false;
 
             copy_to(stretch_pairs, c.stretch_set.pairs.data(), ne * 2 * sizeof(int));
             copy_to(stretch_lengths, c.stretch_set.rest_lengths.data(), ne * sizeof(float));
@@ -958,9 +962,34 @@ public:
     }
 
     bool read_vertex_stretch_ratios(const SolverCommon& c, float* out_render_ratios) override {
-        if (!arena_cpu || !out_render_ratios || c.num_render_verts <= 0) return false;
-        std::memcpy(out_render_ratios, arena_cpu + render_stretch_out.arena_offset, static_cast<size_t>(c.num_render_verts) * sizeof(float));
-        return true;
+        @autoreleasepool {
+            if (!arena_cpu || !out_render_ratios || c.num_render_verts <= 0) return false;
+            want_vert_stretch = true;
+            if (vert_stretch_dirty) {
+                id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
+                MtlEncoderTracker trk{enc, arena_buf};
+
+                enc_clear_u32(trk, sim_vert_stretch_bits, 0U);
+                enc_barrier(trk);
+
+                int num_stretch_edges = c.stretch_set.total_count();
+                if (num_stretch_edges > 0) {
+                    struct { int num_edges, write_vert; } pc_rs{num_stretch_edges, 2};
+                    enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &pc_rs);
+                    enc_barrier(trk);
+                }
+
+                struct { int nrv, mode; } pc_sc{c.num_render_verts, 2};
+                enc_dispatch_1d(trk, bs_scatter_render, c.num_render_verts, &pc_sc);
+
+                [enc endEncoding];
+                if (!commit_and_wait(cmd)) return false;
+                vert_stretch_dirty = false;
+            }
+            std::memcpy(out_render_ratios, arena_cpu + render_stretch_out.arena_offset, static_cast<size_t>(c.num_render_verts) * sizeof(float));
+            return true;
+        }
     }
 
     bool reset_state(
@@ -991,6 +1020,7 @@ public:
             bool need_gpu_coll = (c.num_coll_verts > 0 && c.num_coll_tris > 0 && c.num_weld_coll_verts > 0);
 
             if (has_rpos) {
+                vert_stretch_dirty = true;
                 std::memcpy(arena_cpu + render_pin_in.arena_offset, initial_render_positions, rv3);
                 id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
@@ -1014,6 +1044,11 @@ public:
                     std::memcpy(arena_cpu + pin_prev.arena_offset, arena_cpu + rest_pos.arena_offset, sv3);
                     std::memcpy(arena_cpu + pin_curr.arena_offset, arena_cpu + rest_pos.arena_offset, sv3);
                 }
+                if (c.num_render_verts > 0) {
+                    float* rs_ptr = reinterpret_cast<float*>(arena_cpu + render_stretch_out.arena_offset);
+                    std::fill(rs_ptr, rs_ptr + c.num_render_verts, 1.0f);
+                }
+                vert_stretch_dirty = false;
                 refresh_collider_and_cloth_side_cpu_or_gpu(c);
                 return true;
             }
@@ -1335,7 +1370,7 @@ public:
                 }
             }
 
-            // Concurrent Frame Tail: kinematic buffer advance + stretch clear -> stretch reduce -> render scatter
+            // Concurrent Frame Tail: kinematic buffer advance + on-demand stretch reduce & render scatter
             if (has_pin_in && nv > 0) {
                 enc_copy_u32(trk, pin_curr, pin_prev, static_cast<size_t>(nv) * 3 * sizeof(float));
             }
@@ -1343,14 +1378,27 @@ public:
                 enc_copy_u32(trk, coll_curr, coll_prev, static_cast<size_t>(ncv) * 3 * sizeof(float));
             }
             enc_clear_u32(trk, garment_max_stretch_bits, 0U);
-            enc_clear_u32(trk, sim_vert_stretch_bits, 0U);
-            enc_barrier(trk);
-
-            if (num_stretch_edges > 0) {
-                enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &num_stretch_edges);
+            if (want_vert_stretch) {
+                enc_clear_u32(trk, sim_vert_stretch_bits, 0U);
                 enc_barrier(trk);
+                if (num_stretch_edges > 0) {
+                    struct { int num_edges, write_vert; } pc_rs{num_stretch_edges, 1};
+                    enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &pc_rs);
+                    enc_barrier(trk);
+                }
+                struct { int nrv, mode; } pc_sc{nrv, 1};
+                enc_dispatch_1d(trk, bs_scatter_render, nrv, &pc_sc);
+                vert_stretch_dirty = false;
+            } else {
+                struct { int nrv, mode; } pc_sc{nrv, 0};
+                enc_dispatch_1d(trk, bs_scatter_render, nrv, &pc_sc);
+                enc_barrier(trk);
+                if (num_stretch_edges > 0) {
+                    struct { int num_edges, write_vert; } pc_rs{num_stretch_edges, 0};
+                    enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &pc_rs);
+                }
+                vert_stretch_dirty = true;
             }
-            enc_dispatch_1d(trk, bs_scatter_render, nrv, &nrv);
 
             [enc endEncoding];
             if (!commit_and_wait(cmd)) return false;
