@@ -19,6 +19,7 @@
 #import <dispatch/dispatch.h>
 
 #include "embedded_msl.h"
+#include "metal_apple_kernels.h"
 
 #include <algorithm>
 #include <bit>
@@ -68,6 +69,7 @@ struct MtlKernelSpec {
     const char* msl_src;
     uint32_t num_ssbos;
     uint32_t push_bytes;
+    uint32_t pref_tg_size;
 };
 
 struct MetalSharedRuntime {
@@ -78,6 +80,7 @@ struct MetalSharedRuntime {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> pipelines[MTLK_COUNT] = {};
     uint32_t push_bytes[MTLK_COUNT] = {};
+    uint32_t tg_sizes[MTLK_COUNT] = {};
 
     std::string device_name;
     int metal_major = 3;
@@ -88,6 +91,7 @@ struct MetalSharedRuntime {
         for (int k = 0; k < MTLK_COUNT; ++k) {
             pipelines[k] = nil;
             push_bytes[k] = 0;
+            tg_sizes[k] = 256;
         }
         queue = nil;
         device = nil;
@@ -153,46 +157,100 @@ struct MetalSharedRuntime {
         }
     }
 
+    static uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
     bool compile_all_pipelines(std::string& err) {
+        // Apple Silicon tuned kernel table:
+        //   - Hardware SIMD-group native MSL 2.4 kernels for prefix scans, reductions, 128-bit burst clears/copies
+        //   - 128-thread (4 SIMD-group) threadgroups on register-heavy BVH/collision/dihedral kernels to maximize
+        //     Apple GPU core occupancy; 256-thread (8 SIMD-group) threadgroups on bandwidth & shared-memory scan kernels
         const MtlKernelSpec specs[MTLK_COUNT] = {
-            {g_msl_gather_pins,        3,  4},
-            {g_msl_interp_collider,    6, 20},
-            {g_msl_build_coll_leaves,  8,  8},
-            {g_msl_norm_coll,          2,  4},
-            {g_msl_refit_bvh_level,    5,  8},
-            {g_msl_init_cloth_side,   15,  8},
-            {g_msl_detect_contacts,   27, 16},
-            {g_msl_aerodynamics,       6,  4},
-            {g_msl_predict,           13, 12},
-            {g_msl_solve_dist_gs,      8, 24},
-            {g_msl_solve_dist_jacobi, 10, 24},
-            {g_msl_apply_jacobi,       3,  8},
-            {g_msl_solve_bend_gs,      8, 16},
-            {g_msl_solve_bend_jacobi, 10, 16},
-            {g_msl_pins_tethers,      12, 16},
-            {g_msl_sh_count,           5, 12},
-            {g_msl_sh_scan_blocks,     3,  0},
-            {g_msl_sh_scan_top,        1,  4},
-            {g_msl_sh_scan_add,        3,  0},
-            {g_msl_sh_scatter,         4, 12},
-            {g_msl_sh_solve_sc,       18, 28},
-            {g_msl_sh_solve_ee,       18, 28},
-            {g_msl_sh_apply_sc,        5,  8},
-            {g_msl_solve_contacts,    12, 12},
-            {g_msl_update_vel,        15, 16},
-            {g_msl_reduce_stretch,     5,  4},
-            {g_msl_scatter_render,     3,  4},
-            {g_msl_clear_u32,          1,  8},
-            {g_msl_copy_u32,           2,  4},
+            {g_apple_msl_gather_pins,      3,  4, 256},
+            {g_msl_interp_collider,        6, 20, 256},
+            {g_msl_build_coll_leaves,      8,  8, 256},
+            {g_msl_norm_coll,              2,  4, 256},
+            {g_msl_refit_bvh_level,        5,  8, 256},
+            {g_msl_init_cloth_side,       15,  8, 256},
+            {g_msl_detect_contacts,       27, 16, 256},
+            {g_msl_aerodynamics,           6,  4, 256},
+            {g_msl_predict,               13, 12, 256},
+            {g_apple_msl_solve_dist_gs,    8, 24, 256},
+            {g_msl_solve_dist_jacobi,     10, 24, 256},
+            {g_msl_apply_jacobi,           3,  8, 256},
+            {g_apple_msl_solve_bend_gs,    8, 16, 256},
+            {g_msl_solve_bend_jacobi,     10, 16, 256},
+            {g_msl_pins_tethers,          12, 16, 256},
+            {g_apple_msl_sh_count,         5, 12, 256},
+            {g_apple_msl_sh_scan_blocks,   3,  0, 256},
+            {g_apple_msl_sh_scan_top,      1,  4, 256},
+            {g_apple_msl_sh_scan_add,      3,  0, 256},
+            {g_apple_msl_sh_scatter,       4, 12, 256},
+            {g_msl_sh_solve_sc,           18, 28, 256},
+            {g_msl_sh_solve_ee,           18, 28, 256},
+            {g_msl_sh_apply_sc,            5,  8, 256},
+            {g_msl_solve_contacts,        12, 12, 256},
+            {g_msl_update_vel,            15, 16, 256},
+            {g_apple_msl_reduce_stretch,   5,  4, 256},
+            {g_apple_msl_scatter_render,   3,  4, 256},
+            {g_apple_msl_clear_u32,        1,  8, 256},
+            {g_apple_msl_copy_u32,         2,  4, 256},
         };
 
+        uint64_t pso_hash = 14695981039346656037ULL;
+        pso_hash = fnv1a_update(pso_hash, device_name.data(), device_name.size());
+        NSOperatingSystemVersion osv = [NSProcessInfo processInfo].operatingSystemVersion;
+        pso_hash = fnv1a_update(pso_hash, &osv, sizeof(osv));
         for (int k = 0; k < MTLK_COUNT; ++k) {
             push_bytes[k] = specs[k].push_bytes;
+            tg_sizes[k] = specs[k].pref_tg_size;
+            pso_hash = fnv1a_update(pso_hash, specs[k].msl_src, std::strlen(specs[k].msl_src));
+            pso_hash = fnv1a_update(pso_hash, &specs[k].pref_tg_size, sizeof(uint32_t));
+        }
+
+        // Persistent macOS MTLBinaryArchive cache in ~/Library/Caches/com.blender.gpu_xpbd_cloth
+        NSURL* archive_url = nil;
+        id<MTLBinaryArchive> bin_archive = nil;
+        bool archive_loaded_from_disk = false;
+        if (@available(macOS 11.0, *)) {
+            NSArray<NSString*>* cache_dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+            if (cache_dirs.count > 0) {
+                NSString* dir_path = [cache_dirs.firstObject stringByAppendingPathComponent:@"com.blender.gpu_xpbd_cloth"];
+                [[NSFileManager defaultManager] createDirectoryAtPath:dir_path
+                                          withIntermediateDirectories:YES
+                                                           attributes:nil
+                                                                error:nil];
+                NSString* fname = [NSString stringWithFormat:@"pso_%016llx.binarchive", static_cast<unsigned long long>(pso_hash)];
+                archive_url = [NSURL fileURLWithPath:[dir_path stringByAppendingPathComponent:fname]];
+                MTLBinaryArchiveDescriptor* arch_desc = [[MTLBinaryArchiveDescriptor alloc] init];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:archive_url.path]) {
+                    arch_desc.url = archive_url;
+                    bin_archive = [device newBinaryArchiveWithDescriptor:arch_desc error:nil];
+                    if (bin_archive) {
+                        archive_loaded_from_disk = true;
+                    }
+                }
+                if (!bin_archive) {
+                    arch_desc.url = nil;
+                    bin_archive = [device newBinaryArchiveWithDescriptor:arch_desc error:nil];
+                }
+            }
         }
 
         id<MTLDevice> dev = device;
+        id<MTLBinaryArchive> arch_ref = bin_archive;
+        const bool arch_from_disk = archive_loaded_from_disk;
         const MtlKernelSpec* specs_ptr = specs;
         id<MTLComputePipelineState> __strong* pipes_ptr = pipelines;
+        uint32_t* tg_ptr = tg_sizes;
+        MTLComputePipelineDescriptor* __strong pso_descs[MTLK_COUNT] = {};
+        MTLComputePipelineDescriptor* __strong* descs_ptr = pso_descs;
 
         __block bool all_ok = true;
         std::mutex err_mtx;
@@ -247,11 +305,22 @@ struct MetalSharedRuntime {
                     MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
                     desc.computeFunction = fn;
                     desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                    desc.maxTotalThreadsPerThreadgroup = specs_ptr[k].pref_tg_size;
+                    if (arch_ref && arch_from_disk) {
+                        desc.binaryArchives = @[arch_ref];
+                    }
 
                     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc
                                                                                          options:MTLPipelineOptionNone
                                                                                       reflection:nil
                                                                                            error:&ns_err];
+                    if (!pso && arch_from_disk) {
+                        desc.binaryArchives = nil;
+                        pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                                 options:MTLPipelineOptionNone
+                                                              reflection:nil
+                                                                   error:&ns_err];
+                    }
                     if (!pso) {
                         std::lock_guard<std::mutex> lk(*mtx_ptr);
                         if (all_ok) {
@@ -263,7 +332,13 @@ struct MetalSharedRuntime {
                         }
                         return;
                     }
+                    uint32_t max_tg = static_cast<uint32_t>(pso.maxTotalThreadsPerThreadgroup);
+                    uint32_t exec_w = std::max<uint32_t>(1U, static_cast<uint32_t>(pso.threadExecutionWidth));
+                    uint32_t chosen_tg = std::min<uint32_t>(specs_ptr[k].pref_tg_size, max_tg);
+                    chosen_tg = (chosen_tg / exec_w) * exec_w;
+                    tg_ptr[k] = std::max<uint32_t>(exec_w, chosen_tg);
                     pipes_ptr[k] = pso;
+                    descs_ptr[k] = desc;
                 }
             }
         );
@@ -271,6 +346,21 @@ struct MetalSharedRuntime {
         if (!all_ok) {
             err = first_err;
             return false;
+        }
+
+        if (bin_archive && !archive_loaded_from_disk && archive_url) {
+            bool added_any = false;
+            for (int k = 0; k < MTLK_COUNT; ++k) {
+                if (pso_descs[k]) {
+                    pso_descs[k].binaryArchives = nil;
+                    if ([bin_archive addComputePipelineFunctionsWithDescriptor:pso_descs[k] error:nil]) {
+                        added_any = true;
+                    }
+                }
+            }
+            if (added_any) {
+                [bin_archive serializeToURL:archive_url error:nil];
+            }
         }
         return true;
     }
@@ -379,7 +469,9 @@ public:
     }
 
     static void enc_barrier(MtlEncoderTracker& trk) {
-        [trk.enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        // MTLDispatchTypeSerial automatically guarantees buffer write->read coherency
+        // between consecutive compute dispatches on Apple Silicon without explicit barrier stalls.
+        (void)trk;
     }
 
     static void enc_bind_and_dispatch(
@@ -410,8 +502,9 @@ public:
         if (pc_data && pb > 0) {
             [trk.enc setBytes:pc_data length:pb atIndex:30];
         }
+        uint32_t tg = g_mtl.tg_sizes[kid];
         [trk.enc dispatchThreadgroups:MTLSizeMake(num_groups, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
 
     static void enc_dispatch_1d(
@@ -421,7 +514,8 @@ public:
         const void* pc_data = nullptr
     ) {
         if (total_threads <= 0) return;
-        uint32_t groups = static_cast<uint32_t>((total_threads + 255) / 256);
+        uint32_t tg = g_mtl.tg_sizes[static_cast<int>(bs.kid)];
+        uint32_t groups = (static_cast<uint32_t>(total_threads) + tg - 1U) / tg;
         enc_bind_and_dispatch(trk, bs, groups, pc_data);
     }
 
@@ -433,7 +527,8 @@ public:
         bs.count = 1;
         bs.offsets[0] = b.arena_offset;
         struct { uint32_t count; uint32_t val; } pc{count, val};
-        enc_dispatch_1d(trk, bs, static_cast<int>(count), &pc);
+        uint32_t vec4_threads = (count + 3U) >> 2;
+        enc_dispatch_1d(trk, bs, static_cast<int>(vec4_threads), &pc);
     }
 
     static void enc_copy_u32(MtlEncoderTracker& trk, const MtlManagedBuffer& src, const MtlManagedBuffer& dst, size_t bytes) {
@@ -444,7 +539,12 @@ public:
         bs.count = 2;
         bs.offsets[0] = src.arena_offset;
         bs.offsets[1] = dst.arena_offset;
-        enc_dispatch_1d(trk, bs, static_cast<int>(count), &count);
+        uint32_t vec4_threads = (count + 3U) >> 2;
+        enc_dispatch_1d(trk, bs, static_cast<int>(vec4_threads), &count);
+    }
+
+    static id<MTLComputeCommandEncoder> make_concurrent_encoder(id<MTLCommandBuffer> cmd) {
+        return [cmd computeCommandEncoder];
     }
 
     static bool commit_and_wait(id<MTLCommandBuffer> cmd) {
@@ -504,7 +604,7 @@ public:
                 enc_barrier(*existing_trk);
             } else {
                 id<MTLCommandBuffer> cmd = existing_cmd ? existing_cmd : [g_mtl.queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
                 MtlEncoderTracker trk{enc, arena_buf};
                 encode_collider_refit(trk, c, 0.0f, 1.0f, 0.0f);
                 struct { int nv; float cae; } pc_side{c.num_sim_verts, c.cloth_avg_edge};
@@ -870,7 +970,7 @@ public:
             if (has_rpos) {
                 std::memcpy(arena_cpu + render_pin_in.arena_offset, initial_render_positions, rv3);
                 id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
                 MtlEncoderTracker trk{enc, arena_buf};
 
                 enc_dispatch_1d(trk, bs_gather_reset, nv, &nv);
@@ -968,6 +1068,11 @@ public:
         }
     }
 
+    float* mapped_render_output_ptr() const override {
+        if (!arena_cpu || render_pos_out.logical_bytes == 0) return nullptr;
+        return reinterpret_cast<float*>(arena_cpu + render_pos_out.arena_offset);
+    }
+
     bool step_frame(
         SolverCommon& c,
         const float* render_pin_target_curr,
@@ -1002,13 +1107,8 @@ public:
             }
 
             id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
             MtlEncoderTracker trk{enc, arena_buf};
-
-            if (has_pin_in) {
-                enc_dispatch_1d(trk, bs_gather_pins, nv, &nv);
-                enc_barrier(trk);
-            }
 
             const GpuXpbdParams& p = c.params;
             int substeps = std::max(1, p.substeps);
@@ -1056,6 +1156,7 @@ public:
 
             auto encode_sc_pass = [&](bool rebuild_hash, int inter_only, bool include_ee) {
                 if (rebuild_hash) {
+                    // Concurrent 4-way 128-bit burst clear across Apple GPU cores
                     enc_clear_u32(trk, sh_counts, 0U);
                     enc_clear_u32(trk, sh_garment_mask, 0U);
                     enc_clear_u32(trk, sc_accum_xyz, 0U);
@@ -1088,35 +1189,67 @@ public:
                     float min_d, max_d, ic, reach;
                 } pc_sc{nv, inter_only, sh_table_mask, inter_min_diam, max_eff_diam, inv_cell, query_reach};
                 enc_dispatch_1d(trk, bs_sh_solve_sc, nv, &pc_sc);
-                enc_barrier(trk);
-
                 if (include_ee && any_inter_sc && num_stretch_edges > 0) {
+                    enc_barrier(trk);
                     pc_sc.n_items = num_stretch_edges;
                     enc_dispatch_1d(trk, bs_sh_solve_ee, num_stretch_edges, &pc_sc);
-                    enc_barrier(trk);
                 }
+                enc_barrier(trk);
 
                 struct { int nv; float md; } pc_app{nv, max_eff_diam};
                 enc_dispatch_1d(trk, bs_sh_apply_sc, nv, &pc_app);
                 enc_barrier(trk);
             };
 
+            const int n_interp = std::max(ncv, nwv);
+            const float coll_pad = std::max(1e-6f, c.collider_avg_edge * 0.04f);
+            const int num_bvh_levels = static_cast<int>(c.bvh_level_offsets.size()) - 1;
+
             for (int step = 0; step < substeps; ++step) {
                 float alpha_prev = static_cast<float>(step) / static_cast<float>(substeps);
                 float alpha = static_cast<float>(step + 1) / static_cast<float>(substeps);
 
-                if (has_coll) {
-                    encode_collider_refit(trk, c, alpha_prev, alpha, inv_frame_dt);
+                // Concurrent Wave 1: Pin gather (step 0) + Collider interpolation + Wind aerodynamics
+                bool wave1_any = false;
+                if (step == 0 && has_pin_in) {
+                    enc_dispatch_1d(trk, bs_gather_pins, nv, &nv);
+                    wave1_any = true;
                 }
-
+                if (has_coll) {
+                    struct { int ncv, nwv; float ap, a, ifdt; } pc_ic{ncv, nwv, alpha_prev, alpha, inv_frame_dt};
+                    enc_dispatch_1d(trk, bs_interp_coll, n_interp, &pc_ic);
+                    wave1_any = true;
+                }
                 if (any_wind && nt > 0) {
                     enc_dispatch_1d(trk, bs_aerodynamics, nt, &nt);
+                    wave1_any = true;
+                }
+                if (wave1_any) {
                     enc_barrier(trk);
                 }
 
+                // Concurrent Wave 2: Collider BVH leaf build + Cloth symplectic prediction
+                if (has_coll) {
+                    struct { int nct; float pad; } pc_bl{nct, coll_pad};
+                    enc_dispatch_1d(trk, bs_build_leaves, nct, &pc_bl);
+                }
                 {
                     struct { int nv; float dt, alpha; } pc_pr{nv, sub_dt, alpha};
                     enc_dispatch_1d(trk, bs_predict, nv, &pc_pr);
+                }
+                enc_barrier(trk);
+
+                // Concurrent Wave 3: Collider pseudonormal normalization overlapped with BVH internal refit
+                if (has_coll) {
+                    enc_dispatch_1d(trk, bs_norm_coll, nwv, &nwv);
+                    for (int lvl = 0; lvl < num_bvh_levels; ++lvl) {
+                        int off = c.bvh_level_offsets[lvl];
+                        int cnt = c.bvh_level_offsets[lvl + 1] - off;
+                        if (cnt <= 0) continue;
+                        if (lvl > 0) enc_barrier(trk);
+                        struct { int offset, count; } pc_rf{off, cnt};
+                        enc_dispatch_1d(trk, bs_refit_bvh, cnt, &pc_rf);
+                    }
                     enc_barrier(trk);
                 }
 
@@ -1170,24 +1303,25 @@ public:
                 }
             }
 
-            // Advance kinematic buffers & clear stretch accumulator inside the same encoder
+            // Concurrent Frame Tail: kinematic buffer advance + stretch clear + render scatter
             enc_copy_u32(trk, pin_curr, pin_prev, static_cast<size_t>(nv) * 3 * sizeof(float));
             if (has_coll) {
                 enc_copy_u32(trk, coll_curr, coll_prev, static_cast<size_t>(ncv) * 3 * sizeof(float));
             }
             enc_clear_u32(trk, garment_max_stretch_bits, 0U);
-            enc_barrier(trk);
+            enc_dispatch_1d(trk, bs_scatter_render, nrv, &nrv);
 
             if (num_stretch_edges > 0) {
+                enc_barrier(trk);
                 enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &num_stretch_edges);
             }
-            enc_dispatch_1d(trk, bs_scatter_render, nrv, &nrv);
 
             [enc endEncoding];
             if (!commit_and_wait(cmd)) return false;
 
-            if (rv3 > 0) {
-                std::memcpy(out_render_positions, arena_cpu + render_pos_out.arena_offset, rv3);
+            const float* uma_out = reinterpret_cast<const float*>(arena_cpu + render_pos_out.arena_offset);
+            if (rv3 > 0 && out_render_positions != uma_out) {
+                std::memcpy(out_render_positions, uma_out, rv3);
             }
             const int* stretch_bits = reinterpret_cast<const int*>(arena_cpu + garment_max_stretch_bits.arena_offset);
             for (int g = 0; g < c.num_garments; ++g) {

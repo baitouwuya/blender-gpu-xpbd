@@ -2250,7 +2250,12 @@ def test_diagonal_bias_fold_and_triangulation_symmetry() -> None:
     for r in range(n):
         pins_crease[r * n + (n - 1 - r)] = 1.0
 
-    for bk in ("CUDA", "VULKAN"):
+    has_cuda = query_gpu_device("CUDA").available
+    has_metal = query_gpu_device("METAL").available
+    primary_bk = "CUDA" if has_cuda else ("METAL" if has_metal else "AUTO")
+    test_backends = (primary_bk, "VULKAN") if query_gpu_device("VULKAN").available else (primary_bk,)
+
+    for bk in test_backends:
         solver = GpuClothSolver(v_slash, t_slash, pin_weights=pins_crease, weld_tolerance=0.0, backend=bk)
         try:
             p = GpuXpbdParams()
@@ -2309,7 +2314,7 @@ def test_diagonal_bias_fold_and_triangulation_symmetry() -> None:
 
     outs = {}
     for mode_key, (vm, tm) in (("SLASH", (v_slash, t_slash)), ("BACKSLASH", (v_bslash, t_bslash))):
-        solver = GpuClothSolver(vm, tm, pin_weights=pins_center, weld_tolerance=0.0, backend="CUDA")
+        solver = GpuClothSolver(vm, tm, pin_weights=pins_center, weld_tolerance=0.0, backend=primary_bk)
         try:
             p = GpuXpbdParams()
             p.substeps = 16

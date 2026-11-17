@@ -236,4 +236,7 @@ struct IGpuSolverBackend {
         const float* collider_verts_curr,
         float* out_render_positions
     ) = 0;
+
+    // Optional Unified Memory (Apple Silicon Metal UMA) zero-copy render output pointer
+    virtual float* mapped_render_output_ptr() const { return nullptr; }
 };

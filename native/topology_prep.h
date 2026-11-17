@@ -11,12 +11,41 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <queue>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+
+template <typename Fn>
+inline void gpuxpbd_parallel_for_range(size_t total, size_t min_grain, const Fn& fn) {
+#if defined(__APPLE__)
+    if (total >= min_grain * 2) {
+        size_t chunks = std::min<size_t>(16, (total + min_grain - 1) / min_grain);
+        size_t step = (total + chunks - 1) / chunks;
+        const Fn* fn_ptr = &fn;
+        dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+            size_t beg = c * step;
+            if (beg < total) {
+                size_t end = std::min(total, beg + step);
+                (*fn_ptr)(beg, end);
+            }
+        });
+        return;
+    }
+#else
+    (void)min_grain;
+#endif
+    if (total > 0) {
+        fn(0, total);
+    }
+}
 
 struct ColoredEdgeSet {
     std::vector<int> pairs;          // 2 * C: (u, v)
@@ -664,33 +693,39 @@ inline bool prepare_cloth_topology(
     // Pass 2a: Detect split-quad internal diagonals first so both quad mass lumping
     // and perimeter rung hinges are 100% invariant to '/' vs '\' triangulation.
     std::vector<uint8_t> is_diag_edge(num_mesh_edges, 0);
-    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
-        const auto& ue = unique_edges[e_idx];
-        if (ue.opp0 < 0 || ue.opp1 < 0) continue;
-        float len = dist3(ue.u, ue.v);
-        if (len <= 1e-6f) continue;
-        int s_lo = std::min(ue.opp0, ue.opp1);
-        int s_hi = std::max(ue.opp0, ue.opp1);
-        float cross_len = dist3(s_lo, s_hi);
-        if (cross_len <= 1e-6f || cross_len < 0.78f * len || cross_len > 1.22f * len) continue;
-        if (has_mesh_edge(s_lo, s_hi)) continue;
-        float cos_t = 0.0f, th0 = 0.0f, hh = 0.0f;
-        if (eval_rest_hinge(ue.u, ue.v, s_lo, s_hi, len, cos_t, th0, hh) && cos_t > 0.80f) {
-            is_diag_edge[e_idx] = 1;
-            // Symmetrize lumped vertex mass across both triangulations of the quad (1/4 area per corner on rectangles)
-            int i0 = ue.u, i1 = ue.v, i2 = ue.opp0, i3 = ue.opp1;
-            int gid = out.sim_garment_id[i0];
-            float density = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
-            float a_cur0 = tri_area3(i0, i1, i2);
-            float a_cur1 = tri_area3(i0, i1, i3);
-            float a_alt0 = tri_area3(i2, i3, i0);
-            float a_alt1 = tri_area3(i2, i3, i1);
-            float half_d3 = (0.5f * density) * (1.0f / 3.0f);
-            mass[i0] += half_d3 * (a_alt0 - (a_cur0 + a_cur1));
-            mass[i1] += half_d3 * (a_alt1 - (a_cur0 + a_cur1));
-            mass[i2] += half_d3 * ((a_alt0 + a_alt1) - a_cur0);
-            mass[i3] += half_d3 * ((a_alt0 + a_alt1) - a_cur1);
+    gpuxpbd_parallel_for_range(num_mesh_edges, 16384, [&](size_t e_beg, size_t e_end) {
+        for (size_t e_idx = e_beg; e_idx < e_end; ++e_idx) {
+            const auto& ue = unique_edges[e_idx];
+            if (ue.opp0 < 0 || ue.opp1 < 0) continue;
+            float len = dist3(ue.u, ue.v);
+            if (len <= 1e-6f) continue;
+            int s_lo = std::min(ue.opp0, ue.opp1);
+            int s_hi = std::max(ue.opp0, ue.opp1);
+            float cross_len = dist3(s_lo, s_hi);
+            if (cross_len <= 1e-6f || cross_len < 0.78f * len || cross_len > 1.22f * len) continue;
+            if (has_mesh_edge(s_lo, s_hi)) continue;
+            float cos_t = 0.0f, th0 = 0.0f, hh = 0.0f;
+            if (eval_rest_hinge(ue.u, ue.v, s_lo, s_hi, len, cos_t, th0, hh) && cos_t > 0.80f) {
+                is_diag_edge[e_idx] = 1;
+            }
         }
+    });
+    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+        if (!is_diag_edge[e_idx]) continue;
+        const auto& ue = unique_edges[e_idx];
+        // Symmetrize lumped vertex mass across both triangulations of the quad (1/4 area per corner on rectangles)
+        int i0 = ue.u, i1 = ue.v, i2 = ue.opp0, i3 = ue.opp1;
+        int gid = out.sim_garment_id[i0];
+        float density = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
+        float a_cur0 = tri_area3(i0, i1, i2);
+        float a_cur1 = tri_area3(i0, i1, i3);
+        float a_alt0 = tri_area3(i2, i3, i0);
+        float a_alt1 = tri_area3(i2, i3, i1);
+        float half_d3 = (0.5f * density) * (1.0f / 3.0f);
+        mass[i0] += half_d3 * (a_alt0 - (a_cur0 + a_cur1));
+        mass[i1] += half_d3 * (a_alt1 - (a_cur0 + a_cur1));
+        mass[i2] += half_d3 * ((a_alt0 + a_alt1) - a_cur0);
+        mass[i3] += half_d3 * ((a_alt0 + a_alt1) - a_cur1);
     }
 
     out.inv_mass.resize(V, 0.0f);
@@ -810,39 +845,42 @@ inline bool prepare_cloth_topology(
             sorted_edges[dst] = stretch_edges[k];
             sorted_lens[dst] = stretch_lengths[k];
         }
-        for (int u = 0; u < V; ++u) {
-            int beg = se_off[u], end = se_off[u + 1];
-            if (end - beg <= 32) {
-                for (int a = beg + 1; a < end; ++a) {
-                    auto ce = sorted_edges[a];
-                    float cl = sorted_lens[a];
-                    int b = a - 1;
-                    while (b >= beg && sorted_edges[b].second > ce.second) {
-                        sorted_edges[b + 1] = sorted_edges[b];
-                        sorted_lens[b + 1] = sorted_lens[b];
-                        --b;
+        gpuxpbd_parallel_for_range(static_cast<size_t>(V), 16384, [&](size_t u_beg, size_t u_end) {
+            for (size_t u_sz = u_beg; u_sz < u_end; ++u_sz) {
+                int u = static_cast<int>(u_sz);
+                int beg = se_off[u], end = se_off[u + 1];
+                if (end - beg <= 32) {
+                    for (int a = beg + 1; a < end; ++a) {
+                        auto ce = sorted_edges[a];
+                        float cl = sorted_lens[a];
+                        int b = a - 1;
+                        while (b >= beg && sorted_edges[b].second > ce.second) {
+                            sorted_edges[b + 1] = sorted_edges[b];
+                            sorted_lens[b + 1] = sorted_lens[b];
+                            --b;
+                        }
+                        sorted_edges[b + 1] = ce;
+                        sorted_lens[b + 1] = cl;
                     }
-                    sorted_edges[b + 1] = ce;
-                    sorted_lens[b + 1] = cl;
-                }
-            } else {
-                std::vector<int> perm(static_cast<size_t>(end - beg));
-                std::iota(perm.begin(), perm.end(), beg);
-                std::sort(perm.begin(), perm.end(), [&](int a, int b) {
-                    return sorted_edges[a].second < sorted_edges[b].second;
-                });
-                std::vector<std::pair<int, int>> tmp_e(perm.size());
-                std::vector<float> tmp_l(perm.size());
-                for (size_t q = 0; q < perm.size(); ++q) {
-                    tmp_e[q] = sorted_edges[perm[q]];
-                    tmp_l[q] = sorted_lens[perm[q]];
-                }
-                for (size_t q = 0; q < perm.size(); ++q) {
-                    sorted_edges[beg + static_cast<int>(q)] = tmp_e[q];
-                    sorted_lens[beg + static_cast<int>(q)] = tmp_l[q];
+                } else {
+                    std::vector<int> perm(static_cast<size_t>(end - beg));
+                    std::iota(perm.begin(), perm.end(), beg);
+                    std::sort(perm.begin(), perm.end(), [&](int a, int b) {
+                        return sorted_edges[a].second < sorted_edges[b].second;
+                    });
+                    std::vector<std::pair<int, int>> tmp_e(perm.size());
+                    std::vector<float> tmp_l(perm.size());
+                    for (size_t q = 0; q < perm.size(); ++q) {
+                        tmp_e[q] = sorted_edges[perm[q]];
+                        tmp_l[q] = sorted_lens[perm[q]];
+                    }
+                    for (size_t q = 0; q < perm.size(); ++q) {
+                        sorted_edges[beg + static_cast<int>(q)] = tmp_e[q];
+                        sorted_lens[beg + static_cast<int>(q)] = tmp_l[q];
+                    }
                 }
             }
-        }
+        });
         stretch_edges.swap(sorted_edges);
         stretch_lengths.swap(sorted_lens);
     }
@@ -865,22 +903,25 @@ inline bool prepare_cloth_topology(
         for (int k = 0; k < n_dh; ++k) {
             sorted_dh[dh_wr[dihedral_hinges[k].i0]++] = dihedral_hinges[k];
         }
-        for (int u = 0; u < V; ++u) {
-            int beg = dh_off[u], end = dh_off[u + 1];
-            if (end - beg <= 32) {
-                for (int a = beg + 1; a < end; ++a) {
-                    RawDihedralHinge cur = sorted_dh[a];
-                    int b = a - 1;
-                    while (b >= beg && hinge_less(cur, sorted_dh[b])) {
-                        sorted_dh[b + 1] = sorted_dh[b];
-                        --b;
+        gpuxpbd_parallel_for_range(static_cast<size_t>(V), 16384, [&](size_t u_beg, size_t u_end) {
+            for (size_t u_sz = u_beg; u_sz < u_end; ++u_sz) {
+                int u = static_cast<int>(u_sz);
+                int beg = dh_off[u], end = dh_off[u + 1];
+                if (end - beg <= 32) {
+                    for (int a = beg + 1; a < end; ++a) {
+                        RawDihedralHinge cur = sorted_dh[a];
+                        int b = a - 1;
+                        while (b >= beg && hinge_less(cur, sorted_dh[b])) {
+                            sorted_dh[b + 1] = sorted_dh[b];
+                            --b;
+                        }
+                        sorted_dh[b + 1] = cur;
                     }
-                    sorted_dh[b + 1] = cur;
+                } else {
+                    std::sort(sorted_dh.begin() + beg, sorted_dh.begin() + end, hinge_less);
                 }
-            } else {
-                std::sort(sorted_dh.begin() + beg, sorted_dh.begin() + end, hinge_less);
             }
-        }
+        });
         dihedral_hinges.swap(sorted_dh);
     }
 
@@ -944,8 +985,27 @@ inline bool prepare_cloth_topology(
         std::vector<UniqueMeshEdge>().swap(unique_edges);
     }
 
+#if defined(__APPLE__)
+    if (V >= 8192) {
+        const auto* se_ptr = &stretch_edges;
+        const auto* sl_ptr = &stretch_lengths;
+        const auto* dh_ptr = &dihedral_hinges;
+        auto* out_ptr = &out;
+        dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t task_id) {
+            if (task_id == 0) {
+                build_colored_edges(V, *se_ptr, *sl_ptr, out_ptr->stretch_set);
+            } else {
+                build_colored_hinges(V, *dh_ptr, out_ptr->bend_set);
+            }
+        });
+    } else {
+        build_colored_edges(V, stretch_edges, stretch_lengths, out.stretch_set);
+        build_colored_hinges(V, dihedral_hinges, out.bend_set);
+    }
+#else
     build_colored_edges(V, stretch_edges, stretch_lengths, out.stretch_set);
     build_colored_hinges(V, dihedral_hinges, out.bend_set);
+#endif
     build_colored_edges(V, sew_edges, sew_lengths, out.sew_set);
 
     // 4. Sorted 2-hop topological neighborhood CSR & connected components (flat CSR ring1, zero per-vert mallocs)
@@ -1001,49 +1061,126 @@ inline bool prepare_cloth_topology(
     }
     out.num_components = std::max(1, num_comps);
 
-    out.sc_nbr_offsets.assign(V + 1, 0);
-    out.sc_nbr_ids.reserve(static_cast<size_t>(V) * 20);
+    out.sc_nbr_offsets.assign(static_cast<size_t>(V) + 1, 0);
     {
-        std::vector<int> nbr_stamp(V, 0);
-        std::vector<int> tmp_nbrs;
-        tmp_nbrs.reserve(64);
+#if defined(__APPLE__)
+        const size_t n_sc_chunks = (V >= 8192)
+            ? std::min<size_t>(16, (static_cast<size_t>(V) + 8191) / 8192)
+            : 1;
+#else
+        const size_t n_sc_chunks = 1;
+#endif
+        const size_t sc_step = (static_cast<size_t>(V) + n_sc_chunks - 1) / n_sc_chunks;
+        std::vector<std::vector<int>> chunk_nbrs(n_sc_chunks);
+
+        auto build_sc_chunk = [&](size_t cid) {
+            size_t v_beg = cid * sc_step;
+            if (v_beg >= static_cast<size_t>(V)) return;
+            size_t v_end = std::min(static_cast<size_t>(V), v_beg + sc_step);
+            auto& dst_vec = chunk_nbrs[cid];
+            dst_vec.reserve((v_end - v_beg) * 20);
+
+            int inline_buf[64];
+            std::vector<int> overflow_buf;
+
+            for (size_t iv = v_beg; iv < v_end; ++iv) {
+                int i = static_cast<int>(iv);
+                int klen = 0;
+                bool use_overflow = false;
+
+                auto push_unique = [&](int cand) {
+                    if (cand == i) return;
+                    if (!use_overflow) {
+                        for (int m = 0; m < klen; ++m) {
+                            if (inline_buf[m] == cand) return;
+                        }
+                        if (klen < 64) {
+                            inline_buf[klen++] = cand;
+                        } else {
+                            use_overflow = true;
+                            overflow_buf.assign(inline_buf, inline_buf + 64);
+                            overflow_buf.push_back(cand);
+                        }
+                    } else {
+                        for (int existing : overflow_buf) {
+                            if (existing == cand) return;
+                        }
+                        overflow_buf.push_back(cand);
+                    }
+                };
+
+                for (int p = ring1_off[i]; p < ring1_off[i + 1]; ++p) {
+                    int n1 = ring1_nbrs[p];
+                    push_unique(n1);
+                    for (int q = ring1_off[n1]; q < ring1_off[n1 + 1]; ++q) {
+                        push_unique(ring1_nbrs[q]);
+                    }
+                }
+
+                if (!use_overflow) {
+                    for (int a = 1; a < klen; ++a) {
+                        int cur = inline_buf[a];
+                        int b = a - 1;
+                        while (b >= 0 && inline_buf[b] > cur) {
+                            inline_buf[b + 1] = inline_buf[b];
+                            --b;
+                        }
+                        inline_buf[b + 1] = cur;
+                    }
+                    out.sc_nbr_offsets[iv + 1] = klen;
+                    dst_vec.insert(dst_vec.end(), inline_buf, inline_buf + klen);
+                } else {
+                    std::sort(overflow_buf.begin(), overflow_buf.end());
+                    out.sc_nbr_offsets[iv + 1] = static_cast<int>(overflow_buf.size());
+                    dst_vec.insert(dst_vec.end(), overflow_buf.begin(), overflow_buf.end());
+                }
+            }
+        };
+
+#if defined(__APPLE__)
+        if (n_sc_chunks > 1) {
+            const auto* fn_ptr = &build_sc_chunk;
+            dispatch_apply(n_sc_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t cid) {
+                (*fn_ptr)(cid);
+            });
+        } else {
+            build_sc_chunk(0);
+        }
+#else
+        build_sc_chunk(0);
+#endif
+
         for (int i = 0; i < V; ++i) {
-            tmp_nbrs.clear();
-            int stamp = i + 1;
-            nbr_stamp[i] = stamp;
-            for (int p = ring1_off[i]; p < ring1_off[i + 1]; ++p) {
-                int n1 = ring1_nbrs[p];
-                if (nbr_stamp[n1] != stamp) {
-                    nbr_stamp[n1] = stamp;
-                    tmp_nbrs.push_back(n1);
-                }
-                for (int q = ring1_off[n1]; q < ring1_off[n1 + 1]; ++q) {
-                    int n2 = ring1_nbrs[q];
-                    if (nbr_stamp[n2] != stamp) {
-                        nbr_stamp[n2] = stamp;
-                        tmp_nbrs.push_back(n2);
+            out.sc_nbr_offsets[i + 1] += out.sc_nbr_offsets[i];
+        }
+        const size_t total_sc_ids = static_cast<size_t>(out.sc_nbr_offsets[V]);
+        out.sc_nbr_ids.resize(total_sc_ids);
+        if (total_sc_ids > 0) {
+#if defined(__APPLE__)
+            if (n_sc_chunks > 1) {
+                int* dst_base = out.sc_nbr_ids.data();
+                const int* off_base = out.sc_nbr_offsets.data();
+                const auto* chunks_ptr = &chunk_nbrs;
+                dispatch_apply(n_sc_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t cid) {
+                    size_t v_beg = cid * sc_step;
+                    if (v_beg < static_cast<size_t>(V) && !(*chunks_ptr)[cid].empty()) {
+                        std::memcpy(
+                            dst_base + off_base[v_beg],
+                            (*chunks_ptr)[cid].data(),
+                            (*chunks_ptr)[cid].size() * sizeof(int)
+                        );
                     }
-                }
+                });
+            } else if (!chunk_nbrs[0].empty()) {
+                std::memcpy(out.sc_nbr_ids.data(), chunk_nbrs[0].data(), chunk_nbrs[0].size() * sizeof(int));
             }
-            int klen = static_cast<int>(tmp_nbrs.size());
-            if (klen <= 32) {
-                for (int a = 1; a < klen; ++a) {
-                    int cur = tmp_nbrs[a];
-                    int b = a - 1;
-                    while (b >= 0 && tmp_nbrs[b] > cur) {
-                        tmp_nbrs[b + 1] = tmp_nbrs[b];
-                        --b;
-                    }
-                    tmp_nbrs[b + 1] = cur;
-                }
-            } else {
-                std::sort(tmp_nbrs.begin(), tmp_nbrs.end());
+#else
+            if (!chunk_nbrs[0].empty()) {
+                std::memcpy(out.sc_nbr_ids.data(), chunk_nbrs[0].data(), chunk_nbrs[0].size() * sizeof(int));
             }
-            out.sc_nbr_offsets[i] = static_cast<int>(out.sc_nbr_ids.size());
-            out.sc_nbr_ids.insert(out.sc_nbr_ids.end(), tmp_nbrs.begin(), tmp_nbrs.end());
+#endif
         }
     }
-    out.sc_nbr_offsets[V] = static_cast<int>(out.sc_nbr_ids.size());
     if (out.sc_nbr_ids.empty()) {
         out.sc_nbr_ids.push_back(-1);
     }

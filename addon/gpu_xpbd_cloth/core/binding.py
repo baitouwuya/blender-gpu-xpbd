@@ -276,6 +276,10 @@ def _load_dll() -> ctypes.CDLL:
     lib.gpuxpbd_step_frame.argtypes = [ctypes.c_void_p, f_ptr, f_ptr, f_ptr]
     lib.gpuxpbd_step_frame.restype = ctypes.c_int
 
+    if hasattr(lib, "gpuxpbd_get_mapped_output_ptr"):
+        lib.gpuxpbd_get_mapped_output_ptr.argtypes = [ctypes.c_void_p]
+        lib.gpuxpbd_get_mapped_output_ptr.restype = f_ptr
+
     _DLL_CACHE = lib
     return lib
 
@@ -433,7 +437,12 @@ class GpuClothSolver:
         self._handle = handle
         b_id = self._lib.gpuxpbd_get_solver_backend(handle)
         self.active_backend: str = BACKEND_ID_TO_NAME.get(b_id, "CUDA")
-        self._out_buf = np.empty((self.num_render_verts, 3), dtype=np.float32)
+        uma_fn = getattr(self._lib, "gpuxpbd_get_mapped_output_ptr", None)
+        uma_ptr = uma_fn(handle) if (uma_fn is not None and self.num_render_verts > 0) else None
+        if uma_ptr:
+            self._out_buf = np.ctypeslib.as_array(uma_ptr, shape=(self.num_render_verts, 3))
+        else:
+            self._out_buf = np.empty((self.num_render_verts, 3), dtype=np.float32)
         self._out_readonly = self._out_buf.view()
         self._out_readonly.flags.writeable = False
         self._stretch_buf = np.ones(self.num_garments, dtype=np.float32)
@@ -453,6 +462,10 @@ class GpuClothSolver:
 
     def close(self) -> None:
         if self._handle:
+            empty_out = np.empty((0, 3), dtype=np.float32)
+            empty_out.flags.writeable = False
+            self._out_readonly = empty_out
+            self._out_buf = np.empty((0, 3), dtype=np.float32)
             self._lib.gpuxpbd_destroy(self._handle)
             self._handle = None
 

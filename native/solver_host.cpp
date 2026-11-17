@@ -567,3 +567,11 @@ GPUXPBD_API int gpuxpbd_step_frame(
     return (s->backend && s->backend->step_frame(s->common, render_pin_target_curr, collider_verts_curr, out_render_positions)) ? 1 : 0;
     GPUXPBD_GUARD_END_RET(0)
 }
+
+GPUXPBD_API float* gpuxpbd_get_mapped_output_ptr(void* handle) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle) return nullptr;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    return s->backend ? s->backend->mapped_render_output_ptr() : nullptr;
+    GPUXPBD_GUARD_END_RET(nullptr)
+}
