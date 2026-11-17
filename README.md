@@ -1,4 +1,4 @@
-# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.1.0)
+# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.2.0)
 
 专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
 - **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
@@ -44,6 +44,8 @@
 | 高精度重型服装（CUDA 交互档） | 40,401 顶点 / 80,000 三角面 / 240,000 约束 + 4,096 面动态角色 BVH + 自碰撞 + 风场 | `8 Substeps × 2 GS` | **2.54 ms** | **393 FPS** | 实时视口交互 |
 | 高精度重型服装（Vulkan 交互档） | 40,401 顶点 / 80,000 三角面 / 240,000 约束 + 空间哈希自碰撞 | `8 Substeps × 2 GS` | **3.41 ms** | **293 FPS** | 通用跨厂商 Compute |
 | 高精度重型服装（CUDA 烘焙档） | 40,401 顶点 / 80,000 三角面 / 240,000 约束 + 4,096 面动态角色 BVH + 自碰撞 + 风场 | `16 Substeps × 3 GS` | **6.59 ms** | **152 FPS** | 高质量离线烘焙 |
+| 超大规模高精度布料（25 万顶点） | 250,000 顶点 / 498,002 三角面 / ~150 万约束 + 动态角色 BVH + 自碰撞 + 风场 | `8 Substeps × 2 GS` | **14.43 ms** | **69 FPS** | C++ 拓扑初始化仅 `136 ms` |
+| 百万顶点极限布料（100 万顶点） | 1,000,000 顶点 / 1,996,002 三角面 / ~599 万约束 + 动态角色 BVH + 自碰撞 (`2^20` 桶) | `8 Substeps × 2 GS` | **58.75 ms** | **17 FPS** | 峰值吞吐 **4.35 GCPS**，初始化 `691 ms` |
 
 ---
 
@@ -74,6 +76,7 @@ gpu-xpbd-cloth/
 │   └── gpu_xpbd_cloth/             # Blender 5.3 标准 Extension 包
 │       ├── blender_manifest.toml
 │       ├── __init__.py
+│       ├── geonodes.py              # 原版风格几何节点组（GPU Cloth Dynamics / GPU Collider / GPU Pin Positions）与时间轴实时引擎
 │       ├── i18n.py                  # 中英双语国际化引擎（原生 bpy.app.translations + 独立界面语言切换）
 │       ├── presets.py               # 6 组物理标定面料预设
 │       ├── properties.py            # Object / Scene RNA 属性组与插件偏好设置
@@ -93,7 +96,7 @@ gpu-xpbd-cloth/
 │           ├── gpu_xpbd.dll         # Windows 原生动态库（CUDA + Vulkan）
 │           └── libgpu_xpbd.dylib    # macOS arm64 原生动态库（Metal + Vulkan）
 └── tests/
-    └── test_blender53_e2e.py        # 13 阶段 Blender 5.3 端到端测试（含多后端精度对标、中英国际化与内存安全校验）
+    └── test_blender53_e2e.py        # 14 阶段 Blender 5.3 端到端测试（含多后端精度对标、几何节点工作流、中英国际化与内存安全校验）
 ```
 
 ---
@@ -111,7 +114,7 @@ python build.py --package
 命令行一键安装并启用：
 
 ```powershell
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.1.0-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.0-windows_x64.zip"
 ```
 
 或在 Blender 5.3 界面打开 **Edit > Preferences > Get Extensions > 右上角下拉菜单 > Install from Disk...** 选择 `.zip` 包。
@@ -124,6 +127,10 @@ blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth
    - 在 **Fabric & Solver Quality** 选择面料预设（如 `Pleated Skirt / Wool` 或 `Silk / Chiffon`）。
    - 在 **Skinned Pins & LRA Tethers** 选择腰头/领口/肩部固定顶点组（`Pin Vertex Group`）。
    - 点击 **Bake GPU Cache (.pc2)** 高速烘焙时间轴动画；烘焙完成后查看面板顶部的 **Stability PASS / WARNING** 自检报告（最大边长拉伸比与抖动顶点数）。
+
+#### 几何节点工作流（与 Blender 原版 XPBD 操作一致）
+- **添加修改器**：在 `添加修改器 > 物理`（或侧边栏快捷栏）直接添加 **`GPU Cloth Dynamics`**（布料）与 **`GPU Collider`**（碰撞体）；若物体已有原版 CPU `Cloth Dynamics` 修改器，可一键切换至 GPU。
+- **节点编辑器内连线**：在几何节点编辑器按 `Shift + A > 模拟 (Simulation)` 插入 **`GPU Cloth Dynamics`**、**`GPU Collider`** 或 **`GPU Pin Positions`**，支持上游程序化生成网格、用 Field 场连线驱动 `Pin Group` / `Stretchiness` / `Bendiness` / `Friction` / `Collision Radius`，向后游节点输出解算后 `Geometry` 与 `Residual Error`（拉伸比场），并支持按**空格键直接播放时间轴实时 GPU 解算**或一键烘焙 `.pc2` 缓存。
 
 ### 4. 运行自动化端到端测试
 

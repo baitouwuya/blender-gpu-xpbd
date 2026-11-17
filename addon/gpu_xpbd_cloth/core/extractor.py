@@ -163,6 +163,11 @@ class ClothMeshData:
     thickness_mult: Optional[np.ndarray] = None     # (V,) float32
     friction_mult: Optional[np.ndarray] = None      # (V,) float32
     missing_vertex_groups: List[Tuple[str, str]] = field(default_factory=list)
+    is_gn_cloth: bool = False
+    gn_raw_stretch: Optional[np.ndarray] = None
+    gn_raw_bend: Optional[np.ndarray] = None
+    gn_raw_friction: Optional[np.ndarray] = None
+    gn_raw_radius: Optional[np.ndarray] = None
 
 
 def extract_vertex_groups_batch(
@@ -241,6 +246,15 @@ def extract_vertex_group_weights(
     return res["Group"]
 
 
+def _read_point_float_attr(mesh: bpy.types.Mesh, attr_name: str, num_verts: int) -> Optional[np.ndarray]:
+    attr = mesh.attributes.get(attr_name)
+    if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT" or len(attr.data) != num_verts:
+        return None
+    out = np.empty(num_verts, dtype=np.float32)
+    attr.data.foreach_get("value", out)
+    return out
+
+
 def extract_cloth_topology(
     obj: bpy.types.Object,
     depsgraph: bpy.types.Depsgraph,
@@ -250,6 +264,117 @@ def extract_cloth_topology(
 ) -> ClothMeshData:
     if obj.type != "MESH" or not isinstance(obj.data, bpy.types.Mesh):
         raise TypeError(f"Object '{obj.name}' is not a Mesh object.")
+
+    from ..geonodes import (
+        ATTR_BEND,
+        ATTR_FRICTION,
+        ATTR_PIN,
+        ATTR_RADIUS,
+        ATTR_STRETCH,
+        find_gn_cloth_binding,
+        has_active_gn_collider,
+        is_internal_carrier,
+        resolve_gn_cloth_settings,
+        suspend_gn_post_cloth_for_sample,
+    )
+    _ = has_active_gn_collider, is_internal_carrier
+
+    gn_binding = find_gn_cloth_binding(obj)
+    if gn_binding is not None:
+        with suspend_gn_post_cloth_for_sample(gn_binding):
+            dg_gn = bpy.context.evaluated_depsgraph_get()
+            ev_obj = obj.evaluated_get(dg_gn)
+            ev_mesh = ev_obj.to_mesh()
+            try:
+                num_verts = len(ev_mesh.vertices)
+                if num_verts == 0:
+                    raise ValueError(f"Geometry Nodes cloth '{obj.name}' evaluated to 0 vertices.")
+
+                base_local = np.empty(num_verts * 3, dtype=np.float32)
+                ev_mesh.vertices.foreach_get("co", base_local)
+                base_local = base_local.reshape((num_verts, 3))
+                eval_world = transform_points(base_local, ev_obj.matrix_world)
+
+                ev_mesh.calc_loop_triangles()
+                num_tris = len(ev_mesh.loop_triangles)
+                if num_tris == 0:
+                    raise ValueError(f"Geometry Nodes cloth '{obj.name}' has 0 triangles.")
+                tris = np.empty(num_tris * 3, dtype=np.int32)
+                ev_mesh.loop_triangles.foreach_get("vertices", tris)
+                tris = tris.reshape((num_tris, 3))
+
+                gn_sew_enabled = bool(gn_binding.get_value("Sewing Springs", True))
+                if gn_sew_enabled and len(ev_mesh.edges) > 0:
+                    num_edges = len(ev_mesh.edges)
+                    loose_flags = np.empty(num_edges, dtype=bool)
+                    ev_mesh.edges.foreach_get("is_loose", loose_flags)
+                    if np.any(loose_flags):
+                        all_edges = np.empty(num_edges * 2, dtype=np.int32)
+                        ev_mesh.edges.foreach_get("vertices", all_edges)
+                        sew_edges = np.ascontiguousarray(all_edges.reshape((num_edges, 2))[loose_flags], dtype=np.int32)
+                    else:
+                        sew_edges = np.empty((0, 2), dtype=np.int32)
+                else:
+                    sew_edges = np.empty((0, 2), dtype=np.int32)
+
+                pin_arr = _read_point_float_attr(ev_mesh, ATTR_PIN, num_verts)
+                pin_weights = (
+                    np.clip(pin_arr, 0.0, 1.0).astype(np.float32)
+                    if pin_arr is not None
+                    else np.zeros(num_verts, dtype=np.float32)
+                )
+
+                missing_groups: List[Tuple[str, str]] = []
+                if gn_binding.is_top_level_modifier:
+                    bound_attr = gn_binding.get_attribute_binding("Pin Group")
+                    if bound_attr is not None:
+                        pname = bound_attr.strip()
+                        if not pname:
+                            pin_weights.fill(0.0)
+                        elif pname not in obj.vertex_groups and pname not in obj.data.attributes:
+                            missing_groups.append(("Pin", pname))
+                            pin_weights.fill(0.0)
+
+                raw_stretch = _read_point_float_attr(ev_mesh, ATTR_STRETCH, num_verts)
+                raw_bend = _read_point_float_attr(ev_mesh, ATTR_BEND, num_verts)
+                raw_fric = _read_point_float_attr(ev_mesh, ATTR_FRICTION, num_verts)
+                raw_rad = _read_point_float_attr(ev_mesh, ATTR_RADIUS, num_verts)
+            finally:
+                ev_obj.to_mesh_clear()
+
+        rs = resolve_gn_cloth_settings(
+            gn_binding,
+            field_stretch=raw_stretch,
+            field_bend=raw_bend,
+            field_friction=raw_fric,
+            field_radius=raw_rad,
+        )
+        mods = list(obj.modifiers)
+        gn_idx = mods.index(gn_binding.modifier)
+        has_deformers = (
+            (not gn_binding.is_top_level_modifier)
+            or any(m.show_viewport and m.type not in ("CLOTH", "COLLISION") for m in mods[:gn_idx])
+            or bool(obj.data.shape_keys and len(obj.data.shape_keys.key_blocks) > 1)
+        )
+
+        return ClothMeshData(
+            rest_world_pos=eval_world,
+            base_local_pos=base_local,
+            triangles=tris,
+            sewing_edges=sew_edges,
+            pin_weights=pin_weights,
+            has_pre_deformers=has_deformers,
+            stretch_comp_mult=rs.stretch_comp_mult,
+            bend_comp_mult=rs.bend_comp_mult,
+            thickness_mult=rs.thickness_mult,
+            friction_mult=rs.friction_mult,
+            missing_vertex_groups=missing_groups,
+            is_gn_cloth=True,
+            gn_raw_stretch=raw_stretch,
+            gn_raw_bend=raw_bend,
+            gn_raw_friction=raw_fric,
+            gn_raw_radius=raw_rad,
+        )
 
     base_mesh: bpy.types.Mesh = obj.data
     num_verts = len(base_mesh.vertices)
@@ -357,10 +482,23 @@ def sample_cloth_skinned_world_positions(
     has_pre_deformers: bool,
     out: Optional[np.ndarray] = None,
     scratch_1d: Optional[np.ndarray] = None,
+    ignore_gn_carrier: bool = False,
 ) -> np.ndarray:
-    """Evaluates pre-cloth deformed positions (e.g. Armature skinning) in World Space."""
+    """Evaluates pre-cloth deformed positions (e.g. Armature skinning or upstream GN) in World Space."""
     if not has_pre_deformers:
-        return transform_points(base_local_pos, obj.matrix_world, out=out)
+        ev_mw = obj.evaluated_get(depsgraph).matrix_world
+        return transform_points(base_local_pos, ev_mw, out=out)
+
+    if not ignore_gn_carrier:
+        from ..geonodes import find_gn_cloth_binding, suspend_gn_post_cloth_for_sample
+
+        gn_binding = find_gn_cloth_binding(obj)
+        if gn_binding is not None:
+            with suspend_gn_post_cloth_for_sample(gn_binding):
+                dg_gn = bpy.context.evaluated_depsgraph_get()
+                return sample_cloth_skinned_world_positions(
+                    obj, dg_gn, base_local_pos, True, out=out, scratch_1d=scratch_1d, ignore_gn_carrier=True
+                )
 
     ev_obj = obj.evaluated_get(depsgraph)
     ev_mesh = ev_obj.to_mesh()
@@ -389,18 +527,31 @@ class ColliderSet:
 
 
 def gather_collider_objects(scene: bpy.types.Scene, cloth_obj: bpy.types.Object) -> List[bpy.types.Object]:
-    """Collects unique mesh collider objects from object settings, collection, and scene role."""
+    """Collects unique mesh collider objects from GN sockets, object settings, collection, and scene role."""
+    from ..geonodes import find_gn_cloth_binding, has_active_gn_collider, is_internal_carrier
+
     cfg = cloth_obj.gpuxpbd
     seen = set()
     result: List[bpy.types.Object] = []
 
     def add_candidate(o: Optional[bpy.types.Object]) -> None:
-        if o is None or o == cloth_obj or o.type != "MESH":
+        if o is None or o == cloth_obj or o.type != "MESH" or is_internal_carrier(o):
             return
         if o.as_pointer() in seen:
             return
         seen.add(o.as_pointer())
         result.append(o)
+
+    gn_binding = find_gn_cloth_binding(cloth_obj)
+    if gn_binding is not None:
+        b_obj = gn_binding.get_value("Body Collider", None)
+        if b_obj is not None:
+            add_candidate(b_obj)
+        eff_col = gn_binding.get_value("Effectors Collection", None)
+        if eff_col is not None and is_rna_alive(eff_col):
+            for o in eff_col.all_objects:
+                if not o.hide_get():
+                    add_candidate(o)
 
     if cfg.collider_object is not None:
         add_candidate(cfg.collider_object)
@@ -410,7 +561,9 @@ def gather_collider_objects(scene: bpy.types.Scene, cloth_obj: bpy.types.Object)
             add_candidate(o)
 
     for o in scene.objects:
-        if getattr(o, "gpuxpbd", None) is not None and o.gpuxpbd.role == "COLLIDER" and o.gpuxpbd.collider_enabled:
+        if o.hide_get() or is_internal_carrier(o):
+            continue
+        if (getattr(o, "gpuxpbd", None) is not None and o.gpuxpbd.role == "COLLIDER" and o.gpuxpbd.collider_enabled) or has_active_gn_collider(o):
             add_candidate(o)
 
     return result

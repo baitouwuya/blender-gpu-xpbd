@@ -7,9 +7,18 @@
 constexpr int GPUXPBD_ABI_VERSION = 100;
 constexpr int GPUXPBD_SH_TABLE_SIZE = 262144;
 constexpr int GPUXPBD_SH_TABLE_MASK = 262143;
+constexpr int GPUXPBD_SH_MAX_TABLE_SIZE = 1048576;
 constexpr int GPUXPBD_SH_MAX_CELL_TRIS = 256;
 constexpr float GPUXPBD_FP_SCALE = 1048576.0f;
 constexpr float GPUXPBD_INV_FP_SCALE = 1.0f / 1048576.0f;
+
+#ifndef __CUDACC_RTC__
+constexpr int choose_sh_table_size(int num_sim_tris) {
+    if (num_sim_tris > 786432) return 1048576; // 2^20 buckets for >786k tris (500k..1M+ verts)
+    if (num_sim_tris > 262144) return 524288;  // 2^19 buckets for >262k tris (130k..400k verts)
+    return 262144;                             // 2^18 buckets default
+}
+#endif
 
 // Multi-backend selector (kept plain int in C ABI for ctypes / FFI portability)
 enum GpuXpbdBackendKind : int {
@@ -243,13 +252,18 @@ struct SelfCollisionArgs {
     GPUXPBD_CPTR(float) fric_mult;
     GPUXPBD_CPTR(int) cell_starts;
     GPUXPBD_CPTR(int) cell_counts;
+    GPUXPBD_CPTR(unsigned int) cell_garment_mask;
     GPUXPBD_CPTR(int) sorted_tri_ids;
     GPUXPBD_PTR(int) sc_accum_xyz;
     GPUXPBD_PTR(int) sc_accum_cnt;
     int num_items;
     int inter_only;
+    int sh_table_mask;
     float inter_min_diameter;
+    float max_eff_diam;
     float inv_cell_size;
+    float query_reach;
+    int pad0;
 };
 
 struct BodyDetectArgs {

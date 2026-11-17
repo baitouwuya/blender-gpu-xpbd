@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v1.6).
+Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.0).
 Shared by both Timeline Cache Baking (synchronous & modal) and Real-Time Live Drape:
   - Canonical order-independent multi-garment discovery & per-garment GPU material configs
   - Native C++ per-garment UV-seam welding (eliminates duplicate Python KDTree welding)
@@ -67,21 +67,35 @@ def discover_coupled_garments(
     Deterministically discovers all coupled Cloth Garment objects in canonical `(name, ptr)` order.
     Guarantees 100% bit-identical co-simulation regardless of which garment is active when starting Bake/Live.
     """
-    if not primary_obj.gpuxpbd.collide_other_garments:
+    from ..geonodes import find_gn_cloth_binding, is_internal_carrier
+
+    prim_gn = find_gn_cloth_binding(primary_obj)
+    if prim_gn is not None:
+        if not bool(prim_gn.get_value("Self Collision", True)):
+            return [primary_obj]
+    elif not primary_obj.gpuxpbd.collide_other_garments:
         return [primary_obj]
 
     cands: List[bpy.types.Object] = []
     seen = set()
     for ob in [primary_obj] + list(scene.objects):
         if (
-            ob is not None
-            and ob.type == "MESH"
-            and (ob == primary_obj or not ob.hide_get())
+            ob is None
+            or ob.type != "MESH"
+            or is_internal_carrier(ob)
+            or (ob != primary_obj and ob.hide_get())
+            or ob.as_pointer() in seen
+        ):
+            continue
+        ob_gn = find_gn_cloth_binding(ob)
+        is_coupled_gn = ob_gn is not None and bool(ob_gn.get_value("Self Collision", True))
+        is_coupled_std = (
+            ob_gn is None
             and getattr(ob, "gpuxpbd", None) is not None
             and ob.gpuxpbd.role == "CLOTH"
             and ob.gpuxpbd.collide_other_garments
-            and ob.as_pointer() not in seen
-        ):
+        )
+        if is_coupled_gn or is_coupled_std:
             seen.add(ob.as_pointer())
             cands.append(ob)
 
@@ -104,7 +118,10 @@ _ACTIVE_SESSIONS: "weakref.WeakSet[SimulationSession]" = weakref.WeakSet()
 
 
 def close_all_active_sessions() -> int:
-    """Safely closes any active Bake / Live Drape GPU sessions (invoked on .blend load_pre & addon unregister)."""
+    """Safely closes any active Bake / Live Drape / GN Timeline GPU sessions."""
+    from ..geonodes import close_gn_timeline_session
+
+    close_gn_timeline_session()
     closed = 0
     for sess in list(_ACTIVE_SESSIONS):
         try:
@@ -140,6 +157,11 @@ class SimulationSession:
         self._stack = ExitStack()
         self.solver: Optional[GpuClothSolver] = None
         self.cloth_datas: List[ClothMeshData] = []
+        self.gn_bindings: List[Optional[object]] = []
+        self.gn_resolved: List[Optional[object]] = []
+        self.gn_carriers: List[Optional[bpy.types.Object]] = []
+        self.gn_edges: List[Optional[Tuple[np.ndarray, np.ndarray]]] = []
+        self.last_world_frames: List[Optional[np.ndarray]] = []
         self.render_slices: List[Tuple[int, int]] = []
         self.orig_mws: List = []
         self.auto_arms: List[Optional[bpy.types.Object]] = []
@@ -177,6 +199,16 @@ class SimulationSession:
             return False
 
     def open(self, context: bpy.types.Context) -> "SimulationSession":
+        from ..geonodes import (
+            build_unique_mesh_edges,
+            close_gn_timeline_session,
+            ensure_gn_carrier_object,
+            find_gn_cloth_binding,
+            resolve_gn_cloth_settings,
+        )
+        from .pc2_io import remove_mesh_cache_modifier
+
+        close_gn_timeline_session()
         _ACTIVE_SESSIONS.add(self)
         try:
             if self.for_bake:
@@ -185,6 +217,16 @@ class SimulationSession:
 
             self.orig_mws = [g.matrix_world.copy() for g in self.garment_objs]
             self.arm_moved_flags = [False] * self.num_garments
+            self.gn_bindings = [find_gn_cloth_binding(g) for g in self.garment_objs]
+            self.gn_resolved = [None] * self.num_garments
+            self.gn_carriers = [None] * self.num_garments
+            self.gn_edges = [None] * self.num_garments
+            self.last_world_frames = [None] * self.num_garments
+
+            if self.for_bake:
+                for b in self.gn_bindings:
+                    if b is not None:
+                        b.set_value("_Cache Active", False)
 
             init_stack = self._stack if self.for_bake else ExitStack()
             with ExitStack() as temp_live_stack:
@@ -217,8 +259,8 @@ class SimulationSession:
                 garment_ptrs = {g.as_pointer() for g in self.garment_objs}
                 coll_seen = set()
                 coll_objs: List[bpy.types.Object] = []
-                for g in self.garment_objs:
-                    if g.gpuxpbd.enable_body_collision:
+                for g, cd in zip(self.garment_objs, self.cloth_datas):
+                    if cd.is_gn_cloth or g.gpuxpbd.enable_body_collision:
                         for co in gather_collider_objects(self.scene, g):
                             if co.as_pointer() not in garment_ptrs and co.as_pointer() not in coll_seen:
                                 coll_seen.add(co.as_pointer())
@@ -237,7 +279,7 @@ class SimulationSession:
             self.render_slices = []
 
             v_off = 0
-            for gi, (g, cd) in enumerate(zip(self.garment_objs, self.cloth_datas)):
+            for gi, (g, cd, gn_b) in enumerate(zip(self.garment_objs, self.cloth_datas, self.gn_bindings)):
                 nv = cd.rest_world_pos.shape[0]
                 rest_chunks.append(cd.rest_world_pos)
                 tri_chunks.append(cd.triangles + v_off)
@@ -245,8 +287,27 @@ class SimulationSession:
                     sew_chunks.append(cd.sewing_edges + v_off)
                 pin_chunks.append(cd.pin_weights)
                 gid_chunks.append(np.full(nv, gi, dtype=np.int32))
-                densities.append(float(g.gpuxpbd.fabric_density))
-                weld_tols.append(float(g.gpuxpbd.weld_distance) if g.gpuxpbd.weld_uv_seams else 0.0)
+                if gn_b is not None and cd.is_gn_cloth:
+                    rs = resolve_gn_cloth_settings(
+                        gn_b,
+                        field_stretch=cd.gn_raw_stretch,
+                        field_bend=cd.gn_raw_bend,
+                        field_friction=cd.gn_raw_friction,
+                        field_radius=cd.gn_raw_radius,
+                    )
+                    self.gn_resolved[gi] = rs
+                    densities.append(float(rs.fabric_density))
+                    weld_tols.append(0.0002 if rs.weld_uv_seams else 0.0)
+                    car = ensure_gn_carrier_object(
+                        self.scene, g, cd.rest_world_pos, cd.triangles, binding=gn_b
+                    )
+                    if self.for_bake:
+                        remove_mesh_cache_modifier(car, delete_file=False)
+                    self.gn_carriers[gi] = car
+                    self.gn_edges[gi] = build_unique_mesh_edges(cd.rest_world_pos, cd.triangles)
+                else:
+                    densities.append(float(g.gpuxpbd.fabric_density))
+                    weld_tols.append(float(g.gpuxpbd.weld_distance) if g.gpuxpbd.weld_uv_seams else 0.0)
                 self.render_slices.append((v_off, v_off + nv))
                 v_off += nv
 
@@ -328,26 +389,59 @@ class SimulationSession:
             raise
 
     def sync_parameters(self, preroll_step: Optional[Tuple[int, int]] = None) -> None:
+        from ..geonodes import resolve_gn_cloth_settings
+
         assert self.solver is not None
         self.fps = max(1.0, scene_fps(self.scene))
 
-        # Global substep / iteration schedule
-        g_params = self.garment_objs[0].gpuxpbd.to_c_params(self.fps)
-        g_params.substeps = max(g.gpuxpbd.substeps for g in self.garment_objs)
-        g_params.constraint_iters = max(g.gpuxpbd.constraint_iters for g in self.garment_objs)
-        g_params.self_collision_interval = min(g.gpuxpbd.self_collision_interval for g in self.garment_objs)
-        g_params.frame_dt = 1.0 / max(1.0, self.fps)
-        self.solver.set_params(g_params)
-
-        # Exact per-garment physical material & collision configs
+        # Refresh live GN scalar tweaks when no per-vertex Field override is active
+        substeps_list: List[int] = []
+        iters_list: List[int] = []
+        intervals_list: List[int] = []
         g_cfgs: List[GpuXpbdGarmentConfig] = []
-        for g in self.garment_objs:
-            sew_override = None
-            if preroll_step is not None and g.gpuxpbd.enable_sewing and g.gpuxpbd.pre_roll_frames > 1:
-                pr_idx, pr_total = preroll_step
-                prog = min(1.0, float(pr_idx + 1) / float(max(1, g.gpuxpbd.pre_roll_frames)))
-                sew_override = (1.0 - prog) + prog * g.gpuxpbd.sew_rest_scale
-            g_cfgs.append(g.gpuxpbd.to_garment_config(sew_scale_override=sew_override))
+        first_params: Optional[GpuXpbdParams] = None
+
+        for gi, (g, cd, gn_b) in enumerate(zip(self.garment_objs, self.cloth_datas, self.gn_bindings)):
+            if gn_b is not None and cd.is_gn_cloth:
+                rs = self.gn_resolved[gi]
+                if rs is None or (
+                    cd.gn_raw_stretch is None
+                    and cd.gn_raw_bend is None
+                    and cd.gn_raw_friction is None
+                    and cd.gn_raw_radius is None
+                ):
+                    rs = resolve_gn_cloth_settings(gn_b)
+                    self.gn_resolved[gi] = rs
+                if first_params is None:
+                    first_params = rs.to_c_params(self.fps)
+                substeps_list.append(rs.substeps)
+                iters_list.append(rs.constraint_iters)
+                intervals_list.append(1)
+                sew_override = None
+                if preroll_step is not None and rs.enable_sewing and g.gpuxpbd.pre_roll_frames > 1:
+                    pr_idx, _pr_total = preroll_step
+                    prog = min(1.0, float(pr_idx + 1) / float(max(1, g.gpuxpbd.pre_roll_frames)))
+                    sew_override = 1.0 - prog
+                g_cfgs.append(rs.to_garment_config(sew_scale_override=sew_override))
+            else:
+                if first_params is None:
+                    first_params = g.gpuxpbd.to_c_params(self.fps)
+                substeps_list.append(g.gpuxpbd.substeps)
+                iters_list.append(g.gpuxpbd.constraint_iters)
+                intervals_list.append(g.gpuxpbd.self_collision_interval)
+                sew_override = None
+                if preroll_step is not None and g.gpuxpbd.enable_sewing and g.gpuxpbd.pre_roll_frames > 1:
+                    pr_idx, _pr_total = preroll_step
+                    prog = min(1.0, float(pr_idx + 1) / float(max(1, g.gpuxpbd.pre_roll_frames)))
+                    sew_override = (1.0 - prog) + prog * g.gpuxpbd.sew_rest_scale
+                g_cfgs.append(g.gpuxpbd.to_garment_config(sew_scale_override=sew_override))
+
+        assert first_params is not None
+        first_params.substeps = max(substeps_list)
+        first_params.constraint_iters = max(iters_list)
+        first_params.self_collision_interval = min(intervals_list)
+        first_params.frame_dt = 1.0 / max(1.0, self.fps)
+        self.solver.set_params(first_params)
         self.solver.set_garment_configs(g_cfgs)
 
     def _run_preroll(self, comb_rest: np.ndarray) -> None:
@@ -416,7 +510,11 @@ class SimulationSession:
         ):
             g_world = sim_out[r0:r1]
             mon.update(frame, g_world, gpu_max_edge_ratio=float(gpu_stretches[gi]))
-            wr.append_frame(world_to_local_points(g_world, omw, out=lbuf))
+            if self.gn_carriers[gi] is not None:
+                wr.append_frame(g_world)
+                self.last_world_frames[gi] = g_world.copy()
+            else:
+                wr.append_frame(world_to_local_points(g_world, omw, out=lbuf))
 
     def step_live_frame(self, context: bpy.types.Context) -> Tuple[np.ndarray, float]:
         """Advances 1 interactive frame across all coupled garments, supporting posed Armatures."""
@@ -529,10 +627,25 @@ class SimulationSession:
         # Close solver & flush .pc2 files + restore suspended modifier/parent state BEFORE binding MeshCache
         self.close()
 
-        for g, p_path in zip(self.garment_objs, self.pc2_paths):
-            if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
-                g.data.shape_keys.key_blocks[LIVE_SHAPEKEY_NAME].mute = True
-            ensure_mesh_cache_modifier(g, p_path, self.f_start)
+        from ..geonodes import compute_vertex_stretch_ratios, update_gn_carrier_frame
+
+        for gi, (g, p_path) in enumerate(zip(self.garment_objs, self.pc2_paths)):
+            car = self.gn_carriers[gi]
+            gn_b = self.gn_bindings[gi]
+            if car is not None and gn_b is not None:
+                last_w = self.last_world_frames[gi]
+                epair = self.gn_edges[gi]
+                if last_w is not None and epair is not None:
+                    ratios = compute_vertex_stretch_ratios(last_w, epair[0], epair[1])
+                    update_gn_carrier_frame(car, last_w, ratios)
+                ensure_mesh_cache_modifier(car, p_path, self.f_start)
+                gn_b.set_value("_Cache Carrier", car)
+                gn_b.set_value("_Cache Active", True)
+                g.update_tag()
+            else:
+                if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
+                    g.data.shape_keys.key_blocks[LIVE_SHAPEKEY_NAME].mute = True
+                ensure_mesh_cache_modifier(g, p_path, self.f_start)
 
         p_idx = self.primary_idx
         p_cfg = self.garment_objs[p_idx].gpuxpbd

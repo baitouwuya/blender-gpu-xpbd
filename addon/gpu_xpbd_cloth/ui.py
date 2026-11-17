@@ -11,6 +11,11 @@ import bpy
 
 from .core.binding import GpuDeviceInfo, query_gpu_device
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME
+from .geonodes import (
+    find_gn_cloth_binding,
+    find_native_blender_cloth_gn_modifier,
+    has_active_gn_cloth,
+)
 from .i18n import LANGUAGE_ENUM_ITEMS, get_ui_language, tr_iface
 
 _CACHED_DEVICE_INFO: dict[str, GpuDeviceInfo] = {}
@@ -192,16 +197,39 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
             return
 
         cfg = obj.gpuxpbd
+        gn_b = find_gn_cloth_binding(obj)
+        nat_mod = find_native_blender_cloth_gn_modifier(obj)
+
         col = layout.column(align=True)
         _prop(col, cfg, "role", expand=True)
 
-        if cfg.role == "COLLIDER":
+        gn_box = layout.box()
+        if nat_mod is not None:
+            _op(
+                gn_box,
+                "gpuxpbd.convert_native_cloth_gn",
+                text="Switch Native Cloth Dynamics to GPU",
+                icon="GEOMETRY_NODES",
+            )
+        elif gn_b is not None:
+            gn_row = gn_box.row(align=True)
+            gn_txt = tr_iface("Geometry Nodes: {name}").format(name=gn_b.modifier.name)
+            _label(gn_row, gn_txt, raw_dynamic=True, icon="GEOMETRY_NODES")
+            _op(gn_row, "gpuxpbd.reset_gn_timeline", text="", icon="LOOP_BACK")
+        else:
+            gn_row = gn_box.row(align=True)
+            op_c = _op(gn_row, "gpuxpbd.add_gn_modifier", text="GPU Cloth Node", icon="GEOMETRY_NODES")
+            op_c.modifier_kind = "CLOTH"
+            op_o = _op(gn_row, "gpuxpbd.add_gn_modifier", text="GPU Collider Node", icon="MOD_PHYSICS")
+            op_o.modifier_kind = "COLLIDER"
+
+        if cfg.role == "COLLIDER" and gn_b is None:
             cbox = layout.box()
             _prop(cbox, cfg, "collider_enabled", text="Active Scene Collider Obstacle")
             _label(cbox, "Deforming Armature & modifiers supported.", icon="MOD_ARMATURE")
             return
 
-        if cfg.role != "CLOTH":
+        if cfg.role != "CLOTH" and gn_b is None:
             return
 
         act_box = layout.box()
@@ -240,7 +268,8 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
             _op(row, "gpuxpbd.live_simulate", text="Live Drape", icon="PLAY")
 
         sub_row = act_box.row(align=True)
-        if CACHE_MODIFIER_NAME in obj.modifiers:
+        has_baked_cache = CACHE_MODIFIER_NAME in obj.modifiers or (gn_b is not None and gn_b.is_baked_pc2_active())
+        if has_baked_cache:
             _op(sub_row, "gpuxpbd.free_bake", text="Free Cache", icon="TRASH")
         if obj.data.shape_keys and LIVE_SHAPEKEY_NAME in obj.data.shape_keys.key_blocks:
             _op(sub_row, "gpuxpbd.clear_live_drape", text="Reset Live", icon="LOOP_BACK")
@@ -290,7 +319,7 @@ class GPUXPBD_PT_material(GPUXPBD_PanelBase, bpy.types.Panel):
     @classmethod
     def poll(cls, context) -> bool:
         ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH"
+        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
 
     def draw(self, context):
         layout = self.layout
@@ -332,7 +361,7 @@ class GPUXPBD_PT_pins(GPUXPBD_PanelBase, bpy.types.Panel):
     @classmethod
     def poll(cls, context) -> bool:
         ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH"
+        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
 
     def draw(self, context):
         layout = self.layout
@@ -366,7 +395,7 @@ class GPUXPBD_PT_vertex_maps(GPUXPBD_PanelBase, bpy.types.Panel):
     @classmethod
     def poll(cls, context) -> bool:
         ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH"
+        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
 
     def draw(self, context):
         layout = self.layout
@@ -401,7 +430,7 @@ class GPUXPBD_PT_collisions(GPUXPBD_PanelBase, bpy.types.Panel):
     @classmethod
     def poll(cls, context) -> bool:
         ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH"
+        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
 
     def draw(self, context):
         layout = self.layout
@@ -443,7 +472,7 @@ class GPUXPBD_PT_forces(GPUXPBD_PanelBase, bpy.types.Panel):
     @classmethod
     def poll(cls, context) -> bool:
         ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH"
+        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
 
     def draw(self, context):
         layout = self.layout

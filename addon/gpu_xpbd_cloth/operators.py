@@ -106,13 +106,15 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
+        from .geonodes import has_active_gn_cloth
+
         ob = context.active_object
         scfg = context.scene.gpuxpbd
         return (
             ob is not None
             and ob.type == "MESH"
             and getattr(ob, "gpuxpbd", None) is not None
-            and ob.gpuxpbd.role == "CLOTH"
+            and (ob.gpuxpbd.role == "CLOTH" or has_active_gn_cloth(ob))
             and not scfg.live_running
             and not scfg.bake_running
         )
@@ -337,12 +339,29 @@ class GPUXPBD_OT_free_bake(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
+        from .geonodes import find_gn_cloth_binding
+
         ob = context.active_object
-        return ob is not None and ob.type == "MESH" and CACHE_MODIFIER_NAME in ob.modifiers
+        if ob is None or ob.type != "MESH":
+            return False
+        if CACHE_MODIFIER_NAME in ob.modifiers:
+            return True
+        gn_b = find_gn_cloth_binding(ob)
+        return gn_b is not None and gn_b.is_baked_pc2_active()
 
     def execute(self, context):
+        from .geonodes import close_gn_timeline_session, find_gn_cloth_binding
+
         obj = context.active_object
+        close_gn_timeline_session()
         remove_mesh_cache_modifier(obj, delete_file=True)
+        gn_b = find_gn_cloth_binding(obj)
+        if gn_b is not None:
+            car = gn_b.get_carrier_object()
+            if car is not None:
+                remove_mesh_cache_modifier(car, delete_file=True)
+            gn_b.set_value("_Cache Active", False)
+            obj.update_tag()
         obj.gpuxpbd.stat_baked_frames = 0
         context.view_layer.update()
         self.report({"INFO"}, tr_rpt("Cleared GPU cloth cache on '{name}'").format(name=obj.name))
@@ -361,16 +380,20 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
+        from .geonodes import has_active_gn_cloth
+
         ob = context.active_object
         return (
             ob is not None
             and ob.type == "MESH"
             and getattr(ob, "gpuxpbd", None) is not None
-            and ob.gpuxpbd.role == "CLOTH"
+            and (ob.gpuxpbd.role == "CLOTH" or has_active_gn_cloth(ob))
             and not context.scene.gpuxpbd.bake_running
         )
 
     def invoke(self, context, _event):
+        from .geonodes import update_gn_carrier_frame
+
         scene = context.scene
         if scene.gpuxpbd.live_running:
             scene.gpuxpbd.live_running = False
@@ -392,15 +415,21 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
             for gi, (g, cd, (r0, r1)) in enumerate(
                 zip(self._session.garment_objs, self._session.cloth_datas, self._session.render_slices)
             ):
-                for m in g.modifiers:
-                    if (m.name == CACHE_MODIFIER_NAME or m.type == "ARMATURE") and m.show_viewport:
-                        self._muted_mods.append((g.name, m.name, True))
-                        m.show_viewport = False
+                car = self._session.gn_carriers[gi]
+                gn_b = self._session.gn_bindings[gi]
+                if car is not None and gn_b is not None:
+                    update_gn_carrier_frame(car, cd.rest_world_pos)
+                    gn_b.set_value("_Cache Active", True)
+                else:
+                    for m in g.modifiers:
+                        if (m.name == CACHE_MODIFIER_NAME or m.type == "ARMATURE") and m.show_viewport:
+                            self._muted_mods.append((g.name, m.name, True))
+                            m.show_viewport = False
 
-                sk = _ensure_live_shapekey(g)
-                local_init = world_to_local_points(cd.rest_world_pos, g.matrix_world)
-                sk.data.foreach_set("co", local_init.ravel())
-                g.data.update()
+                    sk = _ensure_live_shapekey(g)
+                    local_init = world_to_local_points(cd.rest_world_pos, g.matrix_world)
+                    sk.data.foreach_set("co", local_init.ravel())
+                    g.data.update()
 
                 gcfg = g.gpuxpbd
                 notes: List[str] = []
@@ -459,17 +488,32 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
             return {"FINISHED"}
 
         if event.type == "TIMER":
+            from .geonodes import compute_vertex_stretch_ratios, update_gn_carrier_frame
+
             try:
                 sim_out, step_ms = self._session.step_live_frame(context)
-                for (r0, r1), g, lbuf in zip(
-                    self._session.render_slices,
-                    self._session.garment_objs,
-                    self._session.local_out_bufs,
+                for gi, ((r0, r1), g, lbuf) in enumerate(
+                    zip(
+                        self._session.render_slices,
+                        self._session.garment_objs,
+                        self._session.local_out_bufs,
+                    )
                 ):
-                    local_pos = world_to_local_points(sim_out[r0:r1], g.matrix_world, out=lbuf)
-                    sk = _ensure_live_shapekey(g)
-                    sk.data.foreach_set("co", local_pos.ravel())
-                    g.data.update()
+                    car = self._session.gn_carriers[gi]
+                    epair = self._session.gn_edges[gi]
+                    if car is not None:
+                        g_world = sim_out[r0:r1]
+                        ratios = (
+                            compute_vertex_stretch_ratios(g_world, epair[0], epair[1])
+                            if epair is not None
+                            else None
+                        )
+                        update_gn_carrier_frame(car, g_world, ratios)
+                    else:
+                        local_pos = world_to_local_points(sim_out[r0:r1], g.matrix_world, out=lbuf)
+                        sk = _ensure_live_shapekey(g)
+                        sk.data.foreach_set("co", local_pos.ravel())
+                        g.data.update()
                     g.gpuxpbd.stat_last_ms = step_ms
             except Exception as exc:
                 self._cleanup(context, restore_drape=False)
@@ -484,6 +528,8 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
     def _cleanup(self, context, restore_drape: bool) -> None:
+        from .geonodes import find_gn_cloth_binding
+
         wm = getattr(context, "window_manager", None)
         if wm is not None and is_rna_alive(wm) and self._timer is not None:
             try:
@@ -505,6 +551,10 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
             for g in garments:
                 if restore_drape and is_rna_alive(g) and scene.objects.get(g.name) == g:
                     try:
+                        gn_b = find_gn_cloth_binding(g)
+                        if gn_b is not None and not gn_b.is_baked_pc2_active():
+                            gn_b.set_value("_Cache Active", False)
+                            g.update_tag()
                         if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
                             g.shape_key_remove(g.data.shape_keys.key_blocks[LIVE_SHAPEKEY_NAME])
                     except ReferenceError:

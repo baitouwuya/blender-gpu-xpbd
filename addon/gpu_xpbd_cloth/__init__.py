@@ -11,6 +11,7 @@ from bpy.props import PointerProperty
 
 from .core.binding import shutdown_native_runtime
 from .core.session import close_all_active_sessions
+from .geonodes import register_geonodes, unregister_geonodes
 from .i18n import register_translations, unregister_translations
 from .operators import (
     GPUXPBD_OT_bake_cache,
@@ -72,6 +73,7 @@ def _on_load_pre(_dummy) -> None:
 def register() -> None:
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    register_geonodes()
     register_translations()
     bpy.types.Object.gpuxpbd = PointerProperty(type=GPUXPBD_ObjectSettings)
     bpy.types.Scene.gpuxpbd = PointerProperty(type=GPUXPBD_SceneSettings)
@@ -88,6 +90,7 @@ def unregister() -> None:
     if hasattr(bpy.types.Object, "gpuxpbd"):
         del bpy.types.Object.gpuxpbd
     unregister_translations()
+    unregister_geonodes()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
     shutdown_native_runtime()

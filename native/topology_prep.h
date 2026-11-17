@@ -58,19 +58,30 @@ inline void build_colored_edges(
     out.total_constraints = C;
     if (C == 0) return;
 
-    // Welsh-Powell degree ordering minimizes GS color batches and Jacobi overflow
+    // O(C) stable descending counting sort by endpoint degree sum (replaces O(C log C) stable_sort)
     std::vector<int> deg(num_verts, 0);
     for (const auto& [u, v] : raw_edges) {
         deg[u] += 1;
         deg[v] += 1;
     }
+    int max_deg_sum = 0;
+    for (int cid = 0; cid < C; ++cid) {
+        int d = deg[raw_edges[cid].first] + deg[raw_edges[cid].second];
+        if (d > max_deg_sum) max_deg_sum = d;
+    }
+    std::vector<int> deg_hist(static_cast<size_t>(max_deg_sum) + 2, 0);
+    for (int cid = 0; cid < C; ++cid) {
+        int d = deg[raw_edges[cid].first] + deg[raw_edges[cid].second];
+        deg_hist[max_deg_sum - d + 1] += 1;
+    }
+    for (size_t k = 1; k < deg_hist.size(); ++k) {
+        deg_hist[k] += deg_hist[k - 1];
+    }
     std::vector<int> order(C);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        int da = deg[raw_edges[a].first] + deg[raw_edges[a].second];
-        int db = deg[raw_edges[b].first] + deg[raw_edges[b].second];
-        return da > db;
-    });
+    for (int cid = 0; cid < C; ++cid) {
+        int d = deg[raw_edges[cid].first] + deg[raw_edges[cid].second];
+        order[deg_hist[max_deg_sum - d]++] = cid;
+    }
 
     std::vector<uint32_t> vert_color_mask(num_verts, 0u);
     std::vector<std::vector<int>> buckets(MAX_GS_COLORS + 1);
@@ -139,15 +150,27 @@ inline void build_colored_hinges(
         deg[h.i2] += 1;
         deg[h.i3] += 1;
     }
+    int max_deg_sum = 0;
+    for (int cid = 0; cid < C; ++cid) {
+        const auto& h = raw_hinges[cid];
+        int d = deg[h.i0] + deg[h.i1] + deg[h.i2] + deg[h.i3];
+        if (d > max_deg_sum) max_deg_sum = d;
+    }
+    std::vector<int> deg_hist(static_cast<size_t>(max_deg_sum) + 2, 0);
+    for (int cid = 0; cid < C; ++cid) {
+        const auto& h = raw_hinges[cid];
+        int d = deg[h.i0] + deg[h.i1] + deg[h.i2] + deg[h.i3];
+        deg_hist[max_deg_sum - d + 1] += 1;
+    }
+    for (size_t k = 1; k < deg_hist.size(); ++k) {
+        deg_hist[k] += deg_hist[k - 1];
+    }
     std::vector<int> order(C);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        const auto& ha = raw_hinges[a];
-        const auto& hb = raw_hinges[b];
-        int da = deg[ha.i0] + deg[ha.i1] + deg[ha.i2] + deg[ha.i3];
-        int db = deg[hb.i0] + deg[hb.i1] + deg[hb.i2] + deg[hb.i3];
-        return da > db;
-    });
+    for (int cid = 0; cid < C; ++cid) {
+        const auto& h = raw_hinges[cid];
+        int d = deg[h.i0] + deg[h.i1] + deg[h.i2] + deg[h.i3];
+        order[deg_hist[max_deg_sum - d]++] = cid;
+    }
 
     std::vector<uint32_t> vert_color_mask(num_verts, 0u);
     std::vector<std::vector<int>> buckets(MAX_GS_COLORS + 1);
@@ -287,8 +310,19 @@ inline bool prepare_cloth_topology(
                    (static_cast<size_t>(k.z) * 83492791u);
         }
     };
+    bool any_weld = false;
+    if (garment_weld_tols) {
+        for (int g = 0; g < num_garments; ++g) {
+            if (garment_weld_tols[g] > 1e-7f) {
+                any_weld = true;
+                break;
+            }
+        }
+    }
     std::unordered_map<WeldCellKey, std::vector<int>, WeldCellHash> grid;
-    grid.reserve(static_cast<size_t>(num_render_verts));
+    if (any_weld) {
+        grid.reserve(static_cast<size_t>(num_render_verts));
+    }
 
     out.sim_to_render_rep.reserve(num_render_verts);
     out.sim_garment_id.reserve(num_render_verts);
@@ -370,18 +404,13 @@ inline bool prepare_cloth_topology(
         mass[i] = 1e-5f * d;
     }
 
-    auto pack_edge = [](int a, int b) -> uint64_t {
-        uint32_t lo = static_cast<uint32_t>(std::min(a, b));
-        uint32_t hi = static_cast<uint32_t>(std::max(a, b));
-        return (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
+    struct HalfEdgeEntry {
+        int lo;
+        int hi;
+        int opp;
     };
-
-    struct EdgeOpp {
-        int opp0 = -1;
-        int opp1 = -1;
-    };
-    std::unordered_map<uint64_t, EdgeOpp> edge_map;
-    edge_map.reserve(static_cast<size_t>(num_tris) * 2);
+    std::vector<HalfEdgeEntry> raw_half_edges;
+    raw_half_edges.reserve(static_cast<size_t>(num_tris) * 3);
 
     auto dist3 = [&](int a, int b) -> float {
         float dx = out.sim_pos[a * 3 + 0] - out.sim_pos[b * 3 + 0];
@@ -437,9 +466,7 @@ inline bool prepare_cloth_topology(
             int u = tv[e];
             int v = tv[(e + 1) % 3];
             int opp = tv[(e + 2) % 3];
-            auto& eo = edge_map[pack_edge(u, v)];
-            if (eo.opp0 < 0) eo.opp0 = opp;
-            else if (eo.opp1 < 0 && eo.opp0 != opp) eo.opp1 = opp;
+            raw_half_edges.push_back(HalfEdgeEntry{std::min(u, v), std::max(u, v), opp});
         }
     }
     out.num_sim_tris = static_cast<int>(out.sim_tris.size() / 3);
@@ -456,31 +483,117 @@ inline bool prepare_cloth_topology(
         out.inv_mass[i] = 1.0f / std::max(mass[i], 1e-7f);
     }
 
-    // Sort edge keys deterministically so constraint ordering is independent of unordered_map hash layout
-    std::vector<uint64_t> sorted_edge_keys;
-    sorted_edge_keys.reserve(edge_map.size());
-    for (const auto& kv : edge_map) {
-        sorted_edge_keys.push_back(kv.first);
+    // Build flat deterministic sorted unique edges via O(V + T) CSR bucket sort (zero per-node mallocs)
+    struct HalfEdgeTarget {
+        int hi;
+        int opp;
+    };
+    struct UniqueMeshEdge {
+        int u;
+        int v;
+        int opp0;
+        int opp1;
+    };
+    std::vector<int> he_offsets(static_cast<size_t>(V) + 1, 0);
+    for (const auto& he : raw_half_edges) {
+        he_offsets[he.lo + 1] += 1;
     }
-    std::sort(sorted_edge_keys.begin(), sorted_edge_keys.end());
+    for (int i = 0; i < V; ++i) {
+        he_offsets[i + 1] += he_offsets[i];
+    }
+    std::vector<int> he_write = he_offsets;
+    std::vector<HalfEdgeTarget> he_csr(raw_half_edges.size());
+    for (const auto& he : raw_half_edges) {
+        he_csr[he_write[he.lo]++] = HalfEdgeTarget{he.hi, he.opp};
+    }
+    {
+        std::vector<HalfEdgeEntry>().swap(raw_half_edges);
+        std::vector<int>().swap(he_write);
+    }
 
+    std::vector<UniqueMeshEdge> unique_edges;
+    unique_edges.reserve(he_csr.size() / 2 + 16);
+    std::vector<int> edge_u_offsets(static_cast<size_t>(V) + 1, 0);
+    for (int u = 0; u < V; ++u) {
+        edge_u_offsets[u] = static_cast<int>(unique_edges.size());
+        int beg = he_offsets[u];
+        int end = he_offsets[u + 1];
+        int len_slice = end - beg;
+        if (len_slice <= 0) continue;
+        if (len_slice <= 32) {
+            for (int a = beg + 1; a < end; ++a) {
+                HalfEdgeTarget cur = he_csr[a];
+                int b = a - 1;
+                while (b >= beg && he_csr[b].hi > cur.hi) {
+                    he_csr[b + 1] = he_csr[b];
+                    --b;
+                }
+                he_csr[b + 1] = cur;
+            }
+        } else {
+            std::stable_sort(
+                he_csr.begin() + beg,
+                he_csr.begin() + end,
+                [](const HalfEdgeTarget& a, const HalfEdgeTarget& b) { return a.hi < b.hi; }
+            );
+        }
+        int idx = beg;
+        while (idx < end) {
+            int v = he_csr[idx].hi;
+            int opp0 = he_csr[idx].opp;
+            int opp1 = -1;
+            ++idx;
+            while (idx < end && he_csr[idx].hi == v) {
+                if (opp1 < 0 && he_csr[idx].opp != opp0) {
+                    opp1 = he_csr[idx].opp;
+                }
+                ++idx;
+            }
+            unique_edges.push_back(UniqueMeshEdge{u, v, opp0, opp1});
+        }
+    }
+    edge_u_offsets[V] = static_cast<int>(unique_edges.size());
+    {
+        std::vector<HalfEdgeTarget>().swap(he_csr);
+        std::vector<int>().swap(he_offsets);
+    }
+
+    auto has_mesh_edge = [&](int a, int b) -> bool {
+        int lo = std::min(a, b);
+        int hi = std::max(a, b);
+        int beg = edge_u_offsets[lo];
+        int end = edge_u_offsets[lo + 1];
+        for (int idx = beg; idx < end; ++idx) {
+            int ev = unique_edges[idx].v;
+            if (ev == hi) return true;
+            if (ev > hi) return false;
+        }
+        return false;
+    };
+
+    const size_t num_mesh_edges = unique_edges.size();
     std::vector<std::pair<int, int>> stretch_edges;
     std::vector<float> stretch_lengths;
-    stretch_edges.reserve(sorted_edge_keys.size());
-    stretch_lengths.reserve(sorted_edge_keys.size());
+    stretch_edges.reserve(num_mesh_edges + num_mesh_edges / 3);
+    stretch_lengths.reserve(num_mesh_edges + num_mesh_edges / 3);
 
     std::vector<RawDihedralHinge> dihedral_hinges;
-    dihedral_hinges.reserve(sorted_edge_keys.size());
-    std::unordered_map<uint64_t, bool> shear_seen;
+    dihedral_hinges.reserve(num_mesh_edges);
 
-    std::vector<std::vector<std::pair<int, float>>> adj(V);
+    // Flat O(1) per-vertex linked list for shear-diagonal deduplication (replaces unordered_map)
+    std::vector<int> shear_head(V, -1);
+    std::vector<int> shear_next;
+    std::vector<int> shear_hi;
+    shear_next.reserve(num_mesh_edges / 3 + 16);
+    shear_hi.reserve(num_mesh_edges / 3 + 16);
+
     double stretch_len_sum = 0.0;
     std::vector<double> g_edge_sum(num_garments, 0.0);
     std::vector<int> g_edge_cnt(num_garments, 0);
 
-    for (uint64_t key : sorted_edge_keys) {
-        int u = static_cast<int>(key >> 32);
-        int v = static_cast<int>(key & 0xFFFFFFFFull);
+    for (const auto& ue : unique_edges) {
+        int u = ue.u;
+        int v = ue.v;
         float len = dist3(u, v);
         stretch_edges.emplace_back(u, v);
         stretch_lengths.push_back(len);
@@ -489,12 +602,8 @@ inline bool prepare_cloth_topology(
         g_edge_sum[gid] += static_cast<double>(len);
         g_edge_cnt[gid] += 1;
 
-        adj[u].emplace_back(v, len);
-        adj[v].emplace_back(u, len);
-
-        const auto& eo = edge_map.find(key)->second;
-        if (eo.opp0 >= 0 && eo.opp1 >= 0 && len > 1e-6f) {
-            int i0 = u, i1 = v, i2 = eo.opp0, i3 = eo.opp1;
+        if (ue.opp0 >= 0 && ue.opp1 >= 0 && len > 1e-6f) {
+            int i0 = u, i1 = v, i2 = ue.opp0, i3 = ue.opp1;
             float cross_len = dist3(i2, i3);
 
             float ex = out.sim_pos[i1 * 3 + 0] - out.sim_pos[i0 * 3 + 0];
@@ -539,16 +648,34 @@ inline bool prepare_cloth_topology(
                     // Detect split-quad internal diagonal: add symmetric opposite quad diagonal to stretch_set
                     // so quad shear is symmetric AND controlled by stretch_compliance (not bend_compliance!)
                     if (cross_len > 1e-6f && cross_len <= 1.22f * len && cos_t > 0.85f) {
-                        uint64_t skey = pack_edge(i2, i3);
-                        if (edge_map.find(skey) == edge_map.end() && !shear_seen[skey]) {
-                            shear_seen[skey] = true;
-                            stretch_edges.emplace_back(std::min(i2, i3), std::max(i2, i3));
-                            stretch_lengths.push_back(cross_len);
+                        int s_lo = std::min(i2, i3);
+                        int s_hi = std::max(i2, i3);
+                        if (!has_mesh_edge(s_lo, s_hi)) {
+                            bool seen = false;
+                            for (int cur = shear_head[s_lo]; cur != -1; cur = shear_next[cur]) {
+                                if (shear_hi[cur] == s_hi) {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if (!seen) {
+                                int new_id = static_cast<int>(shear_hi.size());
+                                shear_hi.push_back(s_hi);
+                                shear_next.push_back(shear_head[s_lo]);
+                                shear_head[s_lo] = new_id;
+                                stretch_edges.emplace_back(s_lo, s_hi);
+                                stretch_lengths.push_back(cross_len);
+                            }
                         }
                     }
                 }
             }
         }
+    }
+    {
+        std::vector<int>().swap(shear_head);
+        std::vector<int>().swap(shear_next);
+        std::vector<int>().swap(shear_hi);
     }
 
     out.cloth_avg_edge = stretch_lengths.empty()
@@ -565,35 +692,69 @@ inline bool prepare_cloth_topology(
     std::vector<std::pair<int, int>> sew_edges;
     std::vector<float> sew_lengths;
     if (num_sew_edges > 0 && sew_edge_indices) {
-        std::unordered_map<uint64_t, bool> sew_seen;
+        std::vector<int> sew_head(V, -1);
+        std::vector<int> sew_next;
+        std::vector<int> sew_hi;
+        sew_next.reserve(static_cast<size_t>(num_sew_edges));
+        sew_hi.reserve(static_cast<size_t>(num_sew_edges));
         for (int e = 0; e < num_sew_edges; ++e) {
             int u = out.render_to_sim[sew_edge_indices[e * 2 + 0]];
             int v = out.render_to_sim[sew_edge_indices[e * 2 + 1]];
             if (u == v) continue;
-            uint64_t sk = pack_edge(u, v);
-            if (!sew_seen[sk] && edge_map.find(sk) == edge_map.end()) {
-                sew_seen[sk] = true;
-                sew_edges.emplace_back(std::min(u, v), std::max(u, v));
-                sew_lengths.push_back(dist3(u, v));
+            int s_lo = std::min(u, v);
+            int s_hi = std::max(u, v);
+            if (!has_mesh_edge(s_lo, s_hi)) {
+                bool seen = false;
+                for (int cur = sew_head[s_lo]; cur != -1; cur = sew_next[cur]) {
+                    if (sew_hi[cur] == s_hi) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    int new_id = static_cast<int>(sew_hi.size());
+                    sew_hi.push_back(s_hi);
+                    sew_next.push_back(sew_head[s_lo]);
+                    sew_head[s_lo] = new_id;
+                    sew_edges.emplace_back(s_lo, s_hi);
+                    sew_lengths.push_back(dist3(s_lo, s_hi));
+                }
             }
         }
+    }
+    {
+        std::vector<int>().swap(edge_u_offsets);
     }
 
     build_colored_edges(V, stretch_edges, stretch_lengths, out.stretch_set);
     build_colored_hinges(V, dihedral_hinges, out.bend_set);
     build_colored_edges(V, sew_edges, sew_lengths, out.sew_set);
 
-    // 4. Sorted 2-hop topological neighborhood CSR & connected components (using true mesh edges only)
-    std::vector<std::vector<int>> ring1(V);
-    for (uint64_t key : sorted_edge_keys) {
-        int u = static_cast<int>(key >> 32);
-        int v = static_cast<int>(key & 0xFFFFFFFFull);
-        ring1[u].push_back(v);
-        ring1[v].push_back(u);
+    // 4. Sorted 2-hop topological neighborhood CSR & connected components (flat CSR ring1, zero per-vert mallocs)
+    std::vector<int> ring1_off(static_cast<size_t>(V) + 1, 0);
+    for (const auto& ue : unique_edges) {
+        ring1_off[ue.u + 1] += 1;
+        ring1_off[ue.v + 1] += 1;
     }
     for (const auto& [u, v] : sew_edges) {
-        ring1[u].push_back(v);
-        ring1[v].push_back(u);
+        ring1_off[u + 1] += 1;
+        ring1_off[v + 1] += 1;
+    }
+    for (int i = 0; i < V; ++i) {
+        ring1_off[i + 1] += ring1_off[i];
+    }
+    std::vector<int> ring1_write = ring1_off;
+    std::vector<int> ring1_nbrs(static_cast<size_t>(ring1_off[V]));
+    for (const auto& ue : unique_edges) {
+        ring1_nbrs[ring1_write[ue.u]++] = ue.v;
+        ring1_nbrs[ring1_write[ue.v]++] = ue.u;
+    }
+    for (const auto& [u, v] : sew_edges) {
+        ring1_nbrs[ring1_write[u]++] = v;
+        ring1_nbrs[ring1_write[v]++] = u;
+    }
+    {
+        std::vector<int>().swap(ring1_write);
     }
 
     out.comp_id.assign(V, -1);
@@ -609,7 +770,8 @@ inline bool prepare_cloth_topology(
             size_t head = 0;
             while (head < bfs_q.size()) {
                 int u = bfs_q[head++];
-                for (int nb : ring1[u]) {
+                for (int p = ring1_off[u]; p < ring1_off[u + 1]; ++p) {
+                    int nb = ring1_nbrs[p];
                     if (out.comp_id[nb] < 0) {
                         out.comp_id[nb] = num_comps;
                         bfs_q.push_back(nb);
@@ -622,27 +784,57 @@ inline bool prepare_cloth_topology(
     out.num_components = std::max(1, num_comps);
 
     out.sc_nbr_offsets.assign(V + 1, 0);
-    out.sc_nbr_ids.reserve(static_cast<size_t>(V) * 24);
-    std::vector<int> tmp_nbrs;
-    for (int i = 0; i < V; ++i) {
-        tmp_nbrs.clear();
-        for (int n1 : ring1[i]) {
-            if (n1 != i) tmp_nbrs.push_back(n1);
-            for (int n2 : ring1[n1]) {
-                if (n2 != i) tmp_nbrs.push_back(n2);
+    out.sc_nbr_ids.reserve(static_cast<size_t>(V) * 20);
+    {
+        std::vector<int> nbr_stamp(V, 0);
+        std::vector<int> tmp_nbrs;
+        tmp_nbrs.reserve(64);
+        for (int i = 0; i < V; ++i) {
+            tmp_nbrs.clear();
+            int stamp = i + 1;
+            nbr_stamp[i] = stamp;
+            for (int p = ring1_off[i]; p < ring1_off[i + 1]; ++p) {
+                int n1 = ring1_nbrs[p];
+                if (nbr_stamp[n1] != stamp) {
+                    nbr_stamp[n1] = stamp;
+                    tmp_nbrs.push_back(n1);
+                }
+                for (int q = ring1_off[n1]; q < ring1_off[n1 + 1]; ++q) {
+                    int n2 = ring1_nbrs[q];
+                    if (nbr_stamp[n2] != stamp) {
+                        nbr_stamp[n2] = stamp;
+                        tmp_nbrs.push_back(n2);
+                    }
+                }
             }
+            int klen = static_cast<int>(tmp_nbrs.size());
+            if (klen <= 32) {
+                for (int a = 1; a < klen; ++a) {
+                    int cur = tmp_nbrs[a];
+                    int b = a - 1;
+                    while (b >= 0 && tmp_nbrs[b] > cur) {
+                        tmp_nbrs[b + 1] = tmp_nbrs[b];
+                        --b;
+                    }
+                    tmp_nbrs[b + 1] = cur;
+                }
+            } else {
+                std::sort(tmp_nbrs.begin(), tmp_nbrs.end());
+            }
+            out.sc_nbr_offsets[i] = static_cast<int>(out.sc_nbr_ids.size());
+            out.sc_nbr_ids.insert(out.sc_nbr_ids.end(), tmp_nbrs.begin(), tmp_nbrs.end());
         }
-        std::sort(tmp_nbrs.begin(), tmp_nbrs.end());
-        tmp_nbrs.erase(std::unique(tmp_nbrs.begin(), tmp_nbrs.end()), tmp_nbrs.end());
-        out.sc_nbr_offsets[i] = static_cast<int>(out.sc_nbr_ids.size());
-        out.sc_nbr_ids.insert(out.sc_nbr_ids.end(), tmp_nbrs.begin(), tmp_nbrs.end());
     }
     out.sc_nbr_offsets[V] = static_cast<int>(out.sc_nbr_ids.size());
     if (out.sc_nbr_ids.empty()) {
         out.sc_nbr_ids.push_back(-1);
     }
+    {
+        std::vector<int>().swap(ring1_off);
+        std::vector<int>().swap(ring1_nbrs);
+    }
 
-    // 5. Multi-source geodesic Dijkstra for LRA tethers (isolated per garment)
+    // 5. Multi-source geodesic Dijkstra for LRA tethers (isolated per garment, flat CSR adjacency)
     out.tether_anchor.assign(V, -1);
     out.tether_dist.assign(V, 1e30f);
     using QItem = std::pair<float, int>;
@@ -655,17 +847,43 @@ inline bool prepare_cloth_topology(
             pq.emplace(0.0f, i);
         }
     }
-    while (!pq.empty()) {
-        auto [d, u] = pq.top();
-        pq.pop();
-        if (d > out.tether_dist[u] + 1e-6f) continue;
-        for (auto [nb, wlen] : adj[u]) {
-            if (out.sim_garment_id[nb] != out.sim_garment_id[u]) continue;
-            float nd = d + wlen;
-            if (nd < out.tether_dist[nb]) {
-                out.tether_dist[nb] = nd;
-                out.tether_anchor[nb] = out.tether_anchor[u];
-                pq.emplace(nd, nb);
+    if (!pq.empty()) {
+        std::vector<int> adj_off(static_cast<size_t>(V) + 1, 0);
+        for (const auto& ue : unique_edges) {
+            adj_off[ue.u + 1] += 1;
+            adj_off[ue.v + 1] += 1;
+        }
+        for (int i = 0; i < V; ++i) {
+            adj_off[i + 1] += adj_off[i];
+        }
+        std::vector<int> adj_write = adj_off;
+        std::vector<int> adj_nbrs(static_cast<size_t>(adj_off[V]));
+        std::vector<float> adj_lens(static_cast<size_t>(adj_off[V]));
+        for (const auto& ue : unique_edges) {
+            float wlen = dist3(ue.u, ue.v);
+            int pu = adj_write[ue.u]++;
+            int pv = adj_write[ue.v]++;
+            adj_nbrs[pu] = ue.v;
+            adj_lens[pu] = wlen;
+            adj_nbrs[pv] = ue.u;
+            adj_lens[pv] = wlen;
+        }
+        {
+            std::vector<int>().swap(adj_write);
+        }
+        while (!pq.empty()) {
+            auto [d, u] = pq.top();
+            pq.pop();
+            if (d > out.tether_dist[u] + 1e-6f) continue;
+            for (int p = adj_off[u]; p < adj_off[u + 1]; ++p) {
+                int nb = adj_nbrs[p];
+                if (out.sim_garment_id[nb] != out.sim_garment_id[u]) continue;
+                float nd = d + adj_lens[p];
+                if (nd < out.tether_dist[nb]) {
+                    out.tether_dist[nb] = nd;
+                    out.tether_anchor[nb] = out.tether_anchor[u];
+                    pq.emplace(nd, nb);
+                }
             }
         }
     }

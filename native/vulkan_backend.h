@@ -53,9 +53,10 @@ public:
     VkManagedBuffer bend_accum_xyz, bend_accum_cnt;
 
     // Self-Collision Buffers
-    VkManagedBuffer sh_counts, sh_starts, sh_write_heads, sh_block_sums, sh_sorted_ids;
+    VkManagedBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_mask, sh_block_sums, sh_sorted_ids;
     VkManagedBuffer comp_id, sc_nbr_offsets, sc_nbr_ids;
     VkManagedBuffer sc_accum_xyz, sc_accum_cnt, sc_normal, sc_pushed;
+    int sh_table_size = GPUXPBD_SH_TABLE_SIZE;
 
     // Collider & BVH Buffers
     VkManagedBuffer coll_prev, coll_curr, coll_pos_prev_sub, coll_pos, coll_vel;
@@ -161,10 +162,13 @@ public:
         g_vk.api.vkCmdDispatch(cmd, groups, 1, 1);
     }
 
-    static void cmd_dispatch_groups(VkCommandBuffer cmd, VkKernelId kid, VkDescriptorSet ds, uint32_t groups) {
+    static void cmd_dispatch_groups(VkCommandBuffer cmd, VkKernelId kid, VkDescriptorSet ds, uint32_t groups, const void* pc_data = nullptr) {
         const auto& k = g_vk.kernels[kid];
         g_vk.api.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE_V, k.pipeline);
         g_vk.api.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE_V, k.pipe_layout, 0, 1, &ds, 0, nullptr);
+        if (pc_data && k.push_bytes > 0) {
+            g_vk.api.vkCmdPushConstants(cmd, k.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT_V, 0, k.push_bytes, pc_data);
+        }
         g_vk.api.vkCmdDispatch(cmd, groups, 1, 1);
     }
 
@@ -402,10 +406,13 @@ public:
         reg_buf(bend_accum_xyz, static_cast<size_t>(V) * 3 * sizeof(int));
         reg_buf(bend_accum_cnt, si1);
 
-        reg_buf(sh_counts, GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-        reg_buf(sh_starts, GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-        reg_buf(sh_write_heads, GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-        reg_buf(sh_block_sums, 512 * sizeof(int));
+        sh_table_size = choose_sh_table_size(c.num_sim_tris);
+        size_t sh_tbl_bytes = static_cast<size_t>(sh_table_size) * sizeof(int);
+        reg_buf(sh_counts, sh_tbl_bytes);
+        reg_buf(sh_starts, sh_tbl_bytes);
+        reg_buf(sh_write_heads, sh_tbl_bytes);
+        reg_buf(sh_garment_mask, sh_tbl_bytes);
+        reg_buf(sh_block_sums, 2048 * sizeof(int));
         reg_buf(sh_sorted_ids, static_cast<size_t>(std::max(V, c.num_sim_tris)) * sizeof(int));
         reg_buf(comp_id, si1);
         reg_buf(sc_nbr_offsets, static_cast<size_t>(V + 1) * sizeof(int));
@@ -680,7 +687,7 @@ public:
                 &garment_id, &garment_configs, &inv_mass, &inv_mass_eff, &stretch_vert_mult,
                 &pin_weight, &pin_prev, &pin_curr, &tether_anchor, &tether_dist, &pin_lambdas, &pos
             }},
-            {&ds_sh_count, VKK_SH_COUNT, {&sim_tris, &pos, &sh_counts}},
+            {&ds_sh_count, VKK_SH_COUNT, {&sim_tris, &garment_id, &pos, &sh_counts, &sh_garment_mask}},
             {&ds_sh_scan_blocks, VKK_SH_SCAN_BLOCKS, {&sh_counts, &sh_starts, &sh_block_sums}},
             {&ds_sh_scan_top, VKK_SH_SCAN_TOP, {&sh_block_sums}},
             {&ds_sh_scan_add, VKK_SH_SCAN_ADD, {&sh_block_sums, &sh_starts, &sh_write_heads}},
@@ -688,12 +695,12 @@ public:
             {&ds_sh_solve_sc, VKK_SH_SOLVE_SC, {
                 &garment_id, &comp_id, &garment_configs, &stretch_pairs, &sim_tris, &pos, &prev_pos,
                 &sc_nbr_offsets, &sc_nbr_ids, &inv_mass_eff, &thick_mult, &fric_mult,
-                &sh_starts, &sh_counts, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
+                &sh_starts, &sh_counts, &sh_garment_mask, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
             }},
             {&ds_sh_solve_ee, VKK_SH_SOLVE_EE, {
                 &garment_id, &comp_id, &garment_configs, &stretch_pairs, &sim_tris, &pos, &prev_pos,
                 &sc_nbr_offsets, &sc_nbr_ids, &inv_mass_eff, &thick_mult, &fric_mult,
-                &sh_starts, &sh_counts, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
+                &sh_starts, &sh_counts, &sh_garment_mask, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
             }},
             {&ds_sh_apply_sc, VKK_SH_APPLY_SC, {&sc_accum_xyz, &sc_accum_cnt, &pos, &sc_normal, &sc_pushed}},
             {&ds_solve_contacts, VKK_SOLVE_CONTACTS, {
@@ -1041,11 +1048,15 @@ public:
         float base_diam = std::max(avg_e * 0.12f, 2.0f * max_base_thick);
         float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
         float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
-        float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, c.cloth_max_tri_radius * 1.6f + max_eff_diam));
+        float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
+        float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, max_tri_reach));
         float inv_cell = 1.0f / std::max(1e-6f, cell_size);
+        float query_reach = std::min(cell_size * 0.999f, max_tri_reach);
+        int sh_table_mask = sh_table_size - 1;
+        int sh_num_blocks = sh_table_size / 512;
         int num_stretch_edges = c.stretch_set.total_count();
 
-        auto record_sc_pass = [&](bool rebuild_hash, int inter_only) {
+        auto record_sc_pass = [&](bool rebuild_hash, int inter_only, bool include_ee) {
             cmd_barrier(
                 sim_cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
@@ -1055,22 +1066,23 @@ public:
             );
             if (rebuild_hash) {
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sh_counts.handle, 0, sh_counts.alloc_bytes, 0U);
+                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sh_garment_mask.handle, 0, sh_garment_mask.alloc_bytes, 0U);
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_xyz.handle, 0, sc_accum_xyz.alloc_bytes, 0U);
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_cnt.handle, 0, sc_accum_cnt.alloc_bytes, 0U);
                 cmd_barrier(sim_cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                             VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
 
-                struct { int nt; float ic; } pc_sh{nt, inv_cell};
+                struct { int nt, mask; float ic; } pc_sh{nt, sh_table_mask, inv_cell};
                 cmd_dispatch_1d(sim_cmd_buf, VKK_SH_COUNT, ds_sh_count, nt, &pc_sh);
                 cmd_compute_barrier(sim_cmd_buf);
 
-                cmd_dispatch_groups(sim_cmd_buf, VKK_SH_SCAN_BLOCKS, ds_sh_scan_blocks, 512);
+                cmd_dispatch_groups(sim_cmd_buf, VKK_SH_SCAN_BLOCKS, ds_sh_scan_blocks, static_cast<uint32_t>(sh_num_blocks));
                 cmd_compute_barrier(sim_cmd_buf);
 
-                cmd_dispatch_groups(sim_cmd_buf, VKK_SH_SCAN_TOP, ds_sh_scan_top, 1);
+                cmd_dispatch_groups(sim_cmd_buf, VKK_SH_SCAN_TOP, ds_sh_scan_top, 1, &sh_num_blocks);
                 cmd_compute_barrier(sim_cmd_buf);
 
-                cmd_dispatch_groups(sim_cmd_buf, VKK_SH_SCAN_ADD, ds_sh_scan_add, 512);
+                cmd_dispatch_groups(sim_cmd_buf, VKK_SH_SCAN_ADD, ds_sh_scan_add, static_cast<uint32_t>(sh_num_blocks));
                 cmd_compute_barrier(sim_cmd_buf);
 
                 cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SCATTER, ds_sh_scatter, nt, &pc_sh);
@@ -1082,10 +1094,13 @@ public:
                             VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
             }
 
-            struct { int n_items, inter; float min_d, ic; } pc_sc{nv, inter_only, inter_min_diam, inv_cell};
+            struct {
+                int n_items, inter, mask;
+                float min_d, max_d, ic, reach;
+            } pc_sc{nv, inter_only, sh_table_mask, inter_min_diam, max_eff_diam, inv_cell, query_reach};
             cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_SC, ds_sh_solve_sc, nv, &pc_sc);
 
-            if (any_inter_sc && num_stretch_edges > 0) {
+            if (include_ee && any_inter_sc && num_stretch_edges > 0) {
                 cmd_compute_barrier(sim_cmd_buf);
                 pc_sc.n_items = num_stretch_edges;
                 cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_EE, ds_sh_solve_ee, num_stretch_edges, &pc_sc);
@@ -1124,7 +1139,7 @@ public:
 
             bool do_sc = ((any_intra_sc || any_inter_sc) && nt > 0 && (step % sc_interval == 0));
             if (do_sc) {
-                record_sc_pass(true, 0);
+                record_sc_pass(true, 0, false);
             }
 
             struct { int nv; float dt, mpi; } pc_cp{nv, sub_dt, max_push_iter};
@@ -1150,9 +1165,9 @@ public:
             }
 
             if (do_sc && any_inter_sc) {
-                record_sc_pass(true, 0);
+                record_sc_pass(true, 1, true);
                 record_distance_group(sim_cmd_buf, c, c.stretch_set, ds_stretch_gs, ds_stretch_jacobi, 0, 2, inv_dt2);
-                record_sc_pass(true, 1);
+                record_sc_pass(false, 1, true);
                 if (has_coll || any_ground) {
                     cmd_dispatch_1d(sim_cmd_buf, VKK_SOLVE_CONTACTS, ds_solve_contacts, nv, &pc_cp);
                     cmd_compute_barrier(sim_cmd_buf);

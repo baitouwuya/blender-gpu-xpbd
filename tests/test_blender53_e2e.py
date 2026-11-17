@@ -1990,6 +1990,227 @@ def test_bilingual_i18n_support() -> None:
     print("  [PASS] Bilingual (en_US / zh_HANS) native translations, UI override & Chinese bake telemetry verified.")
 
 
+def test_geometry_nodes_workflow() -> None:
+    print("\n=== [14/14] Testing Native-Style Geometry Nodes (Modifier, Procedural Graph, Fields & Timeline) ===")
+    from gpu_xpbd_cloth.geonodes import (
+        NG_CLOTH_DYNAMICS,
+        ensure_gpu_cloth_dynamics_group,
+        ensure_gpu_pin_positions_group,
+        find_gn_cloth_binding,
+    )
+
+    def eval_gn_mesh_info(ob: bpy.types.Object):
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev_ob = ob.evaluated_get(dg)
+        ev_me = ev_ob.to_mesh()
+        try:
+            nv = len(ev_me.vertices)
+            pts = np.empty(nv * 3, dtype=np.float32)
+            ev_me.vertices.foreach_get("co", pts)
+            mw = np.asarray(ev_ob.matrix_world, dtype=np.float32)
+            w_pts = pts.reshape((nv, 3)) @ mw[:3, :3].T + mw[:3, 3]
+            stress = None
+            attr = ev_me.attributes.get("stress_map")
+            if attr is not None and len(attr.data) == nv:
+                stress = np.empty(nv, dtype=np.float32)
+                attr.data.foreach_get("value", stress)
+            return w_pts, stress
+        finally:
+            ev_ob.to_mesh_clear()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 14.1 Top-level `GPU Cloth Dynamics` + `GPU Collider` modifiers + Live Timeline (`Spacebar`) & Reset
+        clear_scene()
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end, sc.render.fps = 1, 16, 30
+
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=0.22, location=(0.0, 0.0, 0.50))
+        sphere = bpy.context.active_object
+        sphere.name = "GnSphereCollider"
+        assert_true(
+            bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER") == {"FINISHED"},
+            "Failed to add GPU Collider modifier",
+        )
+
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=14, y_subdivisions=14, size=0.60, location=(0.0, 0.0, 0.78))
+        cloth = bpy.context.active_object
+        cloth.name = "GnDrapeCloth"
+        vg = cloth.vertex_groups.new(name="Pin")
+        # Pin center vertex right above sphere crown so cloth drapes into a skirt bell
+        center_vi = min(range(len(cloth.data.vertices)), key=lambda i: cloth.data.vertices[i].co.xy.length)
+        vg.add([center_vi], 1.0, "REPLACE")
+        assert_true(
+            bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="CLOTH") == {"FINISHED"},
+            "Failed to add GPU Cloth Dynamics modifier",
+        )
+        gn_b = find_gn_cloth_binding(cloth)
+        assert_true(gn_b is not None and gn_b.get_attribute_binding("Pin Group") == "Pin", "Auto Pin Group binding failed")
+
+        # Simulate timeline playback (`Spacebar`): frames 1 -> 16
+        for f in range(1, 17):
+            sc.frame_set(f)
+        pts_f16, _ = eval_gn_mesh_info(cloth)
+        dists_to_sphere = np.linalg.norm(pts_f16 - np.array([0.0, 0.0, 0.50], dtype=np.float32), axis=1)
+        min_sphere_dist = float(dists_to_sphere.min())
+        min_z_f16 = float(pts_f16[:, 2].min())
+        print(
+            f"  [GN Timeline Play] F16 min Z={min_z_f16:.3f}m (rest=0.780m) | min dist to GPU Collider sphere={min_sphere_dist:.4f}m (r=0.220m)"
+        )
+        assert_true(min_z_f16 < 0.70 and min_sphere_dist > 0.218, "GN live timeline drape or GPU Collider failed")
+
+        # Jump back to frame 1 -> must reset cleanly to rest Z = 0.78m!
+        sc.frame_set(1)
+        pts_f1_reset, _ = eval_gn_mesh_info(cloth)
+        max_z_err = float(np.max(np.abs(pts_f1_reset[:, 2] - 0.78)))
+        assert_true(max_z_err < 1e-4, f"GN timeline reset at frame 1 failed: max Z err={max_z_err}")
+
+        # 14.2 Procedural Graph: 1-vert Dummy -> MeshGrid(11x11=121v) -> GPU Pin Positions + Field Stretchiness -> GPU Cloth Dynamics -> SubdivideMesh(441v)
+        clear_scene()
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end, sc.render.fps = 1, 18, 30
+
+        dummy_me = bpy.data.meshes.new("Dummy1Vert")
+        dummy_me.from_pydata([(0.0, 0.0, 0.0)], [], [])
+        proc_ob = bpy.data.objects.new("ProceduralGnGarment", dummy_me)
+        sc.collection.objects.link(proc_ob)
+        bpy.context.view_layer.objects.active = proc_ob
+        proc_ob.select_set(True)
+
+        ng_cloth = ensure_gpu_cloth_dynamics_group()
+        ng_pin = ensure_gpu_pin_positions_group()
+
+        outer = bpy.data.node_groups.new("ProceduralGarmentTree", "GeometryNodeTree")
+        outer.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        outer.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        gout = outer.nodes.new("NodeGroupOutput")
+
+        mgrid = outer.nodes.new("GeometryNodeMeshGrid")
+        mgrid.inputs["Size X"].default_value = 0.50
+        mgrid.inputs["Size Y"].default_value = 0.50
+        mgrid.inputs["Vertices X"].default_value = 11
+        mgrid.inputs["Vertices Y"].default_value = 11
+
+        xform = outer.nodes.new("GeometryNodeTransform")
+        xform.inputs["Translation"].default_value = (0.0, 0.0, 1.0)
+        xform.inputs["Rotation"].default_value = (math.radians(85.0), 0.0, 0.0)  # Hanging banner
+
+        # Pin top edge (Z > 1.20) via `GPU Pin Positions` node + make X > 0 stretchy via Field!
+        in_pos = outer.nodes.new("GeometryNodeInputPosition")
+        sep_xyz = outer.nodes.new("ShaderNodeSeparateXYZ")
+        cmp_top = outer.nodes.new("FunctionNodeCompare")
+        cmp_top.data_type = "FLOAT"
+        cmp_top.operation = "GREATER_THAN"
+        cmp_top.inputs[1].default_value = 1.20
+
+        pin_node = outer.nodes.new("GeometryNodeGroup")
+        pin_node.node_tree = ng_pin
+
+        cmp_right = outer.nodes.new("FunctionNodeCompare")
+        cmp_right.data_type = "FLOAT"
+        cmp_right.operation = "GREATER_THAN"
+        cmp_right.inputs[1].default_value = 0.02
+        sw_stretch = outer.nodes.new("GeometryNodeSwitch")
+        sw_stretch.input_type = "FLOAT"
+        for s in sw_stretch.inputs:
+            if s.enabled and s.name == "False":
+                s.default_value = 0.0
+            elif s.enabled and s.name == "True":
+                s.default_value = 0.90
+
+        cloth_node = outer.nodes.new("GeometryNodeGroup")
+        cloth_node.node_tree = ng_cloth
+        cloth_node.inputs["Mass"].default_value = 1.80
+        cloth_node.inputs["Bendiness"].default_value = 0.50
+        cloth_node.inputs["Self Collision"].default_value = False
+
+        st_stress = outer.nodes.new("GeometryNodeStoreNamedAttribute")
+        st_stress.domain = "POINT"
+        st_stress.data_type = "FLOAT"
+        st_stress.inputs["Name"].default_value = "stress_map"
+
+        subd = outer.nodes.new("GeometryNodeSubdivideMesh")
+        subd.inputs["Level"].default_value = 1
+
+        outer.links.new(mgrid.outputs["Mesh"], xform.inputs["Geometry"])
+        outer.links.new(in_pos.outputs["Position"], sep_xyz.inputs["Vector"])
+        outer.links.new(sep_xyz.outputs["Z"], cmp_top.inputs[0])
+        outer.links.new(cmp_top.outputs["Result"], pin_node.inputs["Selection"])
+        outer.links.new(sep_xyz.outputs["X"], cmp_right.inputs[0])
+        for s in sw_stretch.inputs:
+            if s.enabled and s.name == "Switch":
+                outer.links.new(cmp_right.outputs["Result"], s)
+                break
+        outer.links.new(xform.outputs["Geometry"], cloth_node.inputs["Geometry"])
+        outer.links.new(pin_node.outputs["Pin Group"], cloth_node.inputs["Pin Group"])
+        for s in sw_stretch.outputs:
+            if s.enabled:
+                outer.links.new(s, cloth_node.inputs["Stretchiness"])
+                break
+        outer.links.new(cloth_node.outputs["Geometry"], st_stress.inputs["Geometry"])
+        for s in st_stress.inputs:
+            if s.enabled and s.name == "Value":
+                outer.links.new(cloth_node.outputs["Residual Error"], s)
+                break
+        outer.links.new(st_stress.outputs["Geometry"], subd.inputs["Mesh"])
+        outer.links.new(subd.outputs["Mesh"], gout.inputs["Geometry"])
+
+        mod_p = proc_ob.modifiers.new("ProcGarmentGN", "NODES")
+        mod_p.node_group = outer
+        proc_ob.gpuxpbd.custom_cache_path = str(Path(tmpdir) / "proc_gn.pc2")
+
+        assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, "Procedural GN bake failed")
+        sc.frame_set(18)
+        pts_proc, stress_proc = eval_gn_mesh_info(proc_ob)
+        assert_true(
+            pts_proc.shape[0] == 441,
+            f"Expected 441 downstream subdivided vertices (from 121 sim verts), got {pts_proc.shape[0]}",
+        )
+        left_min_z = float(pts_proc[pts_proc[:, 0] < -0.05, 2].min())
+        right_min_z = float(pts_proc[pts_proc[:, 0] > 0.05, 2].min())
+        max_stress = float(stress_proc.max()) if stress_proc is not None else 0.0
+        print(
+            f"  [GN Proc+Fields]   Output verts=441 (base=1) | F18 Z: stiff left={left_min_z:.3f}m vs stretchy right={right_min_z:.3f}m | peak Residual Error={max_stress:.3f}x"
+        )
+        assert_true(
+            left_min_z - right_min_z > 0.025 and max_stress > 1.02,
+            f"Procedural GN Field Stretchiness or Residual Error output failed (L={left_min_z:.3f}, R={right_min_z:.3f}, err={max_stress:.3f})",
+        )
+        assert_true(bpy.ops.gpuxpbd.free_bake() == {"FINISHED"}, "Free bake on GN garment failed")
+
+        # 14.3 1-Click Conversion from Native Blender `Cloth Dynamics (Experimental)` Modifier
+        clear_scene()
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=5, size=0.4)
+        nat_ob = bpy.context.active_object
+        nat_ob.vertex_groups.new(name="WaistPin").add([0, 5], 1.0, "REPLACE")
+        fake_native = bpy.data.node_groups.new("Cloth Dynamics (Experimental)", "GeometryNodeTree")
+        fake_native.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        s_np = fake_native.interface.new_socket("Pin Group", in_out="INPUT", socket_type="NodeSocketFloat")
+        s_ns = fake_native.interface.new_socket("Stretchiness", in_out="INPUT", socket_type="NodeSocketFloat")
+        s_nb = fake_native.interface.new_socket("Substeps", in_out="INPUT", socket_type="NodeSocketInt")
+        fake_native.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+
+        nmod = nat_ob.modifiers.new("Cloth Dynamics", "NODES")
+        nmod.node_group = fake_native
+        slot_pin = getattr(nmod.properties.inputs, s_np.identifier)
+        slot_pin.type = "ATTRIBUTE"
+        slot_pin.attribute_name = "WaistPin"
+        getattr(nmod.properties.inputs, s_ns.identifier).value = 0.15
+        getattr(nmod.properties.inputs, s_nb.identifier).value = 20
+
+        assert_true(bpy.ops.gpuxpbd.convert_native_cloth_gn() == {"FINISHED"}, "Native Cloth Dynamics conversion failed")
+        conv_b = find_gn_cloth_binding(nat_ob)
+        assert_true(
+            conv_b is not None
+            and conv_b.cloth_group.name == NG_CLOTH_DYNAMICS
+            and conv_b.get_attribute_binding("Pin Group") == "WaistPin"
+            and abs(float(conv_b.get_value("Stretchiness")) - 0.15) < 1e-5
+            and int(conv_b.get_value("Substeps")) == 20,
+            "Converted GPU Cloth Dynamics modifier did not preserve native sockets/attributes",
+        )
+
+    print("  [PASS] Native-style Geometry Nodes modifiers, procedural graph, Field weights, Residual Error & live timeline verified.")
+
+
 def main() -> None:
     gpu_xpbd_cloth.register()
     try:
@@ -2006,8 +2227,9 @@ def main() -> None:
         test_vulkan_backend_and_cross_backend_parity()
         test_memory_lifecycle_and_safety()
         test_bilingual_i18n_support()
+        test_geometry_nodes_workflow()
         print("\n================================================================")
-        print("ALL BLENDER 5.3 + CUDA / METAL / VULKAN + I18N E2E TESTS PASSED!")
+        print("ALL BLENDER 5.3 + CUDA / METAL / VULKAN + GEONODES + I18N E2E TESTS PASSED!")
         print("================================================================")
     finally:
         gpu_xpbd_cloth.unregister()

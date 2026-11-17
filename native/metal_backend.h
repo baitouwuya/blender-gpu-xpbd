@@ -170,13 +170,13 @@ struct MetalSharedRuntime {
             {g_msl_solve_bend_gs,      8, 16},
             {g_msl_solve_bend_jacobi, 10, 16},
             {g_msl_pins_tethers,      12, 16},
-            {g_msl_sh_count,           3,  8},
+            {g_msl_sh_count,           5, 12},
             {g_msl_sh_scan_blocks,     3,  0},
-            {g_msl_sh_scan_top,        1,  0},
+            {g_msl_sh_scan_top,        1,  4},
             {g_msl_sh_scan_add,        3,  0},
-            {g_msl_sh_scatter,         4,  8},
-            {g_msl_sh_solve_sc,       17, 16},
-            {g_msl_sh_solve_ee,       17, 16},
+            {g_msl_sh_scatter,         4, 12},
+            {g_msl_sh_solve_sc,       18, 28},
+            {g_msl_sh_solve_ee,       18, 28},
             {g_msl_sh_apply_sc,        5,  8},
             {g_msl_solve_contacts,    12, 12},
             {g_msl_update_vel,        15, 16},
@@ -321,9 +321,10 @@ public:
     MtlManagedBuffer bend_accum_xyz, bend_accum_cnt;
 
     // Self-Collision Buffers
-    MtlManagedBuffer sh_counts, sh_starts, sh_write_heads, sh_block_sums, sh_sorted_ids;
+    MtlManagedBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_mask, sh_block_sums, sh_sorted_ids;
     MtlManagedBuffer comp_id, sc_nbr_offsets, sc_nbr_ids;
     MtlManagedBuffer sc_accum_xyz, sc_accum_cnt, sc_normal, sc_pushed;
+    int sh_table_size = GPUXPBD_SH_TABLE_SIZE;
 
     // Collider & BVH Buffers
     MtlManagedBuffer coll_prev, coll_curr, coll_pos_prev_sub, coll_pos, coll_vel;
@@ -558,7 +559,7 @@ public:
             &garment_id, &garment_configs, &inv_mass, &inv_mass_eff, &stretch_vert_mult,
             &pin_weight, &pin_prev, &pin_curr, &tether_anchor, &tether_dist, &pin_lambdas, &pos
         });
-        bs_sh_count = make_bs(MTLK_SH_COUNT, {&sim_tris, &pos, &sh_counts});
+        bs_sh_count = make_bs(MTLK_SH_COUNT, {&sim_tris, &garment_id, &pos, &sh_counts, &sh_garment_mask});
         bs_sh_scan_blocks = make_bs(MTLK_SH_SCAN_BLOCKS, {&sh_counts, &sh_starts, &sh_block_sums});
         bs_sh_scan_top = make_bs(MTLK_SH_SCAN_TOP, {&sh_block_sums});
         bs_sh_scan_add = make_bs(MTLK_SH_SCAN_ADD, {&sh_block_sums, &sh_starts, &sh_write_heads});
@@ -566,12 +567,12 @@ public:
         bs_sh_solve_sc = make_bs(MTLK_SH_SOLVE_SC, {
             &garment_id, &comp_id, &garment_configs, &stretch_pairs, &sim_tris, &pos, &prev_pos,
             &sc_nbr_offsets, &sc_nbr_ids, &inv_mass_eff, &thick_mult, &fric_mult,
-            &sh_starts, &sh_counts, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
+            &sh_starts, &sh_counts, &sh_garment_mask, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
         });
         bs_sh_solve_ee = make_bs(MTLK_SH_SOLVE_EE, {
             &garment_id, &comp_id, &garment_configs, &stretch_pairs, &sim_tris, &pos, &prev_pos,
             &sc_nbr_offsets, &sc_nbr_ids, &inv_mass_eff, &thick_mult, &fric_mult,
-            &sh_starts, &sh_counts, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
+            &sh_starts, &sh_counts, &sh_garment_mask, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
         });
         bs_sh_apply_sc = make_bs(MTLK_SH_APPLY_SC, {&sc_accum_xyz, &sc_accum_cnt, &pos, &sc_normal, &sc_pushed});
         bs_solve_contacts = make_bs(MTLK_SOLVE_CONTACTS, {
@@ -655,10 +656,13 @@ public:
             reg_buf(bend_accum_xyz, static_cast<size_t>(V) * 3 * sizeof(int));
             reg_buf(bend_accum_cnt, si1);
 
-            reg_buf(sh_counts, GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-            reg_buf(sh_starts, GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-            reg_buf(sh_write_heads, GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-            reg_buf(sh_block_sums, 512 * sizeof(int));
+            sh_table_size = choose_sh_table_size(c.num_sim_tris);
+            size_t sh_tbl_bytes = static_cast<size_t>(sh_table_size) * sizeof(int);
+            reg_buf(sh_counts, sh_tbl_bytes);
+            reg_buf(sh_starts, sh_tbl_bytes);
+            reg_buf(sh_write_heads, sh_tbl_bytes);
+            reg_buf(sh_garment_mask, sh_tbl_bytes);
+            reg_buf(sh_block_sums, 2048 * sizeof(int));
             reg_buf(sh_sorted_ids, static_cast<size_t>(std::max(V, c.num_sim_tris)) * sizeof(int));
             reg_buf(comp_id, si1);
             reg_buf(sc_nbr_offsets, static_cast<size_t>(V + 1) * sizeof(int));
@@ -1042,28 +1046,33 @@ public:
             float base_diam = std::max(avg_e * 0.12f, 2.0f * max_base_thick);
             float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
             float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
-            float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, c.cloth_max_tri_radius * 1.6f + max_eff_diam));
+            float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
+            float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, max_tri_reach));
             float inv_cell = 1.0f / std::max(1e-6f, cell_size);
+            float query_reach = std::min(cell_size * 0.999f, max_tri_reach);
+            int sh_table_mask = sh_table_size - 1;
+            int sh_num_blocks = sh_table_size / 512;
             int num_stretch_edges = c.stretch_set.total_count();
 
-            auto encode_sc_pass = [&](bool rebuild_hash, int inter_only) {
+            auto encode_sc_pass = [&](bool rebuild_hash, int inter_only, bool include_ee) {
                 if (rebuild_hash) {
                     enc_clear_u32(trk, sh_counts, 0U);
+                    enc_clear_u32(trk, sh_garment_mask, 0U);
                     enc_clear_u32(trk, sc_accum_xyz, 0U);
                     enc_clear_u32(trk, sc_accum_cnt, 0U);
                     enc_barrier(trk);
 
-                    struct { int nt; float ic; } pc_sh{nt, inv_cell};
+                    struct { int nt, mask; float ic; } pc_sh{nt, sh_table_mask, inv_cell};
                     enc_dispatch_1d(trk, bs_sh_count, nt, &pc_sh);
                     enc_barrier(trk);
 
-                    enc_bind_and_dispatch(trk, bs_sh_scan_blocks, 512, nullptr);
+                    enc_bind_and_dispatch(trk, bs_sh_scan_blocks, static_cast<uint32_t>(sh_num_blocks), nullptr);
                     enc_barrier(trk);
 
-                    enc_bind_and_dispatch(trk, bs_sh_scan_top, 1, nullptr);
+                    enc_bind_and_dispatch(trk, bs_sh_scan_top, 1, &sh_num_blocks);
                     enc_barrier(trk);
 
-                    enc_bind_and_dispatch(trk, bs_sh_scan_add, 512, nullptr);
+                    enc_bind_and_dispatch(trk, bs_sh_scan_add, static_cast<uint32_t>(sh_num_blocks), nullptr);
                     enc_barrier(trk);
 
                     enc_dispatch_1d(trk, bs_sh_scatter, nt, &pc_sh);
@@ -1074,11 +1083,14 @@ public:
                     enc_barrier(trk);
                 }
 
-                struct { int n_items, inter; float min_d, ic; } pc_sc{nv, inter_only, inter_min_diam, inv_cell};
+                struct {
+                    int n_items, inter, mask;
+                    float min_d, max_d, ic, reach;
+                } pc_sc{nv, inter_only, sh_table_mask, inter_min_diam, max_eff_diam, inv_cell, query_reach};
                 enc_dispatch_1d(trk, bs_sh_solve_sc, nv, &pc_sc);
                 enc_barrier(trk);
 
-                if (any_inter_sc && num_stretch_edges > 0) {
+                if (include_ee && any_inter_sc && num_stretch_edges > 0) {
                     pc_sc.n_items = num_stretch_edges;
                     enc_dispatch_1d(trk, bs_sh_solve_ee, num_stretch_edges, &pc_sc);
                     enc_barrier(trk);
@@ -1116,7 +1128,7 @@ public:
 
                 bool do_sc = ((any_intra_sc || any_inter_sc) && nt > 0 && (step % sc_interval == 0));
                 if (do_sc) {
-                    encode_sc_pass(true, 0);
+                    encode_sc_pass(true, 0, false);
                 }
 
                 struct { int nv; float dt, mpi; } pc_cp{nv, sub_dt, max_push_iter};
@@ -1142,9 +1154,9 @@ public:
                 }
 
                 if (do_sc && any_inter_sc) {
-                    encode_sc_pass(true, 0);
+                    encode_sc_pass(true, 1, true);
                     encode_distance_group(trk, c, c.stretch_set, bs_stretch_gs, bs_stretch_jacobi, 0, 2, inv_dt2);
-                    encode_sc_pass(true, 1);
+                    encode_sc_pass(false, 1, true);
                     if (has_coll || any_ground) {
                         enc_dispatch_1d(trk, bs_solve_contacts, nv, &pc_cp);
                         enc_barrier(trk);

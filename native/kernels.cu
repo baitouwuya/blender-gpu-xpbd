@@ -661,11 +661,11 @@ extern "C" __global__ void solve_pins_and_tethers_kernel(PinTetherArgs a) {
 // ---------------------------------------------------------------------------
 // 6. GPU Spatial Hash Point-Triangle & Cross-Garment Edge-Midpoint Collision
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ int spatial_hash_coord(int ix, int iy, int iz) {
+__device__ __forceinline__ int spatial_hash_coord(int ix, int iy, int iz, int table_mask) {
     unsigned int h = ((unsigned int)ix * 92837111u) ^
                      ((unsigned int)iy * 689287499u) ^
                      ((unsigned int)iz * 283923481u);
-    return (int)(h & (unsigned int)GPUXPBD_SH_TABLE_MASK);
+    return (int)(h & (unsigned int)table_mask);
 }
 
 __device__ __forceinline__ Vec3 closest_point_on_triangle(
@@ -747,14 +747,18 @@ __device__ __forceinline__ bool sc_is_in_sorted_2ring(
 
 extern "C" __global__ void sh_count_cells_kernel(
     int num_tris,
+    int table_mask,
     float inv_cell_size,
     const int* __restrict__ sim_tris,
+    const int* __restrict__ garment_id,
     const float* __restrict__ pos,
-    int* __restrict__ cell_counts
+    int* __restrict__ cell_counts,
+    unsigned int* __restrict__ cell_garment_mask
 ) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= num_tris) return;
-    Vec3 a = load_v3(pos, sim_tris[t * 3 + 0]);
+    int v0 = sim_tris[t * 3 + 0];
+    Vec3 a = load_v3(pos, v0);
     Vec3 b = load_v3(pos, sim_tris[t * 3 + 1]);
     Vec3 c = load_v3(pos, sim_tris[t * 3 + 2]);
     float mx = (a.x + b.x + c.x) * (1.0f / 3.0f);
@@ -763,8 +767,13 @@ extern "C" __global__ void sh_count_cells_kernel(
     int ix = (int)floorf(mx * inv_cell_size);
     int iy = (int)floorf(my * inv_cell_size);
     int iz = (int)floorf(mz * inv_cell_size);
-    int h = spatial_hash_coord(ix, iy, iz);
+    int h = spatial_hash_coord(ix, iy, iz, table_mask);
     atomicAdd(&cell_counts[h], 1);
+    int gid = garment_id[v0];
+    unsigned int gbit = (gid < 31) ? (1u << (unsigned int)gid) : 0x80000000u;
+    if ((cell_garment_mask[h] & gbit) == 0u) {
+        atomicOr(&cell_garment_mask[h], gbit);
+    }
 }
 
 extern "C" __global__ void sh_scan_blocks_kernel(
@@ -815,39 +824,42 @@ extern "C" __global__ void sh_scan_blocks_kernel(
 }
 
 extern "C" __global__ void sh_scan_top_kernel(
-    int* __restrict__ block_sums
+    int* __restrict__ block_sums,
+    int num_blocks
 ) {
-    __shared__ int temp[256];
+    __shared__ int temp[1024];
     int tid = threadIdx.x;
-    temp[tid] = block_sums[tid];
-    temp[tid + 128] = block_sums[tid + 128];
+    int i0 = tid;
+    int i1 = tid + 512;
+    temp[i0] = (i0 < num_blocks) ? block_sums[i0] : 0;
+    temp[i1] = (i1 < num_blocks) ? block_sums[i1] : 0;
 
     int offset = 1;
-    for (int d = 128; d > 0; d >>= 1) {
+    for (int d = 512; d > 0; d >>= 1) {
         __syncthreads();
         if (tid < d) {
-            int i1 = offset * (2 * tid + 1) - 1;
-            int i2 = offset * (2 * tid + 2) - 1;
-            temp[i2] += temp[i1];
+            int a = offset * (2 * tid + 1) - 1;
+            int b = offset * (2 * tid + 2) - 1;
+            temp[b] += temp[a];
         }
         offset <<= 1;
     }
-    if (tid == 0) temp[255] = 0;
+    if (tid == 0) temp[1023] = 0;
 
-    for (int d = 1; d < 256; d <<= 1) {
+    for (int d = 1; d < 1024; d <<= 1) {
         offset >>= 1;
         __syncthreads();
         if (tid < d) {
-            int i1 = offset * (2 * tid + 1) - 1;
-            int i2 = offset * (2 * tid + 2) - 1;
-            int t = temp[i1];
-            temp[i1] = temp[i2];
-            temp[i2] += t;
+            int a = offset * (2 * tid + 1) - 1;
+            int b = offset * (2 * tid + 2) - 1;
+            int t = temp[a];
+            temp[a] = temp[b];
+            temp[b] += t;
         }
     }
     __syncthreads();
-    block_sums[tid] = temp[tid];
-    block_sums[tid + 128] = temp[tid + 128];
+    if (i0 < num_blocks) block_sums[i0] = temp[i0];
+    if (i1 < num_blocks) block_sums[i1] = temp[i1];
 }
 
 extern "C" __global__ void sh_scan_add_kernel(
@@ -869,6 +881,7 @@ extern "C" __global__ void sh_scan_add_kernel(
 
 extern "C" __global__ void sh_scatter_particles_kernel(
     int num_tris,
+    int table_mask,
     float inv_cell_size,
     const int* __restrict__ sim_tris,
     const float* __restrict__ pos,
@@ -886,7 +899,7 @@ extern "C" __global__ void sh_scatter_particles_kernel(
     int ix = (int)floorf(mx * inv_cell_size);
     int iy = (int)floorf(my * inv_cell_size);
     int iz = (int)floorf(mz * inv_cell_size);
-    int h = spatial_hash_coord(ix, iy, iz);
+    int h = spatial_hash_coord(ix, iy, iz, table_mask);
     int dst = atomicAdd(&cell_write_heads[h], 1);
     sorted_ids[dst] = t;
 }
@@ -907,10 +920,16 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.num_items) return;
 
-    float wi = s.inv_mass_eff[i];
     int gi = s.garment_id[i];
-    int ci = s.comp_id[i];
     const GpuXpbdGarmentConfig gpi = s.garments[gi];
+    if (s.inter_only) {
+        if (!gpi.collide_other_garments) return;
+    } else {
+        if (!gpi.enable_self_collision && !gpi.collide_other_garments) return;
+    }
+
+    float wi = s.inv_mass_eff[i];
+    int ci = s.comp_id[i];
 
     float ri = fmaxf(1e-4f, gpi.cloth_thickness) * s.thick_mult[i];
     float f_i = gpi.self_friction * s.fric_mult[i];
@@ -919,14 +938,36 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
     int nbr_start = s.sc_nbr_offsets[i];
     int nbr_end = s.sc_nbr_offsets[i + 1];
 
+    unsigned int excl_bit = (gi < 31) ? (1u << (unsigned int)gi) : 0u;
+    unsigned int self_bit = (gi < 31) ? (1u << (unsigned int)gi) : 0x80000000u;
+    bool only_inter = (s.inter_only != 0) || (!gpi.enable_self_collision);
+    bool only_intra = (!only_inter) && (!gpi.collide_other_garments);
+
     int cx = (int)floorf(pi.x * s.inv_cell_size);
     int cy = (int)floorf(pi.y * s.inv_cell_size);
     int cz = (int)floorf(pi.z * s.inv_cell_size);
+    int x0 = max(cx - 1, (int)floorf((pi.x - s.query_reach) * s.inv_cell_size));
+    int x1 = min(cx + 1, (int)floorf((pi.x + s.query_reach) * s.inv_cell_size));
+    int y0 = max(cy - 1, (int)floorf((pi.y - s.query_reach) * s.inv_cell_size));
+    int y1 = min(cy + 1, (int)floorf((pi.y + s.query_reach) * s.inv_cell_size));
+    int z0 = max(cz - 1, (int)floorf((pi.z - s.query_reach) * s.inv_cell_size));
+    int z1 = min(cz + 1, (int)floorf((pi.z + s.query_reach) * s.inv_cell_size));
 
-    for (int dz = -1; dz <= 1; ++dz) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                int h = spatial_hash_coord(cx + dx, cy + dy, cz + dz);
+    int self_x = 0, self_y = 0, self_z = 0, self_cnt = 0;
+    float coarse_d = s.max_eff_diam;
+
+    for (int iz = z0; iz <= z1; ++iz) {
+        for (int iy = y0; iy <= y1; ++iy) {
+            for (int ix = x0; ix <= x1; ++ix) {
+                int h = spatial_hash_coord(ix, iy, iz, s.sh_table_mask);
+                unsigned int cmask = s.cell_garment_mask[h];
+                if (cmask == 0u) continue;
+                if (only_inter) {
+                    if ((cmask & ~excl_bit) == 0u) continue;
+                } else if (only_intra) {
+                    if ((cmask & self_bit) == 0u) continue;
+                }
+
                 int start = s.cell_starts[h];
                 int cnt = s.cell_counts[h];
                 int end = start + (cnt > GPUXPBD_SH_MAX_CELL_TRIS ? GPUXPBD_SH_MAX_CELL_TRIS : cnt);
@@ -940,12 +981,20 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
 
                     int ga = s.garment_id[a];
                     bool diff_garment = (gi != ga);
-                    if (s.inter_only && !diff_garment) continue;
-                    if (!diff_garment) {
-                        if (!gpi.enable_self_collision) continue;
-                    } else {
-                        const GpuXpbdGarmentConfig gpa_chk = s.garments[ga];
-                        if (!gpi.collide_other_garments || !gpa_chk.collide_other_garments) continue;
+                    if (only_inter && !diff_garment) continue;
+                    if (diff_garment && (!gpi.collide_other_garments || !s.garments[ga].collide_other_garments)) continue;
+
+                    Vec3 pa = load_v3(s.pos, a);
+                    Vec3 pb = load_v3(s.pos, b);
+                    Vec3 pc = load_v3(s.pos, c);
+
+                    if (pi.x < fminf(pa.x, fminf(pb.x, pc.x)) - coarse_d ||
+                        pi.x > fmaxf(pa.x, fmaxf(pb.x, pc.x)) + coarse_d ||
+                        pi.y < fminf(pa.y, fminf(pb.y, pc.y)) - coarse_d ||
+                        pi.y > fmaxf(pa.y, fmaxf(pb.y, pc.y)) + coarse_d ||
+                        pi.z < fminf(pa.z, fminf(pb.z, pc.z)) - coarse_d ||
+                        pi.z > fmaxf(pa.z, fmaxf(pb.z, pc.z)) + coarse_d) {
+                        continue;
                     }
 
                     float wa = s.inv_mass_eff[a];
@@ -960,10 +1009,6 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
                     if (diff_garment && aabb_d < s.inter_min_diameter) {
                         aabb_d = s.inter_min_diameter;
                     }
-
-                    Vec3 pa = load_v3(s.pos, a);
-                    Vec3 pb = load_v3(s.pos, b);
-                    Vec3 pc = load_v3(s.pos, c);
 
                     if (pi.x < fminf(pa.x, fminf(pb.x, pc.x)) - aabb_d ||
                         pi.x > fmaxf(pa.x, fmaxf(pb.x, pc.x)) + aabb_d ||
@@ -1049,13 +1094,26 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
                         }
                     }
 
-                    if (wi > 0.0f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, i, v3_mul(imp, wi));
+                    if (wi > 0.0f) {
+                        Vec3 di = v3_mul(imp, wi);
+                        self_x += (int)rintf(di.x * GPUXPBD_FP_SCALE);
+                        self_y += (int)rintf(di.y * GPUXPBD_FP_SCALE);
+                        self_z += (int)rintf(di.z * GPUXPBD_FP_SCALE);
+                        self_cnt += 1;
+                    }
                     if (wa > 0.0f && u > 1e-3f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, a, v3_mul(imp, -u * wa));
                     if (wb > 0.0f && v > 1e-3f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, b, v3_mul(imp, -v * wb));
                     if (wc > 0.0f && w > 1e-3f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, c, v3_mul(imp, -w * wc));
                 }
             }
         }
+    }
+
+    if (self_cnt > 0) {
+        atomicAdd(&s.sc_accum_xyz[i * 3 + 0], self_x);
+        atomicAdd(&s.sc_accum_xyz[i * 3 + 1], self_y);
+        atomicAdd(&s.sc_accum_xyz[i * 3 + 2], self_z);
+        atomicAdd(&s.sc_accum_cnt[i], self_cnt);
     }
 }
 
@@ -1079,14 +1137,29 @@ extern "C" __global__ void sh_solve_edge_edge_self_collision_kernel(SelfCollisio
     Vec3 me = v3_mul(v3_add(pu, pv), 0.5f);
     Vec3 me_prev = v3_mul(v3_add(load_v3(s.prev_pos, u), load_v3(s.prev_pos, v)), 0.5f);
 
+    unsigned int excl_bit = (gu < 31) ? (1u << (unsigned int)gu) : 0u;
+
     int cx = (int)floorf(me.x * s.inv_cell_size);
     int cy = (int)floorf(me.y * s.inv_cell_size);
     int cz = (int)floorf(me.z * s.inv_cell_size);
+    int x0 = max(cx - 1, (int)floorf((me.x - s.query_reach) * s.inv_cell_size));
+    int x1 = min(cx + 1, (int)floorf((me.x + s.query_reach) * s.inv_cell_size));
+    int y0 = max(cy - 1, (int)floorf((me.y - s.query_reach) * s.inv_cell_size));
+    int y1 = min(cy + 1, (int)floorf((me.y + s.query_reach) * s.inv_cell_size));
+    int z0 = max(cz - 1, (int)floorf((me.z - s.query_reach) * s.inv_cell_size));
+    int z1 = min(cz + 1, (int)floorf((me.z + s.query_reach) * s.inv_cell_size));
 
-    for (int dz = -1; dz <= 1; ++dz) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                int h = spatial_hash_coord(cx + dx, cy + dy, cz + dz);
+    int ux = 0, uy = 0, uz = 0, u_cnt = 0;
+    int vx = 0, vy = 0, vz = 0, v_cnt = 0;
+    float coarse_d = s.max_eff_diam;
+
+    for (int iz = z0; iz <= z1; ++iz) {
+        for (int iy = y0; iy <= y1; ++iy) {
+            for (int ix = x0; ix <= x1; ++ix) {
+                int h = spatial_hash_coord(ix, iy, iz, s.sh_table_mask);
+                unsigned int cmask = s.cell_garment_mask[h];
+                if ((cmask & ~excl_bit) == 0u) continue;
+
                 int start = s.cell_starts[h];
                 int cnt = s.cell_counts[h];
                 int end = start + (cnt > GPUXPBD_SH_MAX_CELL_TRIS ? GPUXPBD_SH_MAX_CELL_TRIS : cnt);
@@ -1103,6 +1176,19 @@ extern "C" __global__ void sh_solve_edge_edge_self_collision_kernel(SelfCollisio
                     int c = s.sim_tris[t * 3 + 2];
                     if (u == a || u == b || u == c || v == a || v == b || v == c) continue;
 
+                    Vec3 pa = load_v3(s.pos, a);
+                    Vec3 pb = load_v3(s.pos, b);
+                    Vec3 pc = load_v3(s.pos, c);
+
+                    if (me.x < fminf(pa.x, fminf(pb.x, pc.x)) - coarse_d ||
+                        me.x > fmaxf(pa.x, fmaxf(pb.x, pc.x)) + coarse_d ||
+                        me.y < fminf(pa.y, fminf(pb.y, pc.y)) - coarse_d ||
+                        me.y > fmaxf(pa.y, fmaxf(pb.y, pc.y)) + coarse_d ||
+                        me.z < fminf(pa.z, fminf(pb.z, pc.z)) - coarse_d ||
+                        me.z > fmaxf(pa.z, fmaxf(pb.z, pc.z)) + coarse_d) {
+                        continue;
+                    }
+
                     float wa = s.inv_mass_eff[a];
                     float wb = s.inv_mass_eff[b];
                     float wc = s.inv_mass_eff[c];
@@ -1111,10 +1197,6 @@ extern "C" __global__ void sh_solve_edge_edge_self_collision_kernel(SelfCollisio
                     float base_ta = fmaxf(1e-4f, gpa.cloth_thickness);
                     float tma = s.thick_mult[a], tmb = s.thick_mult[b], tmc = s.thick_mult[c];
                     float aabb_d = fmaxf(s.inter_min_diameter, r_edge + base_ta * fmaxf(tma, fmaxf(tmb, tmc)));
-
-                    Vec3 pa = load_v3(s.pos, a);
-                    Vec3 pb = load_v3(s.pos, b);
-                    Vec3 pc = load_v3(s.pos, c);
 
                     if (me.x < fminf(pa.x, fminf(pb.x, pc.x)) - aabb_d ||
                         me.x > fmaxf(pa.x, fmaxf(pb.x, pc.x)) + aabb_d ||
@@ -1185,14 +1267,39 @@ extern "C" __global__ void sh_solve_edge_edge_self_collision_kernel(SelfCollisio
                         }
                     }
 
-                    if (wu > 0.0f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, u, v3_mul(imp, 0.5f * wu));
-                    if (wv > 0.0f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, v, v3_mul(imp, 0.5f * wv));
+                    if (wu > 0.0f) {
+                        Vec3 du = v3_mul(imp, 0.5f * wu);
+                        ux += (int)rintf(du.x * GPUXPBD_FP_SCALE);
+                        uy += (int)rintf(du.y * GPUXPBD_FP_SCALE);
+                        uz += (int)rintf(du.z * GPUXPBD_FP_SCALE);
+                        u_cnt += 1;
+                    }
+                    if (wv > 0.0f) {
+                        Vec3 dv = v3_mul(imp, 0.5f * wv);
+                        vx += (int)rintf(dv.x * GPUXPBD_FP_SCALE);
+                        vy += (int)rintf(dv.y * GPUXPBD_FP_SCALE);
+                        vz += (int)rintf(dv.z * GPUXPBD_FP_SCALE);
+                        v_cnt += 1;
+                    }
                     if (wa > 0.0f && bu > 1e-3f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, a, v3_mul(imp, -bu * wa));
                     if (wb > 0.0f && bv > 1e-3f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, b, v3_mul(imp, -bv * wb));
                     if (wc > 0.0f && bw > 1e-3f) sc_accum_fixed(s.sc_accum_xyz, s.sc_accum_cnt, c, v3_mul(imp, -bw * wc));
                 }
             }
         }
+    }
+
+    if (u_cnt > 0) {
+        atomicAdd(&s.sc_accum_xyz[u * 3 + 0], ux);
+        atomicAdd(&s.sc_accum_xyz[u * 3 + 1], uy);
+        atomicAdd(&s.sc_accum_xyz[u * 3 + 2], uz);
+        atomicAdd(&s.sc_accum_cnt[u], u_cnt);
+    }
+    if (v_cnt > 0) {
+        atomicAdd(&s.sc_accum_xyz[v * 3 + 0], vx);
+        atomicAdd(&s.sc_accum_xyz[v * 3 + 1], vy);
+        atomicAdd(&s.sc_accum_xyz[v * 3 + 2], vz);
+        atomicAdd(&s.sc_accum_cnt[v], v_cnt);
     }
 }
 

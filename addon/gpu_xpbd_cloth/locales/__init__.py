@@ -8,6 +8,8 @@ from typing import Dict, Tuple
 from .zh_hans import TRANSLATIONS as ZH_HANS_TRANSLATIONS
 
 OPERATOR_MSGIDS: Tuple[str, ...] = (
+    "Add GPU Cloth Geometry Node",
+    "Add GPU Cloth Node Modifier",
     "Apply to Blender Global Language",
     "Bake GPU Cache (.pc2)",
     "Bake GPU Cloth Cache",
@@ -16,13 +18,20 @@ OPERATOR_MSGIDS: Tuple[str, ...] = (
     "Check GPU & Run 10k-Vert Benchmark",
     "Free Cache",
     "Free GPU Cache",
+    "GPU Cloth Dynamics",
+    "GPU Cloth Node",
+    "GPU Collider",
+    "GPU Collider Node",
+    "GPU Pin Positions",
     "Live Drape",
+    "Reset GPU Node Simulation",
     "Reset Live",
     "Reset Live Drape",
     "Save Current Pose as Shape Key",
     "Select UI Language",
     "Start Live GPU Drape",
     "Stop Live GPU Drape",
+    "Switch Native Cloth Dynamics to GPU",
     "To Shape Key",
 )
 

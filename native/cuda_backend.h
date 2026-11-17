@@ -53,14 +53,16 @@ struct CudaConstraintBuffers {
 };
 
 struct CudaSelfCollisionBuffers {
-    DevBuffer sh_counts, sh_starts, sh_write_heads, sh_block_sums, sh_sorted_ids;
+    DevBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_mask, sh_block_sums, sh_sorted_ids;
     DevBuffer comp_id, sc_nbr_offsets, sc_nbr_ids;
     DevBuffer sc_accum_xyz, sc_accum_cnt, sc_normal, sc_pushed;
+    int sh_table_size = GPUXPBD_SH_TABLE_SIZE;
 
     void free_all() {
-        sh_counts.free(); sh_starts.free(); sh_write_heads.free(); sh_block_sums.free(); sh_sorted_ids.free();
+        sh_counts.free(); sh_starts.free(); sh_write_heads.free(); sh_garment_mask.free(); sh_block_sums.free(); sh_sorted_ids.free();
         comp_id.free(); sc_nbr_offsets.free(); sc_nbr_ids.free();
         sc_accum_xyz.free(); sc_accum_cnt.free(); sc_normal.free(); sc_pushed.free();
+        sh_table_size = GPUXPBD_SH_TABLE_SIZE;
     }
 };
 
@@ -371,11 +373,14 @@ public:
         ok &= cons.bend_accum_xyz.alloc(static_cast<size_t>(V) * 3 * sizeof(int)); cons.bend_accum_xyz.zero_d32(stream);
         ok &= cons.bend_accum_cnt.alloc(si1); cons.bend_accum_cnt.zero_d32(stream);
 
+        sc.sh_table_size = choose_sh_table_size(c.num_sim_tris);
+        size_t sh_tbl_bytes = static_cast<size_t>(sc.sh_table_size) * sizeof(int);
         size_t sh_elem_bytes = static_cast<size_t>(std::max(V, c.num_sim_tris)) * sizeof(int);
-        ok &= sc.sh_counts.alloc(GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-        ok &= sc.sh_starts.alloc(GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-        ok &= sc.sh_write_heads.alloc(GPUXPBD_SH_TABLE_SIZE * sizeof(int));
-        ok &= sc.sh_block_sums.alloc(256 * sizeof(int));
+        ok &= sc.sh_counts.alloc(sh_tbl_bytes);
+        ok &= sc.sh_starts.alloc(sh_tbl_bytes);
+        ok &= sc.sh_write_heads.alloc(sh_tbl_bytes);
+        ok &= sc.sh_garment_mask.alloc(sh_tbl_bytes);
+        ok &= sc.sh_block_sums.alloc(1024 * sizeof(int));
         ok &= sc.sh_sorted_ids.alloc(sh_elem_bytes);
         ok &= sc.comp_id.upload(topo.comp_id.data(), si1, stream);
         ok &= sc.sc_nbr_offsets.upload(topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int), stream);
@@ -656,26 +661,45 @@ public:
         float base_diam = std::max(avg_e * 0.12f, 2.0f * max_base_thick);
         float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
         float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
-        float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, c.cloth_max_tri_radius * 1.6f + max_eff_diam));
+        float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
+        float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, max_tri_reach));
         float inv_cell = 1.0f / std::max(1e-6f, cell_size);
+        float query_reach = std::min(cell_size * 0.999f, max_tri_reach);
+        int sh_table_mask = sc.sh_table_size - 1;
+        int sh_num_blocks = sc.sh_table_size / 1024;
         int num_stretch_edges = c.stretch_set.total_count();
 
-        auto run_cloth_sc_pass = [&](bool rebuild_hash, int inter_only) {
+        auto run_cloth_sc_pass = [&](bool rebuild_hash, int inter_only, bool include_ee) {
             if (rebuild_hash) {
                 sc.sh_counts.zero_d32(stream);
-                void* cnt_args[] = {&nt, &inv_cell, &state.sim_tris.ptr, &state.pos.ptr, &sc.sh_counts.ptr};
+                sc.sh_garment_mask.zero_d32(stream);
+                void* cnt_args[] = {
+                    &nt, &sh_table_mask, &inv_cell,
+                    &state.sim_tris.ptr, &state.garment_id.ptr, &state.pos.ptr,
+                    &sc.sh_counts.ptr, &sc.sh_garment_mask.ptr
+                };
                 launch_1d(fn_sh_count, nt, cnt_args);
 
                 void* sb_args[] = {&sc.sh_counts.ptr, &sc.sh_starts.ptr, &sc.sh_block_sums.ptr};
-                g_cuda.cuLaunchKernel(fn_sh_scan_blocks, 256, 1, 1, 512, 1, 1, 0, stream, sb_args, nullptr);
+                g_cuda.cuLaunchKernel(
+                    fn_sh_scan_blocks, static_cast<unsigned int>(sh_num_blocks), 1, 1,
+                    512, 1, 1, 0, stream, sb_args, nullptr
+                );
 
-                void* st_args[] = {&sc.sh_block_sums.ptr};
-                g_cuda.cuLaunchKernel(fn_sh_scan_top, 1, 1, 1, 128, 1, 1, 0, stream, st_args, nullptr);
+                void* st_args[] = {&sc.sh_block_sums.ptr, &sh_num_blocks};
+                g_cuda.cuLaunchKernel(fn_sh_scan_top, 1, 1, 1, 512, 1, 1, 0, stream, st_args, nullptr);
 
                 void* sa_args[] = {&sc.sh_block_sums.ptr, &sc.sh_starts.ptr, &sc.sh_write_heads.ptr};
-                g_cuda.cuLaunchKernel(fn_sh_scan_add, 256, 1, 1, 512, 1, 1, 0, stream, sa_args, nullptr);
+                g_cuda.cuLaunchKernel(
+                    fn_sh_scan_add, static_cast<unsigned int>(sh_num_blocks), 1, 1,
+                    512, 1, 1, 0, stream, sa_args, nullptr
+                );
 
-                void* scat_args[] = {&nt, &inv_cell, &state.sim_tris.ptr, &state.pos.ptr, &sc.sh_write_heads.ptr, &sc.sh_sorted_ids.ptr};
+                void* scat_args[] = {
+                    &nt, &sh_table_mask, &inv_cell,
+                    &state.sim_tris.ptr, &state.pos.ptr,
+                    &sc.sh_write_heads.ptr, &sc.sh_sorted_ids.ptr
+                };
                 launch_1d(fn_sh_scatter, nt, scat_args);
             }
 
@@ -697,16 +721,20 @@ public:
             sc_args.fric_mult = state.fric_mult.ptr;
             sc_args.cell_starts = sc.sh_starts.ptr;
             sc_args.cell_counts = sc.sh_counts.ptr;
+            sc_args.cell_garment_mask = sc.sh_garment_mask.ptr;
             sc_args.sorted_tri_ids = sc.sh_sorted_ids.ptr;
             sc_args.sc_accum_xyz = sc.sc_accum_xyz.ptr;
             sc_args.sc_accum_cnt = sc.sc_accum_cnt.ptr;
             sc_args.num_items = nv;
             sc_args.inter_only = inter_only;
+            sc_args.sh_table_mask = sh_table_mask;
             sc_args.inter_min_diameter = inter_min_diam;
+            sc_args.max_eff_diam = max_eff_diam;
             sc_args.inv_cell_size = inv_cell;
+            sc_args.query_reach = query_reach;
             launch_typed_1d(fn_sh_solve_sc, nv, sc_args);
 
-            if (any_inter_sc && num_stretch_edges > 0) {
+            if (include_ee && any_inter_sc && num_stretch_edges > 0) {
                 sc_args.num_items = num_stretch_edges;
                 launch_typed_1d(fn_sh_solve_ee, num_stretch_edges, sc_args);
             }
@@ -821,7 +849,7 @@ public:
 
             bool do_sc = ((any_intra_sc || any_inter_sc) && nt > 0 && (step % sc_interval == 0));
             if (do_sc) {
-                run_cloth_sc_pass(true, 0);
+                run_cloth_sc_pass(true, 0, false);
             }
 
             BodySolveArgs cp_args{};
@@ -874,9 +902,9 @@ public:
             }
 
             if (do_sc && any_inter_sc) {
-                run_cloth_sc_pass(true, 0);
+                run_cloth_sc_pass(true, 1, true);
                 solve_distance_group(c, c.stretch_set, cons.stretch_pairs, cons.stretch_lengths, cons.stretch_comp_mult, cons.stretch_lambdas, 0, 2, inv_dt2);
-                run_cloth_sc_pass(true, 1);
+                run_cloth_sc_pass(false, 1, true);
                 if (has_coll || any_ground) {
                     launch_typed_1d(fn_solve_contacts, nv, cp_args);
                 }
