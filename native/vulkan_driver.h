@@ -1011,8 +1011,8 @@ struct VulkanSharedRuntime {
             SPEC_ENTRY(g_spv_sh_apply_sc,       5,  8),
             SPEC_ENTRY(g_spv_solve_contacts,   12, 12),
             SPEC_ENTRY(g_spv_update_vel,       15, 16),
-            SPEC_ENTRY(g_spv_reduce_stretch,    5,  4),
-            SPEC_ENTRY(g_spv_scatter_render,    3,  4),
+            SPEC_ENTRY(g_spv_reduce_stretch,    6,  4),
+            SPEC_ENTRY(g_spv_scatter_render,    5,  4),
         };
         #undef SPEC_ENTRY
 

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 inline GpuXpbdGarmentConfig params_to_garment_config(const GpuXpbdParams& p, float avg_edge) {
@@ -76,11 +77,139 @@ struct SolverCommon {
     std::vector<int> bvh_level_offsets;
 
     std::vector<int> host_render_to_sim;
+    std::vector<int> host_sim_to_render_rep;
+    std::vector<float> host_base_inv_mass;
+    std::vector<int> pinned_render_reps;
+    std::vector<float> host_last_compact_pins;
+    std::vector<float> host_last_coll_verts;
     std::vector<float> garment_avg_edge;
     std::vector<GpuXpbdGarmentConfig> host_garments;
     std::vector<float> host_last_max_stretch;
     bool using_explicit_garments = false;
+    bool has_any_pins = false;
+    bool pin_tracking_valid = false;
+    bool coll_stationary_ready = true;
     GpuXpbdParams params{};
+
+    void rebuild_pin_tracking(const std::vector<float>& sim_pin, const float* cur_render_pos) {
+        pinned_render_reps.clear();
+        const int V = num_sim_verts;
+        for (int s = 0; s < V; ++s) {
+            float pw = (s < static_cast<int>(sim_pin.size())) ? sim_pin[s] : 0.0f;
+            float im = (s < static_cast<int>(host_base_inv_mass.size())) ? host_base_inv_mass[s] : 1.0f;
+            if (pw > 1e-4f || im <= 0.0f) {
+                pinned_render_reps.push_back(host_sim_to_render_rep[s]);
+            }
+        }
+        has_any_pins = !pinned_render_reps.empty();
+        if (has_any_pins && cur_render_pos) {
+            const size_t K = pinned_render_reps.size();
+            host_last_compact_pins.resize(K * 3);
+            for (size_t idx = 0; idx < K; ++idx) {
+                int r3 = pinned_render_reps[idx] * 3;
+                host_last_compact_pins[idx * 3 + 0] = cur_render_pos[r3 + 0];
+                host_last_compact_pins[idx * 3 + 1] = cur_render_pos[r3 + 1];
+                host_last_compact_pins[idx * 3 + 2] = cur_render_pos[r3 + 2];
+            }
+            pin_tracking_valid = true;
+        } else {
+            host_last_compact_pins.clear();
+            pin_tracking_valid = false;
+        }
+    }
+
+    void init_motion_tracking(
+        const PreparedClothTopology& topo,
+        const float* rest_render_pos,
+        const float* coll_verts_init
+    ) {
+        host_sim_to_render_rep = topo.sim_to_render_rep;
+        host_base_inv_mass = topo.inv_mass;
+        rebuild_pin_tracking(topo.sim_pin, rest_render_pos);
+        if (num_coll_verts > 0 && coll_verts_init) {
+            size_t nf = static_cast<size_t>(num_coll_verts) * 3;
+            host_last_coll_verts.assign(coll_verts_init, coll_verts_init + nf);
+        } else {
+            host_last_coll_verts.clear();
+        }
+        coll_stationary_ready = true;
+    }
+
+    void reset_motion_tracking(const float* initial_render_pos, const float* initial_coll_pos) {
+        if (has_any_pins && initial_render_pos) {
+            const size_t K = pinned_render_reps.size();
+            host_last_compact_pins.resize(K * 3);
+            for (size_t idx = 0; idx < K; ++idx) {
+                int r3 = pinned_render_reps[idx] * 3;
+                host_last_compact_pins[idx * 3 + 0] = initial_render_pos[r3 + 0];
+                host_last_compact_pins[idx * 3 + 1] = initial_render_pos[r3 + 1];
+                host_last_compact_pins[idx * 3 + 2] = initial_render_pos[r3 + 2];
+            }
+            pin_tracking_valid = true;
+        } else {
+            pin_tracking_valid = false;
+        }
+        if (num_coll_verts > 0 && initial_coll_pos) {
+            size_t nf = static_cast<size_t>(num_coll_verts) * 3;
+            host_last_coll_verts.assign(initial_coll_pos, initial_coll_pos + nf);
+        }
+        coll_stationary_ready = true;
+    }
+
+    void reduce_pin_weights(const float* render_pin_weights, std::vector<float>& out_sim_pin) const {
+        out_sim_pin.assign(static_cast<size_t>(num_sim_verts), 0.0f);
+        if (!render_pin_weights) return;
+        for (int r = 0; r < num_render_verts; ++r) {
+            int sid = host_render_to_sim[r];
+            float w = std::isfinite(render_pin_weights[r]) ? std::clamp(render_pin_weights[r], 0.0f, 1.0f) : 0.0f;
+            if (w > out_sim_pin[sid]) {
+                out_sim_pin[sid] = w;
+            }
+        }
+    }
+
+    bool check_and_update_pins_moved(const float* render_pin_target_curr) {
+        if (!has_any_pins || !render_pin_target_curr) return false;
+        const size_t K = pinned_render_reps.size();
+        if (pin_tracking_valid && host_last_compact_pins.size() == K * 3) {
+            bool same = true;
+            for (size_t idx = 0; idx < K; ++idx) {
+                int r3 = pinned_render_reps[idx] * 3;
+                size_t o3 = idx * 3;
+                if (render_pin_target_curr[r3 + 0] != host_last_compact_pins[o3 + 0] ||
+                    render_pin_target_curr[r3 + 1] != host_last_compact_pins[o3 + 1] ||
+                    render_pin_target_curr[r3 + 2] != host_last_compact_pins[o3 + 2]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return false;
+        }
+        host_last_compact_pins.resize(K * 3);
+        for (size_t idx = 0; idx < K; ++idx) {
+            int r3 = pinned_render_reps[idx] * 3;
+            host_last_compact_pins[idx * 3 + 0] = render_pin_target_curr[r3 + 0];
+            host_last_compact_pins[idx * 3 + 1] = render_pin_target_curr[r3 + 1];
+            host_last_compact_pins[idx * 3 + 2] = render_pin_target_curr[r3 + 2];
+        }
+        pin_tracking_valid = true;
+        return true;
+    }
+
+    bool check_and_update_coll_moved(bool any_body_enabled, const float* collider_verts_curr) {
+        if (!any_body_enabled || num_coll_verts <= 0 || num_coll_tris <= 0 || !collider_verts_curr) {
+            return false;
+        }
+        size_t nf = static_cast<size_t>(num_coll_verts) * 3;
+        size_t cv3 = nf * sizeof(float);
+        if (host_last_coll_verts.size() == nf &&
+            std::memcmp(host_last_coll_verts.data(), collider_verts_curr, cv3) == 0) {
+            return false;
+        }
+        host_last_coll_verts.assign(collider_verts_curr, collider_verts_curr + nf);
+        coll_stationary_ready = false;
+        return true;
+    }
 
     // Frees duplicate CPU topology buffers once they have been uploaded to device VRAM
     void release_uploaded_rest_data() {
@@ -220,6 +349,16 @@ struct IGpuSolverBackend {
         const std::vector<float>& sim_stretch,
         const std::vector<float>& sim_thick,
         const std::vector<float>& sim_fric
+    ) = 0;
+
+    virtual bool upload_pin_weights(
+        const SolverCommon& common,
+        const std::vector<float>& sim_pin
+    ) = 0;
+
+    virtual bool read_vertex_stretch_ratios(
+        const SolverCommon& common,
+        float* out_render_ratios
     ) = 0;
 
     virtual void invalidate_schedule() = 0;

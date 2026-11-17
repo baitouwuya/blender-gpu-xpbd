@@ -475,7 +475,7 @@ def extract_cloth_topology(
     )
 
 
-def sample_cloth_skinned_world_positions(
+def sample_cloth_skinned_world_positions_ex(
     obj: bpy.types.Object,
     depsgraph: bpy.types.Depsgraph,
     base_local_pos: np.ndarray,
@@ -483,11 +483,26 @@ def sample_cloth_skinned_world_positions(
     out: Optional[np.ndarray] = None,
     scratch_1d: Optional[np.ndarray] = None,
     ignore_gn_carrier: bool = False,
-) -> np.ndarray:
-    """Evaluates pre-cloth deformed positions (e.g. Armature skinning or upstream GN) in World Space."""
+    last_mw: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, bool]:
+    """
+    Evaluates pre-cloth world positions and returns `(positions, moved)`.
+    When `not has_pre_deformers` and `matrix_world` matches `last_mw`, skips `np.matmul` completely.
+    """
     if not has_pre_deformers:
         ev_mw = obj.evaluated_get(depsgraph).matrix_world
-        return transform_points(base_local_pos, ev_mw, out=out)
+        cur_mw = np.asarray(ev_mw, dtype=np.float32)
+        if (
+            out is not None
+            and out.shape == base_local_pos.shape
+            and last_mw is not None
+            and last_mw.shape == (4, 4)
+            and np.array_equal(cur_mw, last_mw)
+        ):
+            return out, False
+        if last_mw is not None and last_mw.shape == (4, 4):
+            last_mw[:] = cur_mw
+        return transform_points(base_local_pos, cur_mw, out=out), True
 
     if not ignore_gn_carrier:
         from ..geonodes import find_gn_cloth_binding, suspend_gn_post_cloth_for_sample
@@ -496,8 +511,15 @@ def sample_cloth_skinned_world_positions(
         if gn_binding is not None:
             with suspend_gn_post_cloth_for_sample(gn_binding):
                 dg_gn = bpy.context.evaluated_depsgraph_get()
-                return sample_cloth_skinned_world_positions(
-                    obj, dg_gn, base_local_pos, True, out=out, scratch_1d=scratch_1d, ignore_gn_carrier=True
+                return sample_cloth_skinned_world_positions_ex(
+                    obj,
+                    dg_gn,
+                    base_local_pos,
+                    True,
+                    out=out,
+                    scratch_1d=scratch_1d,
+                    ignore_gn_carrier=True,
+                    last_mw=None,
                 )
 
     ev_obj = obj.evaluated_get(depsgraph)
@@ -511,11 +533,54 @@ def sample_cloth_skinned_world_positions(
             else:
                 buf = np.empty(need, dtype=np.float32)
             ev_mesh.vertices.foreach_get("co", buf)
-            return transform_points(buf.reshape((nv, 3)), ev_obj.matrix_world, out=out)
+            return transform_points(buf.reshape((nv, 3)), ev_obj.matrix_world, out=out), True
     finally:
         ev_obj.to_mesh_clear()
 
-    return transform_points(base_local_pos, obj.matrix_world, out=out)
+    return transform_points(base_local_pos, obj.matrix_world, out=out), True
+
+
+def sample_cloth_skinned_world_positions(
+    obj: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+    base_local_pos: np.ndarray,
+    has_pre_deformers: bool,
+    out: Optional[np.ndarray] = None,
+    scratch_1d: Optional[np.ndarray] = None,
+    ignore_gn_carrier: bool = False,
+) -> np.ndarray:
+    """Evaluates pre-cloth deformed positions (e.g. Armature skinning or upstream GN) in World Space."""
+    res, _ = sample_cloth_skinned_world_positions_ex(
+        obj,
+        depsgraph,
+        base_local_pos,
+        has_pre_deformers,
+        out=out,
+        scratch_1d=scratch_1d,
+        ignore_gn_carrier=ignore_gn_carrier,
+        last_mw=None,
+    )
+    return res
+
+
+def _is_rigid_collider_object(obj: bpy.types.Object) -> bool:
+    """Returns True if `obj` has no deforming modifiers or shape keys (rigid transform only)."""
+    from ..geonodes import NATIVE_BLENDER_COLLIDER_GROUP_NAMES, _is_gpu_collider_tree
+
+    me = getattr(obj, "data", None)
+    if not isinstance(me, bpy.types.Mesh):
+        return False
+    if me.shape_keys is not None and me.shape_keys.key_blocks and len(me.shape_keys.key_blocks) > 1:
+        return False
+    for mod in obj.modifiers:
+        if not mod.show_viewport:
+            continue
+        if mod.type == "NODES":
+            ng = getattr(mod, "node_group", None)
+            if ng is None or _is_gpu_collider_tree(ng) or ng.name in NATIVE_BLENDER_COLLIDER_GROUP_NAMES:
+                continue
+        return False
+    return True
 
 
 @dataclass
@@ -524,6 +589,9 @@ class ColliderSet:
     vert_counts: List[int]
     world_verts: np.ndarray  # (Vc, 3) float32
     triangles: np.ndarray    # (Tc, 3) int32
+    base_locals: List[Optional[np.ndarray]] = field(default_factory=list)
+    last_matrices: List[Optional[np.ndarray]] = field(default_factory=list)
+    is_rigid_flags: List[bool] = field(default_factory=list)
 
 
 def gather_collider_objects(scene: bpy.types.Scene, cloth_obj: bpy.types.Object) -> List[bpy.types.Object]:
@@ -585,6 +653,9 @@ def build_collider_set(
     tri_chunks: List[np.ndarray] = []
     valid_objs: List[bpy.types.Object] = []
     vert_counts: List[int] = []
+    base_locals: List[Optional[np.ndarray]] = []
+    last_matrices: List[Optional[np.ndarray]] = []
+    is_rigid_flags: List[bool] = []
     v_offset = 0
 
     for ob in collider_objects:
@@ -599,16 +670,22 @@ def build_collider_set(
 
             v_buf = np.empty(nv * 3, dtype=np.float32)
             ev_me.vertices.foreach_get("co", v_buf)
-            w_verts = transform_points(v_buf.reshape((nv, 3)), ev_ob.matrix_world)
+            local_pts = v_buf.reshape((nv, 3))
+            mw_arr = np.asarray(ev_ob.matrix_world, dtype=np.float32).copy()
+            w_verts = transform_points(local_pts, mw_arr)
 
             t_buf = np.empty(nt * 3, dtype=np.int32)
             ev_me.loop_triangles.foreach_get("vertices", t_buf)
             tris = t_buf.reshape((nt, 3)) + v_offset
 
+            is_rigid = _is_rigid_collider_object(ob) and len(ob.data.vertices) == nv
             vert_chunks.append(w_verts)
             tri_chunks.append(tris)
             valid_objs.append(ob)
             vert_counts.append(nv)
+            base_locals.append(local_pts.copy() if is_rigid else None)
+            last_matrices.append(mw_arr if is_rigid else None)
+            is_rigid_flags.append(is_rigid)
             v_offset += nv
         finally:
             ev_ob.to_mesh_clear()
@@ -626,27 +703,63 @@ def build_collider_set(
         vert_counts=vert_counts,
         world_verts=np.ascontiguousarray(np.vstack(vert_chunks), dtype=np.float32),
         triangles=np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32),
+        base_locals=base_locals,
+        last_matrices=last_matrices,
+        is_rigid_flags=is_rigid_flags,
     )
 
 
-def update_collider_world_verts(
+def update_collider_world_verts_ex(
     cset: ColliderSet,
     depsgraph: bpy.types.Depsgraph,
     out_buf: Optional[np.ndarray] = None,
     scratch_1d: Optional[np.ndarray] = None,
-) -> np.ndarray:
-    """Fast per-frame update of animated/skinned collider world-space vertex positions."""
+) -> Tuple[np.ndarray, bool]:
+    """
+    Fast per-frame update of collider world-space vertex positions.
+    Returns `(out_buf, any_moved)`:
+      - Rigid stationary colliders bypass `to_mesh()`, `foreach_get`, and `np.matmul` (`0.00 ms`).
+      - Rigid moving colliders bypass `to_mesh()` and `foreach_get` via cached local coordinates.
+      - Deforming/skinned colliders use zero-alloc `scratch_1d` `foreach_get`.
+    """
     total_v = sum(cset.vert_counts)
     if total_v == 0:
-        return np.empty((0, 3), dtype=np.float32)
+        return np.empty((0, 3), dtype=np.float32), False
 
-    if out_buf is None or out_buf.shape != (total_v, 3):
+    fresh_alloc = out_buf is None or out_buf.shape != (total_v, 3)
+    if fresh_alloc:
         out_buf = np.empty((total_v, 3), dtype=np.float32)
 
+    has_fast_meta = (
+        len(cset.is_rigid_flags) == len(cset.objects)
+        and len(cset.base_locals) == len(cset.objects)
+        and len(cset.last_matrices) == len(cset.objects)
+    )
+
+    any_moved = fresh_alloc
     offset = 0
-    for ob, expected_nv in zip(cset.objects, cset.vert_counts):
+    for idx, (ob, expected_nv) in enumerate(zip(cset.objects, cset.vert_counts)):
         if is_rna_alive(ob):
             ev_ob = ob.evaluated_get(depsgraph)
+            if has_fast_meta and cset.is_rigid_flags[idx] and cset.base_locals[idx] is not None:
+                cur_mw = np.asarray(ev_ob.matrix_world, dtype=np.float32)
+                last_mw = cset.last_matrices[idx]
+                if not fresh_alloc and last_mw is not None and np.array_equal(cur_mw, last_mw):
+                    offset += expected_nv
+                    continue
+                transform_points(
+                    cset.base_locals[idx],  # type: ignore[arg-type]
+                    cur_mw,
+                    out=out_buf[offset : offset + expected_nv],
+                )
+                if last_mw is not None:
+                    last_mw[:] = cur_mw
+                else:
+                    cset.last_matrices[idx] = cur_mw.copy()
+                any_moved = True
+                offset += expected_nv
+                continue
+
             ev_me = ev_ob.to_mesh()
             try:
                 nv = len(ev_me.vertices)
@@ -662,8 +775,20 @@ def update_collider_world_verts(
                         ev_ob.matrix_world,
                         out=out_buf[offset : offset + nv],
                     )
+                    any_moved = True
             finally:
                 ev_ob.to_mesh_clear()
         offset += expected_nv
 
-    return out_buf
+    return out_buf, any_moved
+
+
+def update_collider_world_verts(
+    cset: ColliderSet,
+    depsgraph: bpy.types.Depsgraph,
+    out_buf: Optional[np.ndarray] = None,
+    scratch_1d: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Fast per-frame update of animated/skinned collider world-space vertex positions."""
+    buf, _ = update_collider_world_verts_ex(cset, depsgraph, out_buf=out_buf, scratch_1d=scratch_1d)
+    return buf

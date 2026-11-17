@@ -1618,7 +1618,10 @@ void main() {
                     GarmentConfig gpa = garments[ga];
                     float base_ta = max(1e-4, gpa.cloth_thickness);
                     float tma = thick_mult[a], tmb = thick_mult[b], tmc = thick_mult[c];
-                    float aabb_d = ri + base_ta * max(tma, max(tmb, tmc));
+                    float intra_cap = 0.78 * max(1e-5, gpi.avg_edge_length);
+                    float eff_ri = diff_garment ? ri : min(ri, intra_cap);
+                    float max_rt = base_ta * max(tma, max(tmb, tmc));
+                    float aabb_d = eff_ri + (diff_garment ? max_rt : min(max_rt, intra_cap));
                     if (diff_garment && aabb_d < pc.inter_min_diameter) aabb_d = pc.inter_min_diameter;
 
                     vec3 vaabb = vec3(aabb_d);
@@ -1628,7 +1631,8 @@ void main() {
                     vec3 q = closest_point_on_triangle(pi, pa, pb, pcv, u, v, w);
                     vec3 diff = pi - q;
                     float dist_sq = dot(diff, diff);
-                    float eff_d = ri + base_ta * (u * tma + v * tmb + w * tmc);
+                    float tri_rt = base_ta * (u * tma + v * tmb + w * tmc);
+                    float eff_d = eff_ri + (diff_garment ? tri_rt : min(tri_rt, intra_cap));
                     if (diff_garment && eff_d < pc.inter_min_diameter) eff_d = pc.inter_min_diameter;
                     if (dist_sq >= eff_d * eff_d) continue;
 
@@ -2136,18 +2140,24 @@ layout(std430, binding = 1) readonly buffer B1 { float rest_lengths[]; };
 layout(std430, binding = 2) readonly buffer B2 { int garment_id[]; };
 layout(std430, binding = 3) readonly buffer B3 { float pos[]; };
 layout(std430, binding = 4) buffer B4 { int out_max_ratio_bits[]; };
+layout(std430, binding = 5) buffer B5 { int out_vert_ratio_bits[]; };
 
 void main() {
     int e = int(gl_GlobalInvocationID.x);
     if (e >= pc.num_edges) return;
     float l0 = abs(rest_lengths[e]);
     if (l0 <= 1e-6) return;
-    int u = pairs[e * 2 + 0] * 3;
-    int v = pairs[e * 2 + 1] * 3;
+    int u0 = pairs[e * 2 + 0];
+    int v0 = pairs[e * 2 + 1];
+    int u = u0 * 3;
+    int v = v0 * 3;
     vec3 du = vec3(pos[u] - pos[v], pos[u + 1] - pos[v + 1], pos[u + 2] - pos[v + 2]);
     float ratio = length(du) / l0;
     if (ratio > 0.0) {
-        atomicMax(out_max_ratio_bits[garment_id[pairs[e * 2 + 0]]], floatBitsToInt(ratio));
+        int rbits = floatBitsToInt(ratio);
+        atomicMax(out_max_ratio_bits[garment_id[u0]], rbits);
+        atomicMax(out_vert_ratio_bits[u0], rbits);
+        atomicMax(out_vert_ratio_bits[v0], rbits);
     }
 }
 #endif
@@ -2158,14 +2168,20 @@ layout(push_constant) uniform PC { int num_render_verts; } pc;
 layout(std430, binding = 0) readonly buffer B0 { int render_to_sim[]; };
 layout(std430, binding = 1) readonly buffer B1 { float sim_pos[]; };
 layout(std430, binding = 2) buffer B2 { float out_render_pos[]; };
+layout(std430, binding = 3) readonly buffer B3 { int sim_vert_ratio_bits[]; };
+layout(std430, binding = 4) buffer B4 { float out_render_stretch[]; };
 
 void main() {
     int r = int(gl_GlobalInvocationID.x);
     if (r >= pc.num_render_verts) return;
-    int s = render_to_sim[r] * 3;
+    int sv = render_to_sim[r];
+    int s = sv * 3;
     int o = r * 3;
     out_render_pos[o + 0] = sim_pos[s + 0];
     out_render_pos[o + 1] = sim_pos[s + 1];
     out_render_pos[o + 2] = sim_pos[s + 2];
+    int sb = sim_vert_ratio_bits[sv];
+    float sr = (sb > 0) ? intBitsToFloat(sb) : 1.0;
+    out_render_stretch[r] = max(1.0, sr);
 }
 #endif

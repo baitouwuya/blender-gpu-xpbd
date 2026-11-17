@@ -180,6 +180,7 @@ static void* create_solver_with_backend(
     }
 
     const PreparedColliderTopology* coll_ptr = has_coll ? &coll_prep : nullptr;
+    c.init_motion_tracking(topo, rest_positions, has_coll ? coll_verts_init : nullptr);
 
     auto try_init_backend = [&](std::unique_ptr<IGpuSolverBackend> cand) -> bool {
         if (!cand) return false;
@@ -543,6 +544,31 @@ GPUXPBD_API int gpuxpbd_get_garment_max_stretch(void* handle, int num_garments, 
     GPUXPBD_GUARD_END_RET(0)
 }
 
+GPUXPBD_API int gpuxpbd_set_pin_weights(void* handle, const float* render_pin_weights) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle) return 0;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    if (!s->backend || s->common.num_render_verts <= 0 || s->common.num_sim_verts <= 0) return 0;
+
+    std::vector<float> sim_pin;
+    s->common.reduce_pin_weights(render_pin_weights, sim_pin);
+    s->common.rebuild_pin_tracking(sim_pin, nullptr);
+    return s->backend->upload_pin_weights(s->common, sim_pin) ? 1 : 0;
+    GPUXPBD_GUARD_END_RET(0)
+}
+
+GPUXPBD_API int gpuxpbd_get_vertex_stretch_ratios(void* handle, int num_render_verts, float* out_ratios) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle || !out_ratios || num_render_verts <= 0) return 0;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    if (!s->backend || num_render_verts < s->common.num_render_verts) {
+        g_last_error = "Invalid buffer size in gpuxpbd_get_vertex_stretch_ratios";
+        return 0;
+    }
+    return s->backend->read_vertex_stretch_ratios(s->common, out_ratios) ? 1 : 0;
+    GPUXPBD_GUARD_END_RET(0)
+}
+
 GPUXPBD_API int gpuxpbd_reset_state(
     void* handle,
     const float* initial_render_positions,
@@ -551,7 +577,10 @@ GPUXPBD_API int gpuxpbd_reset_state(
     GPUXPBD_GUARD_BEGIN
     if (!handle) return 0;
     auto* s = static_cast<GpuXpbdSolverSession*>(handle);
-    return (s->backend && s->backend->reset_state(s->common, initial_render_positions, initial_collider_positions)) ? 1 : 0;
+    if (!s->backend) return 0;
+    if (!s->backend->reset_state(s->common, initial_render_positions, initial_collider_positions)) return 0;
+    s->common.reset_motion_tracking(initial_render_positions, initial_collider_positions);
+    return 1;
     GPUXPBD_GUARD_END_RET(0)
 }
 

@@ -1,8 +1,8 @@
-# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.2.1)
+# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.2.2)
 
 专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
 - **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
-- **Apple Silicon 芯片（macOS 默认首选）**：通过系统原生 `Metal.framework` 直接运行 29 个内嵌 **Metal Shading Language (MSL)** 计算管线，基于统一内存架构（UMA `MTLResourceStorageModeShared`）实现零拷贝共享内存与整帧单次 `MTLComputeCommandEncoder` 提交（相比 MoltenVK 提速 **4x+**）。
+- **Apple Silicon 芯片（macOS 默认首选）**：通过系统原生 `Metal.framework` 直接运行 Apple Silicon 专属 **SIMD-group MSL 2.4** 与内嵌 MSL 计算管线，基于统一内存架构（UMA `MTLResourceStorageModeShared` 零拷贝 NumPy 输出视图）、持久化 `MTLBinaryArchive` 管线缓存与整帧单次 `MTLComputeCommandEncoder` 提交（相比 MoltenVK 提速 **4x+**）。
 - **AMD / Intel / 跨厂商显卡（自动回退或手动切换）**：通过动态加载系统 `vulkan-1.dll` / `libvulkan` / `MoltenVK` 运行 27 个预编译内嵌 **SPIR-V** 计算管线、双 Arena 显存池化与可复用 `VkCommandBuffer` 整帧单次提交。
 - **零外部 Python 依赖、无需在 Blender 内 `pip install` 任何第三方库、无需单独安装 CUDA Toolkit、Xcode Metal Toolchain 或 Vulkan SDK**。
 
@@ -25,9 +25,10 @@
    - 流式 `O(V + E)` 监控整个烘焙区间的**最大边长拉伸比（Max Edge Stretch Ratio）**与**持续高频振荡抖动顶点数（Jittering Vertices）**，超阈值时主动弹出 `WARNING` 横幅并在侧边栏标红提示，避免渲染完才发现炸布或局部抖动。
 5. **单次整帧命令提交（CUDA `CUgraphExec` + Vulkan 可复用 `VkCommandBuffer`）与零分配热路径**
    - CUDA 路径自动将整帧所有子步捕获为单个 `CUgraphExec` 实例配合 `cuMemAllocHost` 页锁定异步 DMA；Vulkan 路径采用双 Arena 显存池化与常驻映射 Staging 缓冲区录制单次提交 `VkCommandBuffer`，配合 Python 侧 `memoryview` 零拷贝落盘与 `StructRNA` / `load_pre` 全生命周期守护。
-6. **非破坏性 Blender 5.3 工作流**
+6. **非破坏性 Blender 5.3 工作流与视口实时交互加速**
+   - **原版风格几何节点工作流（`GPU Cloth Dynamics` / `GPU Collider` / `GPU Pin Positions`）**：与原生 `Cloth Dynamics` 操作一致，支持 `Spacebar` 时间轴自动 GPU 实时解算、惰性零属性拷贝 `Schema v2` 图结构、GPU 直接写出并按需读取逐顶点 `Residual Error`（拉伸比场），以及静止/刚体碰撞体免 `to_mesh()` / 免 BVH 重拟合极速路径。
    - **高速时间轴烘焙（Bake GPU Cache `.pc2`）**：流式写出二进制 `.pc2` 点缓存并自动挂载原生 C++ `MESH_CACHE` 修改器，智能插入在 `ARMATURE` 之后、`SOLIDIFY` / `SUBSURF` 之前。
-   - **视口实时交互试穿（Live Drape）**：基于 `GPU_Live_Drape` 形态键以 60Hz 驱动视口交互悬垂，并可一键保存当前帧形态键（`To Shape Key`）。
+   - **视口实时交互试穿与 3D 抓拽塑形（Live Drape + `Ctrl+LMB` Grab + 自适应帧率）**：基于 `GPU_Live_Drape` 形态键以 60Hz 驱动视口交互悬垂，支持按住 `Ctrl + 鼠标左键` 在 3D 视口直接射线拾取抓拽布料整理褶皱（滚轮实时调节笔刷半径，抓拽中仍遵守角色碰撞防穿模）、可选迟滞防抖**实时自适应帧率（Adaptive Realtime FPS）**，并可一键保存当前帧形态键（`To Shape Key`）。
    - 内置 6 组标定面料预设：**丝绸轻纱 (`SILK`)**、**日常棉质 (`COTTON`)**、**百褶裙/制服呢 (`PLEATED_UNIFORM`)**、**牛仔/厚外套 (`DENIM_COAT`)**、**弹力针织 (`KNIT_STRETCH`)**、**皮革/重披风 (`LEATHER`)**。
 
 ---
@@ -63,7 +64,8 @@ gpu-xpbd-cloth/
 │   ├── vulkan_driver.h              # 零 SDK 依赖精简 Vulkan 1.1 计算加载器（含 macOS MoltenVK 扩展支持）
 │   ├── vulkan_backend.h             # 通用 Vulkan Compute 后端（双 Arena 池化 + 可复用 VkCommandBuffer）
 │   ├── vk_shaders.glsl              # 27 个 GLSL 450 通用计算着色器（兼容 Vulkan 1.1 与 Metal 31 槽上限）
-│   ├── metal_backend.h              # macOS Apple Silicon 原生 Metal 后端（UMA 零拷贝 + 单 Encoder 提交）
+│   ├── metal_apple_kernels.h        # Apple Silicon 专属 MSL 2.4 SIMD-group 前缀和/归约与向量化内核
+│   ├── metal_backend.h              # macOS Apple Silicon 原生 Metal 后端（UMA 零拷贝 + MTLBinaryArchive + 单 Encoder）
 │   ├── metal_backend_stub.h         # 跨平台兼容转发头
 │   ├── topology_prep.h              # 逐件隔离 UV 焊接、二面角铰链提取、Welsh-Powell 图着色与测地线 Dijkstra
 │   ├── collider_bvh.h               # 3 轴 8-Bin SAH BVH 构建器与无死锁逐层重拟合索引
@@ -91,12 +93,13 @@ gpu-xpbd-cloth/
 │       │   ├── diagnostics.py       # 尺度无关碰撞体预检与 GPU 加速烘焙稳定性自检器 (StabilityMonitor)
 │       │   ├── extractor.py         # 单遍批量顶点组提取与网格/缝合边/碰撞体向量化采样
 │       │   ├── pc2_io.py            # 流式 .pc2 写入与非破坏性修改器栈编排
+│       │   ├── realtime.py          # 迟滞防抖自适应帧率控制器与 3D 射线软钉抓拽会话
 │       │   └── session.py           # Bake 与 Live Drape 共享的统一多件套/骨骼模拟会话 (SimulationSession)
 │       └── bin/
 │           ├── gpu_xpbd.dll         # Windows 原生动态库（CUDA + Vulkan）
 │           └── libgpu_xpbd.dylib    # macOS arm64 原生动态库（Metal + Vulkan）
 └── tests/
-    └── test_blender53_e2e.py        # 15 阶段 Blender 5.3 端到端测试（含多后端精度对标、几何节点工作流、斜向折叠/剖分对称性、中英国际化与内存安全校验）
+    └── test_blender53_e2e.py        # 16 阶段 Blender 5.3 端到端测试（含多后端精度对标、几何节点工作流、斜向折叠/剖分对称性、实时快路径/3D抓拽、中英国际化与内存安全校验）
 ```
 
 ---
@@ -114,7 +117,7 @@ python build.py --package
 命令行一键安装并启用：
 
 ```powershell
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.1-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.2-windows_x64.zip"
 ```
 
 或在 Blender 5.3 界面打开 **Edit > Preferences > Get Extensions > 右上角下拉菜单 > Install from Disk...** 选择 `.zip` 包。

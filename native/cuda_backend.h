@@ -20,19 +20,19 @@ alignas(16) static const unsigned char g_embedded_ptx[1] = {0};
 
 struct CudaClothStateBuffers {
     DevBuffer render_to_sim, sim_to_render_rep, garment_id, garment_configs;
-    DevBuffer render_pin_in, render_pos_out;
+    DevBuffer render_pin_in, render_pos_out, render_stretch_out;
     DevBuffer pos, prev_pos, rest_pos, vel, vel_pred, ext_force;
     DevBuffer inv_mass, inv_mass_eff, pin_weight, pin_prev, pin_curr, pin_lambdas;
     DevBuffer sim_tris, tether_anchor, tether_dist;
-    DevBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits;
+    DevBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits, sim_vert_stretch_bits;
 
     void free_all() {
         render_to_sim.free(); sim_to_render_rep.free(); garment_id.free(); garment_configs.free();
-        render_pin_in.free(); render_pos_out.free();
+        render_pin_in.free(); render_pos_out.free(); render_stretch_out.free();
         pos.free(); prev_pos.free(); rest_pos.free(); vel.free(); vel_pred.free(); ext_force.free();
         inv_mass.free(); inv_mass_eff.free(); pin_weight.free(); pin_prev.free(); pin_curr.free(); pin_lambdas.free();
         sim_tris.free(); tether_anchor.free(); tether_dist.free();
-        stretch_vert_mult.free(); thick_mult.free(); fric_mult.free(); garment_max_stretch_bits.free();
+        stretch_vert_mult.free(); thick_mult.free(); fric_mult.free(); garment_max_stretch_bits.free(); sim_vert_stretch_bits.free();
     }
 };
 
@@ -104,9 +104,12 @@ public:
     CudaSelfCollisionBuffers sc;
     CudaColliderBvhBuffers coll;
 
-    PinnedBuffer h_pin_pinned, h_coll_pinned, h_out_pinned, h_stretch_pinned;
+    PinnedBuffer h_pin_pinned, h_coll_pinned, h_out_pinned, h_stretch_pinned, h_vert_stretch_pinned;
     CUgraphExec graph_exec = nullptr;
     bool graph_dirty = true;
+    bool recorded_pin_moved = false;
+    bool recorded_coll_moved = false;
+    bool recorded_has_any_pins = false;
     int stable_param_steps = 0;
 
     ~CudaSolverBackend() override {
@@ -294,6 +297,7 @@ public:
 
         int V = c.num_sim_verts;
         size_t rv3 = static_cast<size_t>(c.num_render_verts) * 3 * sizeof(float);
+        size_t rf1 = static_cast<size_t>(c.num_render_verts) * sizeof(float);
         size_t sv3 = static_cast<size_t>(V) * 3 * sizeof(float);
         size_t sf1 = static_cast<size_t>(V) * sizeof(float);
         size_t si1 = static_cast<size_t>(V) * sizeof(int);
@@ -306,6 +310,7 @@ public:
         ok &= state.garment_configs.upload(c.host_garments.data(), c.host_garments.size() * sizeof(GpuXpbdGarmentConfig), stream);
         ok &= state.render_pin_in.alloc(rv3);
         ok &= state.render_pos_out.alloc(rv3);
+        ok &= state.render_stretch_out.alloc(rf1);
 
         ok &= state.pos.upload(topo.sim_pos.data(), sv3, stream);
         ok &= state.prev_pos.upload(topo.sim_pos.data(), sv3, stream);
@@ -342,6 +347,14 @@ public:
         }
         ok &= state.garment_max_stretch_bits.alloc(gi_bytes);
         state.garment_max_stretch_bits.zero_d32(stream);
+        ok &= state.sim_vert_stretch_bits.alloc(si1);
+        state.sim_vert_stretch_bits.zero_d32(stream);
+        {
+            unsigned int one_bits = std::bit_cast<unsigned int>(1.0f);
+            if (state.render_stretch_out.ptr && c.num_render_verts > 0) {
+                g_cuda.cuMemsetD32Async(state.render_stretch_out.ptr, one_bits, static_cast<size_t>(c.num_render_verts), stream);
+            }
+        }
 
         auto upload_edges = [&](const ColoredEdgeSet& cs, DevBuffer& dp, DevBuffer& dl, DevBuffer& dcm, DevBuffer& dlam) {
             if (cs.total_count() == 0) return true;
@@ -379,7 +392,7 @@ public:
         ok &= sc.sh_starts.alloc(sh_tbl_bytes);
         ok &= sc.sh_write_heads.alloc(sh_tbl_bytes);
         ok &= sc.sh_garment_mask.alloc(sh_tbl_bytes);
-        ok &= sc.sh_block_sums.alloc(1024 * sizeof(int));
+        ok &= sc.sh_block_sums.alloc(2048 * sizeof(int));
         ok &= sc.sh_sorted_ids.alloc(sh_elem_bytes);
         ok &= sc.comp_id.upload(topo.comp_id.data(), si1, stream);
         ok &= sc.sc_nbr_offsets.upload(topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int), stream);
@@ -426,6 +439,7 @@ public:
         h_pin_pinned.alloc(rv3);
         h_out_pinned.alloc(rv3);
         h_stretch_pinned.alloc(gi_bytes);
+        h_vert_stretch_pinned.alloc(rf1);
         if (c.num_coll_verts > 0) {
             h_coll_pinned.alloc(static_cast<size_t>(c.num_coll_verts) * 3 * sizeof(float));
         }
@@ -481,6 +495,42 @@ public:
         invalidate_schedule();
         g_cuda.cuStreamSynchronize(stream);
         return ok;
+    }
+
+    bool upload_pin_weights(const SolverCommon& c, const std::vector<float>& sim_pin) override {
+        ContextGuard guard(context);
+        if (!guard.active) return false;
+        int nv = c.num_sim_verts;
+        size_t sf1 = static_cast<size_t>(nv) * sizeof(float);
+        if (!state.pin_weight.upload(sim_pin.data(), sf1, stream)) return false;
+        if (nv > 0) {
+            void* c_prev[] = {&nv, &state.pos.ptr, &state.pin_prev.ptr};
+            launch_1d(fn_copy_vec3, nv, c_prev);
+            void* c_curr[] = {&nv, &state.pos.ptr, &state.pin_curr.ptr};
+            launch_1d(fn_copy_vec3, nv, c_curr);
+        }
+        state.pin_lambdas.zero_d32(stream);
+        if (c.has_any_pins != recorded_has_any_pins) {
+            invalidate_schedule();
+        }
+        g_cuda.cuStreamSynchronize(stream);
+        return true;
+    }
+
+    bool read_vertex_stretch_ratios(const SolverCommon& c, float* out_render_ratios) override {
+        if (!out_render_ratios || c.num_render_verts <= 0) return false;
+        ContextGuard guard(context);
+        if (!guard.active) return false;
+        size_t rf1 = static_cast<size_t>(c.num_render_verts) * sizeof(float);
+        if (h_vert_stretch_pinned.ptr && h_vert_stretch_pinned.bytes == rf1) {
+            g_cuda.cuMemcpyDtoHAsync_v2(h_vert_stretch_pinned.ptr, state.render_stretch_out.ptr, rf1, stream);
+            g_cuda.cuStreamSynchronize(stream);
+            std::memcpy(out_render_ratios, h_vert_stretch_pinned.ptr, rf1);
+        } else {
+            g_cuda.cuMemcpyDtoHAsync_v2(out_render_ratios, state.render_stretch_out.ptr, rf1, stream);
+            g_cuda.cuStreamSynchronize(stream);
+        }
+        return true;
     }
 
     bool reset_state(
@@ -616,7 +666,7 @@ public:
         }
     }
 
-    void enqueue_simulation_kernels(const SolverCommon& c) {
+    void enqueue_simulation_kernels(const SolverCommon& c, bool pin_moved, bool coll_moved) {
         const GpuXpbdParams& p = c.params;
         int nv = c.num_sim_verts;
         int nt = c.num_sim_tris;
@@ -657,7 +707,8 @@ public:
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
 
         int sc_interval = std::max(1, p.self_collision_interval);
-        float base_diam = std::max(avg_e * 0.12f, 2.0f * max_base_thick);
+        float sc_base_thick = any_inter_sc ? max_base_thick : std::min(max_base_thick, 0.78f * avg_e);
+        float base_diam = std::max(avg_e * 0.12f, 2.0f * sc_base_thick);
         float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
         float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
         float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
@@ -746,7 +797,7 @@ public:
             float alpha_prev = static_cast<float>(step) / static_cast<float>(substeps);
             float alpha = static_cast<float>(step + 1) / static_cast<float>(substeps);
 
-            if (has_coll) {
+            if (has_coll && coll_moved) {
                 int n_interp = std::max(ncv, nwv);
                 void* ic_args[] = {
                     &ncv, &nwv, &alpha_prev, &alpha, &inv_frame_dt,
@@ -893,8 +944,10 @@ public:
                 if (c.sew_set.total_count() > 0) {
                     solve_distance_group(c, c.sew_set, cons.sew_pairs, cons.sew_lengths, cons.sew_comp_mult, cons.sew_lambdas, is_first, 1, inv_dt2);
                 }
-                pt_args.is_first_iter = is_first;
-                launch_typed_1d(fn_pins_tethers, nv, pt_args);
+                if (c.has_any_pins) {
+                    pt_args.is_first_iter = is_first;
+                    launch_typed_1d(fn_pins_tethers, nv, pt_args);
+                }
                 if (has_coll || any_ground) {
                     launch_typed_1d(fn_solve_contacts, nv, cp_args);
                 }
@@ -934,23 +987,31 @@ public:
             }
         }
 
-        {
+        if (pin_moved) {
             void* cp_pin[] = {&nv, &state.pin_curr.ptr, &state.pin_prev.ptr};
             launch_1d(fn_copy_vec3, nv, cp_pin);
         }
-        if (has_coll) {
+        if (has_coll && coll_moved) {
             void* cp_coll[] = {&ncv, &coll.coll_curr.ptr, &coll.coll_prev.ptr};
             launch_1d(fn_copy_vec3, ncv, cp_coll);
         }
 
         state.garment_max_stretch_bits.zero_d32(stream);
+        state.sim_vert_stretch_bits.zero_d32(stream);
         if (num_stretch_edges > 0) {
-            void* r_args[] = {&num_stretch_edges, &cons.stretch_pairs.ptr, &cons.stretch_lengths.ptr, &state.garment_id.ptr, &state.pos.ptr, &state.garment_max_stretch_bits.ptr};
+            void* r_args[] = {
+                &num_stretch_edges, &cons.stretch_pairs.ptr, &cons.stretch_lengths.ptr,
+                &state.garment_id.ptr, &state.pos.ptr,
+                &state.garment_max_stretch_bits.ptr, &state.sim_vert_stretch_bits.ptr
+            };
             launch_1d(fn_reduce_stretch, num_stretch_edges, r_args);
         }
 
         {
-            void* out_args[] = {&nrv, &state.render_to_sim.ptr, &state.pos.ptr, &state.render_pos_out.ptr};
+            void* out_args[] = {
+                &nrv, &state.render_to_sim.ptr, &state.pos.ptr, &state.render_pos_out.ptr,
+                &state.sim_vert_stretch_bits.ptr, &state.render_stretch_out.ptr
+            };
             launch_1d(fn_scatter_render, nrv, out_args);
         }
     }
@@ -969,7 +1030,15 @@ public:
         size_t gi_bytes = static_cast<size_t>(c.num_garments) * sizeof(int);
         int nv = c.num_sim_verts;
 
-        if (render_pin_target_curr) {
+        bool any_body = false;
+        for (const auto& gc : c.host_garments) {
+            if (gc.enable_body_collision) { any_body = true; break; }
+        }
+
+        bool pin_moved = c.check_and_update_pins_moved(render_pin_target_curr);
+        bool coll_moved = c.check_and_update_coll_moved(any_body, collider_verts_curr);
+
+        if (pin_moved) {
             if (h_pin_pinned.ptr && h_pin_pinned.bytes == rv3) {
                 std::memcpy(h_pin_pinned.ptr, render_pin_target_curr, rv3);
                 g_cuda.cuMemcpyHtoDAsync_v2(state.render_pin_in.ptr, h_pin_pinned.ptr, rv3, stream);
@@ -980,11 +1049,7 @@ public:
             launch_1d(fn_gather_pins, nv, gargs);
         }
 
-        bool any_body = false;
-        for (const auto& gc : c.host_garments) {
-            if (gc.enable_body_collision) { any_body = true; break; }
-        }
-        if (any_body && c.num_coll_verts > 0 && c.num_coll_tris > 0 && collider_verts_curr) {
+        if (coll_moved) {
             size_t cv3 = static_cast<size_t>(c.num_coll_verts) * 3 * sizeof(float);
             if (h_coll_pinned.ptr && h_coll_pinned.bytes == cv3) {
                 std::memcpy(h_coll_pinned.ptr, collider_verts_curr, cv3);
@@ -992,6 +1057,24 @@ public:
             } else {
                 coll.coll_curr.upload(collider_verts_curr, cv3, stream);
             }
+        } else if (!c.coll_stationary_ready && c.num_coll_verts > 0) {
+            int ncv = c.num_coll_verts;
+            void* cs_args[] = {&ncv, &coll.coll_curr.ptr, &coll.coll_pos_prev_sub.ptr};
+            launch_1d(fn_copy_vec3, ncv, cs_args);
+            coll.coll_vel.zero_d32(stream);
+            c.coll_stationary_ready = true;
+        }
+
+        if (pin_moved != recorded_pin_moved ||
+            coll_moved != recorded_coll_moved ||
+            c.has_any_pins != recorded_has_any_pins) {
+            graph_dirty = true;
+            stable_param_steps = 1;
+            recorded_pin_moved = pin_moved;
+            recorded_coll_moved = coll_moved;
+            recorded_has_any_pins = c.has_any_pins;
+        } else {
+            stable_param_steps += 1;
         }
 
         bool can_graph = (
@@ -1002,7 +1085,6 @@ public:
             g_cuda.cuGraphDestroy
         );
 
-        stable_param_steps += 1;
         if (can_graph && (graph_dirty || !graph_exec) && stable_param_steps >= 2) {
             if (graph_exec && g_cuda.cuGraphExecDestroy) {
                 g_cuda.cuGraphExecDestroy(graph_exec);
@@ -1010,7 +1092,7 @@ public:
             }
             g_cuda.cuStreamSynchronize(stream);
             if (g_cuda.cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS) {
-                enqueue_simulation_kernels(c);
+                enqueue_simulation_kernels(c, pin_moved, coll_moved);
                 CUgraph graph = nullptr;
                 if (g_cuda.cuStreamEndCapture(stream, &graph) == CUDA_SUCCESS && graph) {
                     CUgraphExec exec = nullptr;
@@ -1026,7 +1108,7 @@ public:
         if (!graph_dirty && graph_exec && g_cuda.cuGraphLaunch) {
             g_cuda.cuGraphLaunch(graph_exec, stream);
         } else {
-            enqueue_simulation_kernels(c);
+            enqueue_simulation_kernels(c, pin_moved, coll_moved);
         }
 
         int* stretch_dst = nullptr;
@@ -1070,6 +1152,7 @@ public:
             h_coll_pinned.free();
             h_out_pinned.free();
             h_stretch_pinned.free();
+            h_vert_stretch_pinned.free();
 
             state.free_all();
             cons.free_all();

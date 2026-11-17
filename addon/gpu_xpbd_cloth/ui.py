@@ -190,6 +190,10 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
         brow = box.row(align=True)
         brow.enabled = not (scfg.bake_running or scfg.live_running)
         _prop(brow, scfg, "compute_backend", text="Backend")
+        arow = box.row(align=True)
+        _prop(arow, scfg, "adaptive_realtime", text="Adaptive Realtime FPS")
+        if scfg.adaptive_realtime:
+            _prop(arow, scfg, "realtime_target_fps", text="Target FPS")
 
         obj = context.active_object
         if obj is None or obj.type != "MESH":
@@ -261,6 +265,10 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
                 icon="PAUSE",
                 depress=True,
             )
+            grow = act_box.row(align=True)
+            _prop(grow, scfg, "live_grab_enabled", text="Ctrl+LMB Cloth Grab")
+            if scfg.live_grab_enabled:
+                _prop(grow, scfg, "live_grab_radius", text="Grab Radius")
         else:
             row = act_box.row(align=True)
             row.scale_y = 1.35

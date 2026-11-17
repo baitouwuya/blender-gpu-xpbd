@@ -2354,6 +2354,208 @@ def test_diagonal_bias_fold_and_triangulation_symmetry() -> None:
     print("  [PASS] Diagonal bias folding (zero K4 tetra-lock / saddle-twist) & '/' vs '\\' symmetry verified.")
 
 
+def test_realtime_optimizations_adaptive_and_grab() -> None:
+    print("\n=== [16/16] Testing Real-Time Fast Paths, GPU Stretch Ratios, Adaptive FPS & 3D Cloth Grab ===")
+    from gpu_xpbd_cloth.core.binding import GpuClothSolver, GpuXpbdParams, query_gpu_device
+    from gpu_xpbd_cloth.core.realtime import AdaptiveStepController, ClothGrabSession
+    from gpu_xpbd_cloth.geonodes import (
+        ATTR_STRETCH_RATIO,
+        close_gn_timeline_session,
+        find_gn_cloth_binding,
+    )
+
+    avail_backends = [b for b in ("CUDA", "VULKAN", "METAL") if query_gpu_device(b).available]
+
+    # 16.1 Stationary Collider & Pin Fast-Path Bit-Exactness + Moving->Static Collider Transition
+    nx, ny = 15, 15
+    xs, ys = np.meshgrid(np.linspace(-0.25, 0.25, nx), np.linspace(-0.25, 0.25, ny))
+    verts_c = np.ascontiguousarray(
+        np.stack([xs.ravel(), ys.ravel(), np.full_like(xs, 0.72).ravel()], axis=-1), dtype=np.float32
+    )
+    tris_list = []
+    for r in range(ny - 1):
+        for c in range(nx - 1):
+            i0 = r * nx + c
+            tris_list.append((i0, i0 + 1, i0 + nx + 1))
+            tris_list.append((i0, i0 + nx + 1, i0 + nx))
+    tris_c = np.ascontiguousarray(tris_list, dtype=np.int32)
+    pins_top = np.zeros(nx * ny, dtype=np.float32)
+    pins_top[:nx] = 1.0
+
+    clear_scene()
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=20, ring_count=12, radius=0.18, location=(0.0, 0.0, 0.45))
+    sph_ob = bpy.context.active_object
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev_me = sph_ob.evaluated_get(dg).to_mesh()
+    ev_me.calc_loop_triangles()
+    cv0 = np.empty(len(ev_me.vertices) * 3, dtype=np.float32)
+    ev_me.vertices.foreach_get("co", cv0)
+    cv0 = (cv0.reshape((-1, 3)) + np.array([0.0, 0.0, 0.45], dtype=np.float32)).astype(np.float32)
+    ct0 = np.empty(len(ev_me.loop_triangles) * 3, dtype=np.int32)
+    ev_me.loop_triangles.foreach_get("vertices", ct0)
+    ct0 = ct0.reshape((-1, 3))
+    sph_ob.evaluated_get(dg).to_mesh_clear()
+
+    for bk in avail_backends:
+        with GpuClothSolver(verts_c, tris_c, pin_weights=pins_top, collider_verts=cv0, collider_tris=ct0, weld_tolerance=0.0, backend=bk) as s_none, \
+             GpuClothSolver(verts_c, tris_c, pin_weights=pins_top, collider_verts=cv0, collider_tris=ct0, weld_tolerance=0.0, backend=bk) as s_same:
+            p = GpuXpbdParams()
+            p.substeps = 10
+            p.constraint_iters = 3
+            p.frame_dt = 1.0 / 30.0
+            p.stretch_compliance = 0.08  # Elastic so GPU vertex stretch ratios > 1.0
+            p.bend_compliance = 0.10
+            p.shrink_factor = 1.0
+            p.sor_omega = 1.05
+            p.hard_pin_mode = 1
+            p.enable_tether = 0
+            p.gravity[:] = (0.0, 0.0, -9.81)
+            p.damping = 2.0
+            p.max_speed = 20.0
+            p.enable_self_collision = 1
+            p.self_collision_interval = 1
+            p.cloth_thickness = 0.0025
+            p.enable_body_collision = 1
+            p.collision_margin = 0.006
+            s_none.set_params(p)
+            s_same.set_params(p)
+
+            out_a = verts_c
+            out_b = verts_c
+            for _ in range(12):
+                out_a = s_none.step_frame(None, None, copy=True)
+                out_b = s_same.step_frame(verts_c, cv0, copy=True)
+            diff_fast = float(np.max(np.abs(out_a - out_b)))
+            assert_true(diff_fast == 0.0, f"[{bk}] Stationary None vs identical-array fast path differed: {diff_fast:.3e}")
+
+            # Verify GPU per-vertex stretch ratios (`get_vertex_stretch_ratios`)
+            v_ratios = s_none.get_vertex_stretch_ratios(copy=True)
+            assert_true(
+                v_ratios.shape == (nx * ny,) and float(v_ratios.min()) >= 1.0 and float(v_ratios.max()) > 1.03,
+                f"[{bk}] Invalid GPU vertex stretch ratios: min={v_ratios.min():.4f}, max={v_ratios.max():.4f}",
+            )
+
+            # Moving -> Stationary collider transition check (`coll_stationary_ready` settle)
+            cv_moved = cv0 + np.array([0.0, 0.06, 0.02], dtype=np.float32)
+            _ = s_same.step_frame(verts_c, cv_moved)
+            out_settle1 = s_same.step_frame(None, None, copy=True)
+            out_settle2 = s_same.step_frame(verts_c, cv_moved, copy=True)
+            assert_true(
+                np.all(np.isfinite(out_settle1)) and np.all(np.isfinite(out_settle2)),
+                f"[{bk}] NaN/Inf after moving->stationary collider transition",
+            )
+
+    # 16.2 Interactive 3D Cloth Grabbing (`ClothGrabSession` + `solver.set_pin_weights`) across Backends
+    for bk in avail_backends:
+        # Hanging banner in XZ plane (pinned along top row Z=1.0)
+        bx, bz = np.meshgrid(np.linspace(-0.20, 0.20, 11), np.linspace(1.00, 0.60, 11))
+        banner_v = np.ascontiguousarray(
+            np.stack([bx.ravel(), np.zeros_like(bx).ravel(), bz.ravel()], axis=-1), dtype=np.float32
+        )
+        b_tris = []
+        for r in range(10):
+            for c in range(10):
+                i0 = r * 11 + c
+                b_tris.append((i0, i0 + 1, i0 + 12))
+                b_tris.append((i0, i0 + 12, i0 + 11))
+        b_tris_np = np.ascontiguousarray(b_tris, dtype=np.int32)
+        base_pins = np.zeros(121, dtype=np.float32)
+        base_pins[:11] = 1.0
+
+        with GpuClothSolver(banner_v, b_tris_np, pin_weights=base_pins, weld_tolerance=0.0, backend=bk) as gs:
+            p = GpuXpbdParams()
+            p.substeps = 12
+            p.constraint_iters = 3
+            p.frame_dt = 1.0 / 60.0
+            p.stretch_compliance = 1e-5
+            p.bend_compliance = 0.05
+            p.pin_compliance = 1e-5
+            p.shrink_factor = 1.0
+            p.sor_omega = 1.05
+            p.hard_pin_mode = 1
+            p.enable_tether = 1
+            p.tether_max_scale = 1.06
+            p.tether_stiffness = 0.85
+            p.gravity[:] = (0.0, 0.0, -9.81)
+            p.damping = 2.0
+            p.max_speed = 25.0
+            gs.set_params(p)
+
+            cur_w = gs.step_frame(banner_v, None, copy=True)
+            grab = ClothGrabSession()
+            # Shoot picking ray from (0.20, -1.0, 0.60) along +Y to hit bottom-right corner (idx 120 at (0.20, 0.0, 0.60))
+            ray_orig = np.array([0.20, -1.0, 0.60], dtype=np.float32)
+            ray_dir0 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            merged = grab.begin_pick(cur_w, base_pins, ray_orig, ray_dir0, radius=0.09)
+            assert_true(merged is not None and grab.active and 120 in grab.grab_indices, f"[{bk}] Raycast pick missed corner 120")
+            gs.set_pin_weights(merged)
+
+            pin_targets = banner_v.copy()
+            # Step 1 at initial ray must NOT yank/pop corner away from cur_w[120]!
+            grab.update_target(pin_targets, ray_orig, ray_dir0)
+            after_pick = gs.step_frame(pin_targets, None, copy=True)
+            first_step_jump = float(np.linalg.norm(after_pick[120] - cur_w[120]))
+            assert_true(first_step_jump < 0.015, f"[{bk}] Grab popped on first frame: {first_step_jump*1000:.2f}mm")
+
+            # Drag corner +0.24m along +Y (move ray origin +0.24m along +Y while keeping ray_dir)
+            dragged = after_pick
+            for s_i in range(1, 15):
+                alpha_d = s_i / 14.0
+                grab.update_target(pin_targets, ray_orig + np.array([0.0, 0.24 * alpha_d, 0.08 * alpha_d], dtype=np.float32), ray_dir0)
+                dragged = gs.step_frame(pin_targets, None, copy=True)
+            pulled_y = float(dragged[120, 1])
+
+            # Release grab -> restore base_pins & let gravity swing corner back toward Y=0
+            gs.set_pin_weights(grab.end_grab(base_pins))
+            released = dragged
+            for _ in range(18):
+                released = gs.step_frame(banner_v, None, copy=True)
+            released_y = float(released[120, 1])
+            print(
+                f"  [{bk:6s} 3D Cloth Grab]   1st-frame jump={first_step_jump*1000:.2f}mm | "
+                f"dragged corner Y={pulled_y:.3f}m (target=0.240m) -> released swing Y={released_y:.3f}m"
+            )
+            assert_true(
+                pulled_y > 0.19 and released_y < pulled_y - 0.05,
+                f"[{bk}] 3D cloth grab or release failed: pulled_y={pulled_y:.3f}, released_y={released_y:.3f}",
+            )
+
+    # 16.3 On-Demand Carrier Attribute Skipping (`needs_residual_error() == False`) & Adaptive Hysteresis
+    clear_scene()
+    sc = bpy.context.scene
+    sc.frame_start, sc.frame_end = 1, 8
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=0.4, location=(0.0, 0.0, 0.8))
+    gn_ob = bpy.context.active_object
+    gn_ob.vertex_groups.new(name="Pin").add([0, 8], 1.0, "REPLACE")
+    assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="CLOTH") == {"FINISHED"}, "add_gn_modifier failed")
+    gn_b = find_gn_cloth_binding(gn_ob)
+    assert_true(gn_b is not None and not gn_b.needs_residual_error(), "Unbound top-level modifier should not request Residual Error")
+    sc.frame_set(1)
+    sc.frame_set(2)
+    sc.frame_set(3)
+    car = gn_b.get_carrier_object()
+    assert_true(
+        car is not None and ATTR_STRETCH_RATIO not in car.data.attributes,
+        "Carrier mesh should omit _gpuxpbd_stretch_ratio when Residual Error output is unused!",
+    )
+    close_gn_timeline_session()
+
+    ctrl = AdaptiveStepController()
+    assert_true(ctrl.resolve(16, 3, 1, enabled=True) == (16, 3, 1), "Initial tier 0 mismatch")
+    # Feed heavy 45ms frames against 30 FPS (33.3ms budget) -> steps down to Tier 1, then holds during cooldown
+    ctrl.record_frame_ms(48.0, enabled=True, target_fps=30)
+    assert_true(ctrl.tier == 1 and ctrl.resolve(16, 3, 1, enabled=True) == (12, 3, 1), f"Expected Tier 1 (12,3,1), got tier={ctrl.tier}")
+    for _ in range(3):
+        ctrl.record_frame_ms(48.0, enabled=True, target_fps=30)
+    assert_true(ctrl.tier == 1, "Cooldown hysteresis failed to prevent rapid tier oscillation")
+    for _ in range(5):
+        ctrl.record_frame_ms(48.0, enabled=True, target_fps=30)
+    assert_true(ctrl.tier == 2 and ctrl.resolve(16, 3, 1, enabled=True) == (8, 2, 2), f"Expected Tier 2 (8,2,2), got tier={ctrl.tier}")
+    assert_true(ctrl.resolve(16, 3, 1, enabled=False) == (16, 3, 1) and ctrl.tier == 0, "Disabling adaptive did not restore full substeps")
+
+    print("  [PASS] Stationary fast paths, GPU per-vertex stretch ratios, 3D cloth grabbing & adaptive FPS verified.")
+
+
 def main() -> None:
     gpu_xpbd_cloth.register()
     try:
@@ -2372,6 +2574,7 @@ def main() -> None:
         test_bilingual_i18n_support()
         test_geometry_nodes_workflow()
         test_diagonal_bias_fold_and_triangulation_symmetry()
+        test_realtime_optimizations_adaptive_and_grab()
         print("\n================================================================")
         print("ALL BLENDER 5.3 + CUDA / METAL / VULKAN + GEONODES + I18N E2E TESTS PASSED!")
         print("================================================================")

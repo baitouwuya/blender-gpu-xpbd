@@ -328,4 +328,16 @@ TRANSLATIONS = {
     "Target Object": "目标锚点物体",
     "Pin Distance": "完全钉固距离",
     "Falloff Distance": "衰减外径距离",
+
+    # Real-Time Viewport Optimization & Interactive Grabbing
+    "Adaptive Realtime FPS": "实时自适应帧率",
+    "Realtime Adaptive": "实时自适应子步",
+    "Automatically scale preview substeps during live playback to maintain Target FPS (offline .pc2 Bake always uses full quality)": "实时播放期间自动缩放预览子步数以维持目标帧率（离线 .pc2 烘焙始终保持全精度）",
+    "Target FPS": "目标帧率",
+    "Target viewport frame rate when Adaptive Realtime FPS is enabled": "启用实时自适应帧率时的目标视口帧率",
+    "Ctrl+LMB Cloth Grab": "Ctrl+左键拖拽布料",
+    "Hold Ctrl + Left Mouse Button in 3D Viewport during Live Drape to grab and sculpt cloth folds in real time (Mouse Wheel adjusts radius)": "实时悬垂期间按住 Ctrl + 鼠标左键可在 3D 视口直接抓拽整理布料褶皱（滚轮调节半径）",
+    "Grab Radius": "抓拽半径",
+    "3D brush radius for interactive Ctrl+LMB cloth grabbing during Live Drape": "实时悬垂期间 Ctrl+左键交互抓拽布料的 3D 笔刷半径",
+    "Interactive real-time GPU XPBD simulation in 3D Viewport with Ctrl+LMB cloth grabbing, multi-garment & Armature support (ESC to stop)": "支持 Ctrl+左键交互抓拽、多件套联算与骨骼联动的 3D 视口实时 GPU XPBD 悬垂模拟（按 ESC 停止）",
 }

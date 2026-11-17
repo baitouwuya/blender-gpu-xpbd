@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.1).
+Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.2).
 """
 
 from __future__ import annotations
@@ -558,6 +558,32 @@ class GPUXPBD_SceneSettings(bpy.types.PropertyGroup):
         items=_BACKEND_ITEMS_CB,
         default=0,
         update=_on_backend_changed,
+    )
+    adaptive_realtime: BoolProperty(
+        name="Adaptive Realtime FPS",
+        description="Automatically scale preview substeps during live playback to maintain Target FPS (offline .pc2 Bake always uses full quality)",
+        default=False,
+    )
+    realtime_target_fps: IntProperty(
+        name="Target FPS",
+        description="Target viewport frame rate when Adaptive Realtime FPS is enabled",
+        default=30,
+        min=15,
+        max=120,
+    )
+    live_grab_enabled: BoolProperty(
+        name="Ctrl+LMB Cloth Grab",
+        description="Hold Ctrl + Left Mouse Button in 3D Viewport during Live Drape to grab and sculpt cloth folds in real time (Mouse Wheel adjusts radius)",
+        default=True,
+    )
+    live_grab_radius: FloatProperty(
+        name="Grab Radius",
+        description="3D brush radius for interactive Ctrl+LMB cloth grabbing during Live Drape",
+        default=0.08,
+        min=0.005,
+        max=1.0,
+        precision=3,
+        subtype="DISTANCE",
     )
     live_running: BoolProperty(
         name="Live Simulation Running",

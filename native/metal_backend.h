@@ -197,8 +197,8 @@ struct MetalSharedRuntime {
             {g_msl_sh_apply_sc,            5,  8, 256},
             {g_msl_solve_contacts,        12, 12, 256},
             {g_msl_update_vel,            15, 16, 256},
-            {g_apple_msl_reduce_stretch,   5,  4, 256},
-            {g_apple_msl_scatter_render,   3,  4, 256},
+            {g_apple_msl_reduce_stretch,   6,  4, 256},
+            {g_apple_msl_scatter_render,   5,  4, 256},
             {g_apple_msl_clear_u32,        1,  8, 256},
             {g_apple_msl_copy_u32,         2,  4, 256},
         };
@@ -397,11 +397,11 @@ public:
 
     // Cloth State Buffers
     MtlManagedBuffer render_to_sim, sim_to_render_rep, garment_id, garment_configs;
-    MtlManagedBuffer render_pin_in, render_pos_out;
+    MtlManagedBuffer render_pin_in, render_pos_out, render_stretch_out;
     MtlManagedBuffer pos, prev_pos, rest_pos, vel, vel_pred, ext_force_fp;
     MtlManagedBuffer inv_mass, inv_mass_eff, pin_weight, pin_prev, pin_curr, pin_lambdas;
     MtlManagedBuffer sim_tris, tether_anchor, tether_dist;
-    MtlManagedBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits;
+    MtlManagedBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits, sim_vert_stretch_bits;
 
     // Constraint Buffers
     MtlManagedBuffer stretch_pairs, stretch_lengths, stretch_comp_mult, stretch_lambdas;
@@ -684,8 +684,8 @@ public:
             &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed,
             &sc_normal, &sc_pushed, &vel
         });
-        bs_reduce_stretch = make_bs(MTLK_REDUCE_STRETCH, {&stretch_pairs, &stretch_lengths, &garment_id, &pos, &garment_max_stretch_bits});
-        bs_scatter_render = make_bs(MTLK_SCATTER_RENDER, {&render_to_sim, &pos, &render_pos_out});
+        bs_reduce_stretch = make_bs(MTLK_REDUCE_STRETCH, {&stretch_pairs, &stretch_lengths, &garment_id, &pos, &garment_max_stretch_bits, &sim_vert_stretch_bits});
+        bs_scatter_render = make_bs(MTLK_SCATTER_RENDER, {&render_to_sim, &pos, &render_pos_out, &sim_vert_stretch_bits, &render_stretch_out});
     }
 
     bool init(
@@ -700,6 +700,7 @@ public:
 
             int V = c.num_sim_verts;
             size_t rv3 = static_cast<size_t>(c.num_render_verts) * 3 * sizeof(float);
+            size_t rf1 = static_cast<size_t>(c.num_render_verts) * sizeof(float);
             size_t sv3 = static_cast<size_t>(V) * 3 * sizeof(float);
             size_t sf1 = static_cast<size_t>(V) * sizeof(float);
             size_t si1 = static_cast<size_t>(V) * sizeof(int);
@@ -712,6 +713,7 @@ public:
             reg_buf(garment_configs, c.host_garments.size() * sizeof(GpuXpbdGarmentConfig));
             reg_buf(render_pin_in, rv3);
             reg_buf(render_pos_out, rv3);
+            reg_buf(render_stretch_out, rf1);
 
             reg_buf(pos, sv3);
             reg_buf(prev_pos, sv3);
@@ -732,6 +734,7 @@ public:
             reg_buf(thick_mult, sf1);
             reg_buf(fric_mult, sf1);
             reg_buf(garment_max_stretch_bits, gi_bytes);
+            reg_buf(sim_vert_stretch_bits, si1);
 
             size_t ne = static_cast<size_t>(c.stretch_set.total_count());
             reg_buf(stretch_pairs, ne * 2 * sizeof(int));
@@ -865,6 +868,7 @@ public:
             fill_f32(stretch_vert_mult, static_cast<size_t>(V), 1.0f);
             fill_f32(thick_mult, static_cast<size_t>(V), 1.0f);
             fill_f32(fric_mult, static_cast<size_t>(V), 1.0f);
+            fill_f32(render_stretch_out, static_cast<size_t>(c.num_render_verts), 1.0f);
 
             copy_to(stretch_pairs, c.stretch_set.pairs.data(), ne * 2 * sizeof(int));
             copy_to(stretch_lengths, c.stretch_set.rest_lengths.data(), ne * sizeof(float));
@@ -937,6 +941,25 @@ public:
         if (!bend_hinge_mult.empty()) {
             std::memcpy(arena_cpu + bend_comp_mult.arena_offset, bend_hinge_mult.data(), bend_hinge_mult.size() * sizeof(float));
         }
+        return true;
+    }
+
+    bool upload_pin_weights(const SolverCommon& c, const std::vector<float>& sim_pin) override {
+        if (!arena_cpu) return false;
+        size_t sf1 = static_cast<size_t>(c.num_sim_verts) * sizeof(float);
+        size_t sv3 = static_cast<size_t>(c.num_sim_verts) * 3 * sizeof(float);
+        if (sf1 > 0) {
+            std::memcpy(arena_cpu + pin_weight.arena_offset, sim_pin.data(), sf1);
+            std::memset(arena_cpu + pin_lambdas.arena_offset, 0, pin_lambdas.alloc_bytes);
+            std::memcpy(arena_cpu + pin_prev.arena_offset, arena_cpu + pos.arena_offset, sv3);
+            std::memcpy(arena_cpu + pin_curr.arena_offset, arena_cpu + pos.arena_offset, sv3);
+        }
+        return true;
+    }
+
+    bool read_vertex_stretch_ratios(const SolverCommon& c, float* out_render_ratios) override {
+        if (!arena_cpu || !out_render_ratios || c.num_render_verts <= 0) return false;
+        std::memcpy(out_render_ratios, arena_cpu + render_stretch_out.arena_offset, static_cast<size_t>(c.num_render_verts) * sizeof(float));
         return true;
     }
 
@@ -1091,19 +1114,25 @@ public:
             int nwv = c.num_weld_coll_verts;
             size_t rv3 = static_cast<size_t>(nrv) * 3 * sizeof(float);
 
-            bool has_pin_in = (render_pin_target_curr != nullptr && rv3 > 0);
-            if (has_pin_in) {
-                std::memcpy(arena_cpu + render_pin_in.arena_offset, render_pin_target_curr, rv3);
-            }
-
             bool any_body = false;
             for (const auto& gc : c.host_garments) {
                 if (gc.enable_body_collision) { any_body = true; break; }
             }
-            bool has_coll_in = (any_body && ncv > 0 && nct > 0 && collider_verts_curr != nullptr);
+
+            bool has_pin_in = c.check_and_update_pins_moved(render_pin_target_curr);
+            if (has_pin_in && rv3 > 0) {
+                std::memcpy(arena_cpu + render_pin_in.arena_offset, render_pin_target_curr, rv3);
+            }
+
+            bool has_coll_in = c.check_and_update_coll_moved(any_body, collider_verts_curr);
             if (has_coll_in) {
                 size_t cv3 = static_cast<size_t>(ncv) * 3 * sizeof(float);
                 std::memcpy(arena_cpu + coll_curr.arena_offset, collider_verts_curr, cv3);
+            } else if (!c.coll_stationary_ready && ncv > 0) {
+                size_t cv3 = static_cast<size_t>(ncv) * 3 * sizeof(float);
+                std::memcpy(arena_cpu + coll_pos_prev_sub.arena_offset, arena_cpu + coll_curr.arena_offset, cv3);
+                std::memset(arena_cpu + coll_vel.arena_offset, 0, coll_vel.alloc_bytes);
+                c.coll_stationary_ready = true;
             }
 
             id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
@@ -1143,7 +1172,8 @@ public:
             float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
 
             int sc_interval = std::max(1, p.self_collision_interval);
-            float base_diam = std::max(avg_e * 0.12f, 2.0f * max_base_thick);
+            float sc_base_thick = any_inter_sc ? max_base_thick : std::min(max_base_thick, 0.78f * avg_e);
+            float base_diam = std::max(avg_e * 0.12f, 2.0f * sc_base_thick);
             float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
             float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
             float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
@@ -1215,7 +1245,7 @@ public:
                     enc_dispatch_1d(trk, bs_gather_pins, nv, &nv);
                     wave1_any = true;
                 }
-                if (has_coll) {
+                if (has_coll && has_coll_in) {
                     struct { int ncv, nwv; float ap, a, ifdt; } pc_ic{ncv, nwv, alpha_prev, alpha, inv_frame_dt};
                     enc_dispatch_1d(trk, bs_interp_coll, n_interp, &pc_ic);
                     wave1_any = true;
@@ -1229,7 +1259,7 @@ public:
                 }
 
                 // Concurrent Wave 2: Collider BVH leaf build + Cloth symplectic prediction
-                if (has_coll) {
+                if (has_coll && has_coll_in) {
                     struct { int nct; float pad; } pc_bl{nct, coll_pad};
                     enc_dispatch_1d(trk, bs_build_leaves, nct, &pc_bl);
                 }
@@ -1240,7 +1270,7 @@ public:
                 enc_barrier(trk);
 
                 // Concurrent Wave 3: Collider pseudonormal normalization overlapped with BVH internal refit
-                if (has_coll) {
+                if (has_coll && has_coll_in) {
                     enc_dispatch_1d(trk, bs_norm_coll, nwv, &nwv);
                     for (int lvl = 0; lvl < num_bvh_levels; ++lvl) {
                         int off = c.bvh_level_offsets[lvl];
@@ -1276,9 +1306,11 @@ public:
                         encode_distance_group(trk, c, c.sew_set, bs_sew_gs, bs_sew_jacobi, is_first, 1, inv_dt2);
                     }
 
-                    pc_pt.first = is_first;
-                    enc_dispatch_1d(trk, bs_pins_tethers, nv, &pc_pt);
-                    enc_barrier(trk);
+                    if (c.has_any_pins) {
+                        pc_pt.first = is_first;
+                        enc_dispatch_1d(trk, bs_pins_tethers, nv, &pc_pt);
+                        enc_barrier(trk);
+                    }
 
                     if (has_coll || any_ground) {
                         enc_dispatch_1d(trk, bs_solve_contacts, nv, &pc_cp);
@@ -1303,18 +1335,22 @@ public:
                 }
             }
 
-            // Concurrent Frame Tail: kinematic buffer advance + stretch clear + render scatter
-            enc_copy_u32(trk, pin_curr, pin_prev, static_cast<size_t>(nv) * 3 * sizeof(float));
-            if (has_coll) {
+            // Concurrent Frame Tail: kinematic buffer advance + stretch clear -> stretch reduce -> render scatter
+            if (has_pin_in && nv > 0) {
+                enc_copy_u32(trk, pin_curr, pin_prev, static_cast<size_t>(nv) * 3 * sizeof(float));
+            }
+            if (has_coll && has_coll_in) {
                 enc_copy_u32(trk, coll_curr, coll_prev, static_cast<size_t>(ncv) * 3 * sizeof(float));
             }
             enc_clear_u32(trk, garment_max_stretch_bits, 0U);
-            enc_dispatch_1d(trk, bs_scatter_render, nrv, &nrv);
+            enc_clear_u32(trk, sim_vert_stretch_bits, 0U);
+            enc_barrier(trk);
 
             if (num_stretch_edges > 0) {
-                enc_barrier(trk);
                 enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &num_stretch_edges);
+                enc_barrier(trk);
             }
+            enc_dispatch_1d(trk, bs_scatter_render, nrv, &nrv);
 
             [enc endEncoding];
             if (!commit_and_wait(cmd)) return false;

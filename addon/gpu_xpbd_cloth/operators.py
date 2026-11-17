@@ -22,8 +22,40 @@ from .core.pc2_io import (
     POST_CLOTH_MODIFIER_TYPES,
     remove_mesh_cache_modifier,
 )
+from .core.realtime import ClothGrabSession
 from .core.session import BakeFinalizeSummary, SimulationSession
 from .i18n import effective_locale, set_ui_language, tr_iface, tr_rpt
+
+
+def _ray_from_view3d_mouse(context, event) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Computes a world-space 3D picking ray `(origin, unit_dir)` when cursor is inside a VIEW_3D window."""
+    screen = getattr(context, "screen", None)
+    if screen is None:
+        return None
+    mx, my = int(event.mouse_x), int(event.mouse_y)
+    for area in screen.areas:
+        if area.type != "VIEW_3D":
+            continue
+        if not (area.x <= mx < area.x + area.width and area.y <= my < area.y + area.height):
+            continue
+        rv3d = getattr(area.spaces.active, "region_3d", None)
+        if rv3d is None:
+            continue
+        for region in area.regions:
+            if region.type == "WINDOW" and (
+                region.x <= mx < region.x + region.width and region.y <= my < region.y + region.height
+            ):
+                from bpy_extras import view3d_utils
+
+                coord = (mx - region.x, my - region.y)
+                orig = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
+                vec = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
+                orig_np = np.asarray(orig, dtype=np.float32)
+                dir_np = np.asarray(vec, dtype=np.float32)
+                nrm = float(np.linalg.norm(dir_np))
+                if nrm > 1e-8:
+                    return orig_np, dir_np / nrm
+    return None
 
 
 def _ensure_live_shapekey(obj: bpy.types.Object) -> bpy.types.ShapeKey:
@@ -371,12 +403,15 @@ class GPUXPBD_OT_free_bake(bpy.types.Operator):
 class GPUXPBD_OT_live_simulate(bpy.types.Operator):
     bl_idname = "gpuxpbd.live_simulate"
     bl_label = "Start Live GPU Drape"
-    bl_description = "Interactive real-time GPU XPBD simulation in 3D Viewport with multi-garment & Armature support (ESC to stop)"
+    bl_description = "Interactive real-time GPU XPBD simulation in 3D Viewport with Ctrl+LMB cloth grabbing, multi-garment & Armature support (ESC to stop)"
     bl_options = {"REGISTER"}
 
     _timer: Optional[bpy.types.Timer] = None
     _session: Optional[SimulationSession] = None
     _muted_mods: Sequence[Tuple[str, str, bool]] = ()
+    _grab: Optional[ClothGrabSession] = None
+    _grab_ray: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    _last_sim_world: Optional[np.ndarray] = None
 
     @classmethod
     def poll(cls, context) -> bool:
@@ -404,6 +439,9 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
             bpy.ops.object.mode_set(mode="OBJECT")
 
         self._muted_mods = []
+        self._grab = ClothGrabSession()
+        self._grab_ray = None
+        self._last_sim_world = None
         try:
             self._session = SimulationSession(context, obj, for_bake=False, f_start=scene.frame_current)
             self._session.open(context)
@@ -411,6 +449,8 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
             assert self._session.solver is not None
             st = self._session.solver.get_stats()
             coll_rep = analyze_collider_topology(st)
+            if self._session.pin_buf is not None:
+                self._last_sim_world = self._session.pin_buf.copy()
 
             for gi, (g, cd, (r0, r1)) in enumerate(
                 zip(self._session.garment_objs, self._session.cloth_datas, self._session.render_slices)
@@ -418,8 +458,11 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                 car = self._session.gn_carriers[gi]
                 gn_b = self._session.gn_bindings[gi]
                 if car is not None and gn_b is not None:
-                    update_gn_carrier_frame(car, cd.rest_world_pos)
-                    gn_b.set_value("_Cache Active", True)
+                    init_ratios = (
+                        np.ones(r1 - r0, dtype=np.float32) if gn_b.needs_residual_error() else None
+                    )
+                    update_gn_carrier_frame(car, cd.rest_world_pos, init_ratios)
+                    gn_b.ensure_cache_active(True)
                 else:
                     for m in g.modifiers:
                         if (m.name == CACHE_MODIFIER_NAME or m.type == "ARMATURE") and m.show_viewport:
@@ -487,11 +530,68 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
             self._cleanup(context, restore_drape=not keep)
             return {"FINISHED"}
 
-        if event.type == "TIMER":
-            from .geonodes import compute_vertex_stretch_ratios, update_gn_carrier_frame
+        # Interactive Ctrl + LMB 3D cloth grabbing & fold sculpting
+        if self._grab is not None and self._session.solver is not None and self._session.comb_pin is not None:
+            if (
+                event.type == "LEFTMOUSE"
+                and event.value == "PRESS"
+                and event.ctrl
+                and scene.gpuxpbd.live_grab_enabled
+                and self._last_sim_world is not None
+            ):
+                ray = _ray_from_view3d_mouse(context, event)
+                if ray is not None:
+                    merged_pins = self._grab.begin_pick(
+                        self._last_sim_world,
+                        self._session.comb_pin,
+                        ray[0],
+                        ray[1],
+                        radius=scene.gpuxpbd.live_grab_radius,
+                    )
+                    if merged_pins is not None:
+                        self._session.solver.set_pin_weights(merged_pins)
+                        self._grab_ray = ray
+                        return {"RUNNING_MODAL"}
 
+            if self._grab.active:
+                if event.type in ("MOUSEMOVE", "INBETWEEN_MOUSEMOVE"):
+                    ray = _ray_from_view3d_mouse(context, event)
+                    if ray is not None:
+                        self._grab_ray = ray
+                    return {"RUNNING_MODAL"}
+                if event.type == "WHEELUPMOUSE" and event.value == "PRESS":
+                    scene.gpuxpbd.live_grab_radius = min(1.0, scene.gpuxpbd.live_grab_radius * 1.15)
+                    return {"RUNNING_MODAL"}
+                if event.type == "WHEELDOWNMOUSE" and event.value == "PRESS":
+                    scene.gpuxpbd.live_grab_radius = max(0.005, scene.gpuxpbd.live_grab_radius / 1.15)
+                    return {"RUNNING_MODAL"}
+                if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+                    restored = self._grab.end_grab(self._session.comb_pin)
+                    self._session.solver.set_pin_weights(restored)
+                    self._grab_ray = None
+                    return {"RUNNING_MODAL"}
+
+        if event.type == "TIMER":
+            from .geonodes import update_gn_carrier_frame
+
+            t_live0 = time.perf_counter()
             try:
-                sim_out, step_ms = self._session.step_live_frame(context)
+                grab_cb = None
+                if self._grab is not None and self._grab.active and self._grab_ray is not None:
+                    r_orig, r_dir = self._grab_ray
+                    grab_cb = lambda pbuf: self._grab.update_target(pbuf, r_orig, r_dir)
+
+                sim_out, step_ms = self._session.step_live_frame(context, grab_override_cb=grab_cb)
+                self._last_sim_world = sim_out
+                want_err = [
+                    bool(b is not None and b.needs_residual_error()) for b in self._session.gn_bindings
+                ]
+                gpu_vert_ratios = (
+                    self._session.solver.get_vertex_stretch_ratios()
+                    if (any(want_err) and self._session.solver is not None)
+                    else None
+                )
+
                 for gi, ((r0, r1), g, lbuf) in enumerate(
                     zip(
                         self._session.render_slices,
@@ -500,12 +600,11 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                     )
                 ):
                     car = self._session.gn_carriers[gi]
-                    epair = self._session.gn_edges[gi]
                     if car is not None:
                         g_world = sim_out[r0:r1]
                         ratios = (
-                            compute_vertex_stretch_ratios(g_world, epair[0], epair[1])
-                            if epair is not None
+                            gpu_vert_ratios[r0:r1]
+                            if (want_err[gi] and gpu_vert_ratios is not None)
                             else None
                         )
                         update_gn_carrier_frame(car, g_world, ratios)
@@ -515,6 +614,16 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                         sk.data.foreach_set("co", local_pos.ravel())
                         g.data.update()
                     g.gpuxpbd.stat_last_ms = step_ms
+
+                total_live_ms = (time.perf_counter() - t_live0) * 1000.0
+                adapt_on = bool(scene.gpuxpbd.adaptive_realtime) or any(
+                    bool(getattr(r, "realtime_adaptive", False))
+                    for r in self._session.gn_resolved
+                    if r is not None
+                )
+                self._session.adaptive_ctrl.record_frame_ms(
+                    total_live_ms, adapt_on, int(scene.gpuxpbd.realtime_target_fps)
+                )
             except Exception as exc:
                 self._cleanup(context, restore_drape=False)
                 self.report({"ERROR"}, tr_rpt("Live GPU Drape stopped: {err}").format(err=exc))
@@ -542,6 +651,9 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
         if self._session is not None:
             self._session.close()
             self._session = None
+        self._grab = None
+        self._grab_ray = None
+        self._last_sim_world = None
 
         scene = getattr(context, "scene", None)
         if is_rna_alive(scene):

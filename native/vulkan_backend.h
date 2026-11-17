@@ -34,16 +34,17 @@ public:
     VkDeviceSize off_coll_in = 0;
     VkDeviceSize off_pos_out = 0;
     VkDeviceSize off_stretch_out = 0;
+    VkDeviceSize off_vert_stretch_out = 0;
     VkDeviceSize off_cfg_in = 0;
     VkDeviceSize io_stage_total = 0;
 
     // Cloth State Buffers
     VkManagedBuffer render_to_sim, sim_to_render_rep, garment_id, garment_configs;
-    VkManagedBuffer render_pin_in, render_pos_out;
+    VkManagedBuffer render_pin_in, render_pos_out, render_stretch_out;
     VkManagedBuffer pos, prev_pos, rest_pos, vel, vel_pred, ext_force_fp;
     VkManagedBuffer inv_mass, inv_mass_eff, pin_weight, pin_prev, pin_curr, pin_lambdas;
     VkManagedBuffer sim_tris, tether_anchor, tether_dist;
-    VkManagedBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits;
+    VkManagedBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits, sim_vert_stretch_bits;
 
     // Constraint Buffers
     VkManagedBuffer stretch_pairs, stretch_lengths, stretch_comp_mult, stretch_lambdas;
@@ -108,6 +109,7 @@ public:
     bool cmd_dirty = true;
     bool recorded_has_pin = false;
     bool recorded_has_coll = false;
+    bool recorded_has_any_pins = false;
 
     ~VulkanSolverBackend() override {
         free_all();
@@ -350,6 +352,7 @@ public:
 
         int V = c.num_sim_verts;
         size_t rv3 = static_cast<size_t>(c.num_render_verts) * 3 * sizeof(float);
+        size_t rf1 = static_cast<size_t>(c.num_render_verts) * sizeof(float);
         size_t sv3 = static_cast<size_t>(V) * 3 * sizeof(float);
         size_t sf1 = static_cast<size_t>(V) * sizeof(float);
         size_t si1 = static_cast<size_t>(V) * sizeof(int);
@@ -362,6 +365,7 @@ public:
         reg_buf(garment_configs, c.host_garments.size() * sizeof(GpuXpbdGarmentConfig));
         reg_buf(render_pin_in, rv3);
         reg_buf(render_pos_out, rv3);
+        reg_buf(render_stretch_out, rf1);
 
         reg_buf(pos, sv3);
         reg_buf(prev_pos, sv3);
@@ -382,6 +386,7 @@ public:
         reg_buf(thick_mult, sf1);
         reg_buf(fric_mult, sf1);
         reg_buf(garment_max_stretch_bits, gi_bytes);
+        reg_buf(sim_vert_stretch_bits, si1);
 
         size_t ne = static_cast<size_t>(c.stretch_set.total_count());
         reg_buf(stretch_pairs, ne * 2 * sizeof(int));
@@ -513,7 +518,8 @@ public:
         off_coll_in = align_up(off_pin_in + std::max<VkDeviceSize>(16, rv3), 64);
         off_pos_out = align_up(off_coll_in + std::max<VkDeviceSize>(16, cv_bytes), 64);
         off_stretch_out = align_up(off_pos_out + std::max<VkDeviceSize>(16, rv3), 64);
-        off_cfg_in = align_up(off_stretch_out + std::max<VkDeviceSize>(16, gi_bytes), 64);
+        off_vert_stretch_out = align_up(off_stretch_out + std::max<VkDeviceSize>(16, gi_bytes), 64);
+        off_cfg_in = align_up(off_vert_stretch_out + std::max<VkDeviceSize>(16, rf1), 64);
         io_stage_total = align_up(off_cfg_in + std::max<VkDeviceSize>(16, cfg_bytes), 64);
 
         VkBufferCreateInfo sbci{};
@@ -621,7 +627,7 @@ public:
         }
 
         std::vector<VkManagedBuffer*> zeros = {
-            &vel, &vel_pred, &ext_force_fp, &pin_lambdas, &garment_max_stretch_bits,
+            &vel, &vel_pred, &ext_force_fp, &pin_lambdas, &garment_max_stretch_bits, &sim_vert_stretch_bits,
             &stretch_lambdas, &sew_lambdas, &bend_lambdas,
             &jacobi_delta_fp, &jacobi_counts, &bend_accum_xyz, &bend_accum_cnt,
             &sc_accum_xyz, &sc_accum_cnt, &sc_normal, &sc_pushed,
@@ -629,12 +635,13 @@ public:
         };
         if (!batch_upload_and_zero(uploads, zeros)) return false;
 
-        // Initial BVH refit & cloth_side initialization
+        // Initial BVH refit, render_stretch_out default (1.0f) & cloth_side initialization
         g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
         g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
+        g_vk.api.vkCmdFillBuffer(util_cmd_buf, render_stretch_out.handle, 0, render_stretch_out.alloc_bytes, std::bit_cast<uint32_t>(1.0f));
         record_refresh_collider_and_cloth_side(util_cmd_buf, c);
         g_vk.api.vkEndCommandBuffer(util_cmd_buf);
         if (!submit_and_wait(util_cmd_buf)) return false;
@@ -711,8 +718,8 @@ public:
                 &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed,
                 &sc_normal, &sc_pushed, &vel
             }},
-            {&ds_reduce_stretch, VKK_REDUCE_STRETCH, {&stretch_pairs, &stretch_lengths, &garment_id, &pos, &garment_max_stretch_bits}},
-            {&ds_scatter_render, VKK_SCATTER_RENDER, {&render_to_sim, &pos, &render_pos_out}},
+            {&ds_reduce_stretch, VKK_REDUCE_STRETCH, {&stretch_pairs, &stretch_lengths, &garment_id, &pos, &garment_max_stretch_bits, &sim_vert_stretch_bits}},
+            {&ds_scatter_render, VKK_SCATTER_RENDER, {&render_to_sim, &pos, &render_pos_out, &sim_vert_stretch_bits, &render_stretch_out}},
         };
 
         uint32_t total_ssbo_bindings = 0;
@@ -832,6 +839,57 @@ public:
         }
         invalidate_schedule();
         return batch_upload_and_zero(ups, {});
+    }
+
+    bool upload_pin_weights(const SolverCommon& c, const std::vector<float>& sim_pin) override {
+        size_t sf1 = static_cast<size_t>(c.num_sim_verts) * sizeof(float);
+        if (!batch_upload_and_zero({{&pin_weight, sim_pin.data(), sf1}}, {&pin_lambdas})) return false;
+        if (c.num_sim_verts > 0) {
+            VkBufferCopy cp_sv3{0, 0, static_cast<VkDeviceSize>(c.num_sim_verts) * 3 * sizeof(float)};
+            g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
+            g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
+            g_vk.api.vkCmdCopyBuffer(util_cmd_buf, pos.handle, pin_prev.handle, 1, &cp_sv3);
+            g_vk.api.vkCmdCopyBuffer(util_cmd_buf, pos.handle, pin_curr.handle, 1, &cp_sv3);
+            cmd_barrier(
+                util_cmd_buf,
+                VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
+                VK_ACCESS_TRANSFER_WRITE_BIT_V,
+                VK_ACCESS_SHADER_READ_BIT_V
+            );
+            g_vk.api.vkEndCommandBuffer(util_cmd_buf);
+            if (!submit_and_wait(util_cmd_buf)) return false;
+        }
+        if (c.has_any_pins != recorded_has_any_pins) {
+            invalidate_schedule();
+        }
+        return true;
+    }
+
+    bool read_vertex_stretch_ratios(const SolverCommon& c, float* out_render_ratios) override {
+        if (!out_render_ratios || !io_stage_mapped || c.num_render_verts <= 0) return false;
+        size_t rf1 = static_cast<size_t>(c.num_render_verts) * sizeof(float);
+        g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
+        g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
+        VkBufferCopy cp{0, off_vert_stretch_out, static_cast<VkDeviceSize>(rf1)};
+        g_vk.api.vkCmdCopyBuffer(util_cmd_buf, render_stretch_out.handle, io_stage_buf, 1, &cp);
+        cmd_barrier(
+            util_cmd_buf,
+            VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+            VK_PIPELINE_STAGE_HOST_BIT_V,
+            VK_ACCESS_TRANSFER_WRITE_BIT_V,
+            VK_ACCESS_HOST_READ_BIT_V
+        );
+        g_vk.api.vkEndCommandBuffer(util_cmd_buf);
+        if (!submit_and_wait(util_cmd_buf)) return false;
+        std::memcpy(out_render_ratios, io_stage_mapped + off_vert_stretch_out, rf1);
+        return true;
     }
 
     bool reset_state(
@@ -1044,7 +1102,8 @@ public:
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
 
         int sc_interval = std::max(1, p.self_collision_interval);
-        float base_diam = std::max(avg_e * 0.12f, 2.0f * max_base_thick);
+        float sc_base_thick = any_inter_sc ? max_base_thick : std::min(max_base_thick, 0.78f * avg_e);
+        float base_diam = std::max(avg_e * 0.12f, 2.0f * sc_base_thick);
         float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
         float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
         float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
@@ -1115,7 +1174,7 @@ public:
             float alpha_prev = static_cast<float>(step) / static_cast<float>(substeps);
             float alpha = static_cast<float>(step + 1) / static_cast<float>(substeps);
 
-            if (has_coll) {
+            if (has_coll && has_coll_in) {
                 record_collider_refit_commands(sim_cmd_buf, c, alpha_prev, alpha, inv_frame_dt);
             }
 
@@ -1153,9 +1212,11 @@ public:
                     record_distance_group(sim_cmd_buf, c, c.sew_set, ds_sew_gs, ds_sew_jacobi, is_first, 1, inv_dt2);
                 }
 
-                pc_pt.first = is_first;
-                cmd_dispatch_1d(sim_cmd_buf, VKK_PINS_TETHERS, ds_pins_tethers, nv, &pc_pt);
-                cmd_compute_barrier(sim_cmd_buf);
+                if (c.has_any_pins) {
+                    pc_pt.first = is_first;
+                    cmd_dispatch_1d(sim_cmd_buf, VKK_PINS_TETHERS, ds_pins_tethers, nv, &pc_pt);
+                    cmd_compute_barrier(sim_cmd_buf);
+                }
 
                 if (has_coll || any_ground) {
                     cmd_dispatch_1d(sim_cmd_buf, VKK_SOLVE_CONTACTS, ds_solve_contacts, nv, &pc_cp);
@@ -1180,24 +1241,28 @@ public:
             }
         }
 
-        // Advance kinematic buffers & clear stretch reduction accumulator
+        // Advance kinematic buffers & clear stretch reduction accumulators
         cmd_barrier(sim_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V, VK_PIPELINE_STAGE_TRANSFER_BIT_V,
                     VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V,
                     VK_ACCESS_TRANSFER_READ_BIT_V | VK_ACCESS_TRANSFER_WRITE_BIT_V);
 
-        VkBufferCopy cp_pin{0, 0, static_cast<VkDeviceSize>(nv) * 3 * sizeof(float)};
-        g_vk.api.vkCmdCopyBuffer(sim_cmd_buf, pin_curr.handle, pin_prev.handle, 1, &cp_pin);
-        if (has_coll) {
+        if (has_pin_in && nv > 0) {
+            VkBufferCopy cp_pin{0, 0, static_cast<VkDeviceSize>(nv) * 3 * sizeof(float)};
+            g_vk.api.vkCmdCopyBuffer(sim_cmd_buf, pin_curr.handle, pin_prev.handle, 1, &cp_pin);
+        }
+        if (has_coll && has_coll_in) {
             VkBufferCopy cp_coll{0, 0, static_cast<VkDeviceSize>(ncv) * 3 * sizeof(float)};
             g_vk.api.vkCmdCopyBuffer(sim_cmd_buf, coll_curr.handle, coll_prev.handle, 1, &cp_coll);
         }
         g_vk.api.vkCmdFillBuffer(sim_cmd_buf, garment_max_stretch_bits.handle, 0, garment_max_stretch_bits.alloc_bytes, 0U);
+        g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sim_vert_stretch_bits.handle, 0, sim_vert_stretch_bits.alloc_bytes, 0U);
 
         cmd_barrier(sim_cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                     VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
 
         if (num_stretch_edges > 0) {
             cmd_dispatch_1d(sim_cmd_buf, VKK_REDUCE_STRETCH, ds_reduce_stretch, num_stretch_edges, &num_stretch_edges);
+            cmd_compute_barrier(sim_cmd_buf);
         }
         cmd_dispatch_1d(sim_cmd_buf, VKK_SCATTER_RENDER, ds_scatter_render, nrv, &nrv);
 
@@ -1219,6 +1284,7 @@ public:
         if (g_vk.api.vkEndCommandBuffer(sim_cmd_buf) != VK_SUCCESS_V) return false;
         recorded_has_pin = has_pin_in;
         recorded_has_coll = has_coll_in;
+        recorded_has_any_pins = c.has_any_pins;
         cmd_dirty = false;
         return true;
     }
@@ -1232,24 +1298,46 @@ public:
         auto t_start = std::chrono::high_resolution_clock::now();
 
         size_t rv3 = static_cast<size_t>(c.num_render_verts) * 3 * sizeof(float);
-        size_t gi_bytes = static_cast<size_t>(c.num_garments) * sizeof(int);
-
-        bool has_pin_in = (render_pin_target_curr != nullptr && rv3 > 0);
-        if (has_pin_in) {
-            std::memcpy(io_stage_mapped + off_pin_in, render_pin_target_curr, rv3);
-        }
 
         bool any_body = false;
         for (const auto& gc : c.host_garments) {
             if (gc.enable_body_collision) { any_body = true; break; }
         }
-        bool has_coll_in = (any_body && c.num_coll_verts > 0 && c.num_coll_tris > 0 && collider_verts_curr != nullptr);
+
+        bool has_pin_in = c.check_and_update_pins_moved(render_pin_target_curr);
+        if (has_pin_in && rv3 > 0) {
+            std::memcpy(io_stage_mapped + off_pin_in, render_pin_target_curr, rv3);
+        }
+
+        bool has_coll_in = c.check_and_update_coll_moved(any_body, collider_verts_curr);
         if (has_coll_in) {
             size_t cv3 = static_cast<size_t>(c.num_coll_verts) * 3 * sizeof(float);
             std::memcpy(io_stage_mapped + off_coll_in, collider_verts_curr, cv3);
+        } else if (!c.coll_stationary_ready && c.num_coll_verts > 0) {
+            VkBufferCopy cp_coll{0, 0, static_cast<VkDeviceSize>(c.num_coll_verts) * 3 * sizeof(float)};
+            g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
+            g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
+            g_vk.api.vkCmdCopyBuffer(util_cmd_buf, coll_curr.handle, coll_pos_prev_sub.handle, 1, &cp_coll);
+            g_vk.api.vkCmdFillBuffer(util_cmd_buf, coll_vel.handle, 0, coll_vel.alloc_bytes, 0U);
+            cmd_barrier(
+                util_cmd_buf,
+                VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
+                VK_ACCESS_TRANSFER_WRITE_BIT_V,
+                VK_ACCESS_SHADER_READ_BIT_V
+            );
+            g_vk.api.vkEndCommandBuffer(util_cmd_buf);
+            if (!submit_and_wait(util_cmd_buf)) return false;
+            c.coll_stationary_ready = true;
         }
 
-        if (cmd_dirty || has_pin_in != recorded_has_pin || has_coll_in != recorded_has_coll) {
+        if (cmd_dirty ||
+            has_pin_in != recorded_has_pin ||
+            has_coll_in != recorded_has_coll ||
+            c.has_any_pins != recorded_has_any_pins) {
             if (!record_frame_command_buffer(c, has_pin_in, has_coll_in)) {
                 g_last_error = "Failed to record Vulkan simulation command buffer";
                 return false;

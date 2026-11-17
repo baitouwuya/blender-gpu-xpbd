@@ -1034,7 +1034,10 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
                     const GpuXpbdGarmentConfig gpa = s.garments[ga];
                     float base_ta = fmaxf(1e-4f, gpa.cloth_thickness);
                     float tma = s.thick_mult[a], tmb = s.thick_mult[b], tmc = s.thick_mult[c];
-                    float aabb_d = ri + base_ta * fmaxf(tma, fmaxf(tmb, tmc));
+                    float intra_cap = 0.78f * fmaxf(1e-5f, gpi.avg_edge_length);
+                    float eff_ri = diff_garment ? ri : fminf(ri, intra_cap);
+                    float max_rt = base_ta * fmaxf(tma, fmaxf(tmb, tmc));
+                    float aabb_d = eff_ri + (diff_garment ? max_rt : fminf(max_rt, intra_cap));
                     if (diff_garment && aabb_d < s.inter_min_diameter) {
                         aabb_d = s.inter_min_diameter;
                     }
@@ -1052,7 +1055,8 @@ extern "C" __global__ void sh_solve_self_collision_kernel(SelfCollisionArgs s) {
                     Vec3 q = closest_point_on_triangle(pi, pa, pb, pc, &u, &v, &w);
                     Vec3 diff = v3_sub(pi, q);
                     float dist_sq = v3_len_sq(diff);
-                    float eff_d = ri + base_ta * (u * tma + v * tmb + w * tmc);
+                    float tri_rt = base_ta * (u * tma + v * tmb + w * tmc);
+                    float eff_d = eff_ri + (diff_garment ? tri_rt : fminf(tri_rt, intra_cap));
                     if (diff_garment && eff_d < s.inter_min_diameter) {
                         eff_d = s.inter_min_diameter;
                     }
@@ -1878,7 +1882,8 @@ extern "C" __global__ void reduce_garment_stretch_kernel(
     const float* __restrict__ rest_lengths,
     const int* __restrict__ garment_id,
     const float* __restrict__ pos,
-    int* __restrict__ out_max_ratio_bits
+    int* __restrict__ out_max_ratio_bits,
+    int* __restrict__ out_vert_ratio_bits
 ) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= num_edges) return;
@@ -1889,7 +1894,10 @@ extern "C" __global__ void reduce_garment_stretch_kernel(
     float len = v3_len(v3_sub(load_v3(pos, u), load_v3(pos, v)));
     float ratio = len / l0;
     if (ratio > 0.0f) {
-        atomicMax(&out_max_ratio_bits[garment_id[u]], __float_as_int(ratio));
+        int rbits = __float_as_int(ratio);
+        atomicMax(&out_max_ratio_bits[garment_id[u]], rbits);
+        atomicMax(&out_vert_ratio_bits[u], rbits);
+        atomicMax(&out_vert_ratio_bits[v], rbits);
     }
 }
 
@@ -1897,10 +1905,15 @@ extern "C" __global__ void scatter_render_positions_kernel(
     int num_render_verts,
     const int* __restrict__ render_to_sim,
     const float* __restrict__ sim_pos,
-    float* __restrict__ out_render_pos
+    float* __restrict__ out_render_pos,
+    const int* __restrict__ sim_vert_ratio_bits,
+    float* __restrict__ out_render_stretch
 ) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= num_render_verts) return;
     int s = render_to_sim[r];
     store_v3(out_render_pos, r, load_v3(sim_pos, s));
+    int sb = sim_vert_ratio_bits[s];
+    float sr = (sb > 0) ? __int_as_float(sb) : 1.0f;
+    out_render_stretch[r] = fmaxf(1.0f, sr);
 }

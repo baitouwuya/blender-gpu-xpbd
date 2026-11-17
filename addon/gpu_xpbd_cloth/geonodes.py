@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+import time
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import bpy
@@ -25,6 +26,7 @@ import numpy as np
 
 from .core.binding import GpuClothSolver, GpuXpbdGarmentConfig, GpuXpbdParams
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES, remove_mesh_cache_modifier
+from .core.realtime import AdaptiveStepController
 from .i18n import get_ui_language, tr_iface, tr_rpt
 
 NG_CLOTH_DYNAMICS = "GPU Cloth Dynamics"
@@ -33,7 +35,7 @@ NG_PIN_POSITIONS = "GPU Pin Positions"
 NATIVE_BLENDER_CLOTH_GROUP_NAMES = {"Cloth Dynamics", "Cloth Dynamics (Experimental)"}
 NATIVE_BLENDER_COLLIDER_GROUP_NAMES = {"Collider"}
 
-GN_SCHEMA_VERSION = 1
+GN_SCHEMA_VERSION = 2
 
 ATTR_PIN = "_gpuxpbd_pin"
 ATTR_STRETCH = "_gpuxpbd_stretch"
@@ -82,12 +84,41 @@ def _out_sock(node: bpy.types.Node, name: str) -> bpy.types.NodeSocket:
     return node.outputs[name]
 
 
+_SOCKET_ID_CACHE: Dict[Tuple[int, int, int], Dict[str, str]] = {}
+_OUT_SOCKET_ID_CACHE: Dict[Tuple[int, int, int], Dict[str, str]] = {}
+
+
 def _socket_id_map(ng: bpy.types.NodeTree) -> Dict[str, str]:
-    """Maps input socket human name -> interface identifier (`Socket_N`)."""
+    """Maps input socket human name -> interface identifier (`Socket_N`) with O(1) schema cache."""
+    items = ng.interface.items_tree
+    key = (ng.as_pointer(), int(ng.get("gpuxpbd_schema", 0)), len(items))
+    cached = _SOCKET_ID_CACHE.get(key)
+    if cached is not None:
+        return cached
     mapping: Dict[str, str] = {}
-    for item in ng.interface.items_tree:
+    for item in items:
         if getattr(item, "item_type", "") == "SOCKET" and getattr(item, "in_out", "") == "INPUT":
             mapping[item.name] = item.identifier
+    if len(_SOCKET_ID_CACHE) > 64:
+        _SOCKET_ID_CACHE.clear()
+    _SOCKET_ID_CACHE[key] = mapping
+    return mapping
+
+
+def _out_socket_id_map(ng: bpy.types.NodeTree) -> Dict[str, str]:
+    """Maps output socket human name -> interface identifier (`Socket_N`) with O(1) schema cache."""
+    items = ng.interface.items_tree
+    key = (ng.as_pointer(), int(ng.get("gpuxpbd_schema", 0)), len(items))
+    cached = _OUT_SOCKET_ID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    mapping: Dict[str, str] = {}
+    for item in items:
+        if getattr(item, "item_type", "") == "SOCKET" and getattr(item, "in_out", "") == "OUTPUT":
+            mapping[item.name] = item.identifier
+    if len(_OUT_SOCKET_ID_CACHE) > 64:
+        _OUT_SOCKET_ID_CACHE.clear()
+    _OUT_SOCKET_ID_CACHE[key] = mapping
     return mapping
 
 
@@ -221,6 +252,16 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     )
     s_live.default_value = True
     s_live.force_non_field = True
+
+    s_adapt = ng.interface.new_socket(
+        "Realtime Adaptive",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Automatically scale preview substeps during live playback to maintain Target FPS (offline .pc2 Bake always uses full quality)",
+        parent=p_solver,
+    )
+    s_adapt.default_value = False
+    s_adapt.force_non_field = True
 
     s_weld = ng.interface.new_socket(
         "Weld UV Seams",
@@ -527,7 +568,7 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     dsize_in = ng.nodes.new("GeometryNodeAttributeDomainSize")
     dsize_in.component = "MESH"
     dsize_in.location = (120, -160)
-    ng.links.new(prev_geo, _in_sock(dsize_in, "Geometry"))
+    ng.links.new(gin.outputs["Geometry"], _in_sock(dsize_in, "Geometry"))
 
     dsize_car = ng.nodes.new("GeometryNodeAttributeDomainSize")
     dsize_car.component = "MESH"
@@ -587,23 +628,18 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     ng.links.new(_out_sock(in_err_attr, "Attribute"), _in_sock(samp_err, "Value"))
     ng.links.new(_out_sock(in_idx, "Index"), _in_sock(samp_err, "Index"))
 
+    # Fast Live/Cache True-branch: bypasses all 5 `_gpuxpbd_*` StoreNamedAttribute nodes & wildcard RemoveAttribute!
     set_pos = ng.nodes.new("GeometryNodeSetPosition")
-    set_pos.location = (540, 60)
-    ng.links.new(prev_geo, _in_sock(set_pos, "Geometry"))
+    set_pos.location = (580, 60)
+    ng.links.new(gin.outputs["Geometry"], _in_sock(set_pos, "Geometry"))
     ng.links.new(_out_sock(samp_pos, "Value"), _in_sock(set_pos, "Position"))
-
-    rem_attr = ng.nodes.new("GeometryNodeRemoveAttribute")
-    rem_attr.location = (690, 60)
-    _in_sock(rem_attr, "Pattern Mode").default_value = "Wildcard"
-    _in_sock(rem_attr, "Name").default_value = "_gpuxpbd_*"
-    ng.links.new(_out_sock(set_pos, "Geometry"), _in_sock(rem_attr, "Geometry"))
 
     sw_geo = ng.nodes.new("GeometryNodeSwitch")
     sw_geo.input_type = "GEOMETRY"
     sw_geo.location = (810, 80)
     ng.links.new(and_2.outputs[0], _in_sock(sw_geo, "Switch"))
     ng.links.new(prev_geo, _in_sock(sw_geo, "False"))
-    ng.links.new(_out_sock(rem_attr, "Geometry"), _in_sock(sw_geo, "True"))
+    ng.links.new(_out_sock(set_pos, "Geometry"), _in_sock(sw_geo, "True"))
     ng.links.new(_out_sock(sw_geo, "Output"), gout.inputs["Geometry"])
 
     sw_err = ng.nodes.new("GeometryNodeSwitch")
@@ -918,6 +954,26 @@ class GnClothBinding:
             slot.type = "ATTRIBUTE"
             slot.attribute_name = attr_name
 
+    def ensure_cache_active(self, active: bool) -> None:
+        if bool(self.get_value("_Cache Active", False)) != active:
+            self.set_value("_Cache Active", active)
+
+    def needs_residual_error(self) -> bool:
+        """Returns True only when downstream nodes or modifier output attributes read `Residual Error`."""
+        if not self.is_top_level_modifier:
+            if self.inner_node is None:
+                return False
+            res_sock = self.inner_node.outputs.get("Residual Error")
+            return bool(res_sock is not None and res_sock.is_linked)
+        sid = _out_socket_id_map(self.cloth_group).get("Residual Error")
+        if not sid:
+            return False
+        outs = getattr(self.modifier.properties, "outputs", None)
+        slot = getattr(outs, sid, None) if outs is not None else None
+        if slot is not None:
+            return bool(str(getattr(slot, "attribute_name", "") or "").strip())
+        return False
+
     def get_carrier_object(self) -> Optional[bpy.types.Object]:
         car = self.get_value("_Cache Carrier", None)
         return car if (car is not None and _is_alive(car) and car.type == "MESH") else None
@@ -1147,8 +1203,9 @@ def ensure_gn_carrier_object(
             new_mesh.polygons.add(nt)
             new_mesh.polygons.foreach_set("loop_start", np.arange(0, nt * 3, 3, dtype=np.int32))
             new_mesh.polygons.foreach_set("loop_total", np.full(nt, 3, dtype=np.int32))
-        attr = new_mesh.attributes.new(ATTR_STRETCH_RATIO, "FLOAT", "POINT")
-        attr.data.foreach_set("value", np.ones(nv, dtype=np.float32))
+        if binding is not None and binding.needs_residual_error():
+            attr = new_mesh.attributes.new(ATTR_STRETCH_RATIO, "FLOAT", "POINT")
+            attr.data.foreach_set("value", np.ones(nv, dtype=np.float32))
         new_mesh.update()
 
         if carrier is None:
@@ -1160,7 +1217,7 @@ def ensure_gn_carrier_object(
                 bpy.data.meshes.remove(old_mesh)
     else:
         me = carrier.data
-        if ATTR_STRETCH_RATIO not in me.attributes:
+        if binding is not None and binding.needs_residual_error() and ATTR_STRETCH_RATIO not in me.attributes:
             attr = me.attributes.new(ATTR_STRETCH_RATIO, "FLOAT", "POINT")
             attr.data.foreach_set("value", np.ones(nv, dtype=np.float32))
 
@@ -1314,6 +1371,7 @@ class GnClothResolvedSettings:
     collision_margin: float
     enable_ground: bool
     ground_z: float
+    realtime_adaptive: bool = False
     stretch_comp_mult: Optional[np.ndarray] = None
     bend_comp_mult: Optional[np.ndarray] = None
     friction_mult: Optional[np.ndarray] = None
@@ -1401,6 +1459,7 @@ def resolve_gn_cloth_settings(
     substeps = max(1, int(binding.get_value("Substeps", 16)))
     iters = max(1, int(binding.get_value("Constraint Steps", 3)))
     live_tl = bool(binding.get_value("Live Timeline", True))
+    rt_adapt = bool(binding.get_value("Realtime Adaptive", False))
     weld = bool(binding.get_value("Weld UV Seams", True))
     sew = bool(binding.get_value("Sewing Springs", True))
     mass = max(0.01, float(binding.get_value("Mass", 0.18)))
@@ -1504,6 +1563,7 @@ def resolve_gn_cloth_settings(
         collision_margin=margin,
         enable_ground=use_ground,
         ground_z=ground_z,
+        realtime_adaptive=rt_adapt,
         stretch_comp_mult=s_mult,
         bend_comp_mult=b_mult,
         friction_mult=f_mult,
@@ -1530,14 +1590,15 @@ class _GnTimelineRuntime:
     pin_buf: np.ndarray
     base_locals: List[np.ndarray]
     has_pre_deformers: List[bool]
-    edges_list: List[Tuple[np.ndarray, np.ndarray]]
-    ratio_bufs: List[np.ndarray]
+    last_cloth_mws: List[Optional[np.ndarray]]
+    initial_resolved: List[GnClothResolvedSettings]
+    cset: object
     coll_objs: List[bpy.types.Object]
     coll_vcounts: List[int]
     coll_buf: Optional[np.ndarray]
     scratch_1d: Optional[np.ndarray]
     last_frame: int
-    base_mults_present: Tuple[bool, bool, bool, bool] = field(default=(False, False, False, False))
+    adaptive_ctrl: AdaptiveStepController = field(default_factory=AdaptiveStepController)
 
     def close(self) -> None:
         if self.solver is not None:
@@ -1619,8 +1680,7 @@ def _build_timeline_runtime(
     weld_tols: List[float] = []
     slices: List[Tuple[int, int]] = []
     carriers: List[bpy.types.Object] = []
-    edges_list: List[Tuple[np.ndarray, np.ndarray]] = []
-    ratio_bufs: List[np.ndarray] = []
+    last_cloth_mws: List[Optional[np.ndarray]] = []
 
     v_off = 0
     for gi, (g, b, cd, rs) in enumerate(zip(garments, bindings, cloth_datas, resolved)):
@@ -1638,12 +1698,14 @@ def _build_timeline_runtime(
 
         car = ensure_gn_carrier_object(scene, g, cd.rest_world_pos, cd.triangles, binding=b)
         remove_mesh_cache_modifier(car, delete_file=False)
-        rbuf = np.ones(nv, dtype=np.float32)
-        update_gn_carrier_frame(car, cd.rest_world_pos, rbuf)
-        b.set_value("_Cache Active", True)
+        init_ratios = np.ones(nv, dtype=np.float32) if b.needs_residual_error() else None
+        update_gn_carrier_frame(car, cd.rest_world_pos, init_ratios)
+        b.ensure_cache_active(True)
         carriers.append(car)
-        edges_list.append(build_unique_mesh_edges(cd.rest_world_pos, cd.triangles))
-        ratio_bufs.append(rbuf)
+        if cd.has_pre_deformers:
+            last_cloth_mws.append(None)
+        else:
+            last_cloth_mws.append(np.asarray(g.evaluated_get(depsgraph).matrix_world, dtype=np.float32).copy())
 
     comb_rest = np.ascontiguousarray(np.vstack(rest_chunks), dtype=np.float32)
     comb_tris = np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32)
@@ -1720,26 +1782,45 @@ def _build_timeline_runtime(
         pin_buf=comb_rest.copy(),
         base_locals=[cd.base_local_pos for cd in cloth_datas],
         has_pre_deformers=[cd.has_pre_deformers for cd in cloth_datas],
-        edges_list=edges_list,
-        ratio_bufs=ratio_bufs,
+        last_cloth_mws=last_cloth_mws,
+        initial_resolved=resolved,
+        cset=cset,
         coll_objs=cset.objects,
         coll_vcounts=cset.vert_counts,
         coll_buf=cset.world_verts.copy() if cset.world_verts.size > 0 else None,
         scratch_1d=np.empty(max_v * 3, dtype=np.float32) if max_v > 0 else None,
         last_frame=cur_frame,
-        base_mults_present=(s_mult is not None, b_mult is not None, f_mult is not None, t_mult is not None),
     )
 
 
-def _sync_live_gn_scalars(rt: _GnTimelineRuntime, scene: bpy.types.Scene, bindings: List[GnClothBinding]) -> None:
-    """Syncs live slider changes on `GPU Cloth Dynamics` modifiers/nodes during playback."""
+def _sync_live_gn_scalars(rt: _GnTimelineRuntime, scene: bpy.types.Scene, bindings: List[GnClothBinding]) -> bool:
+    """Syncs live slider tweaks & optional adaptive frame budget; returns whether adaptive mode is active."""
     fps = float(scene.render.fps) / max(1e-4, float(scene.render.fps_base))
     rs_list = [resolve_gn_cloth_settings(b) for b in bindings]
+    # Preserve Field-derived base scalar compliances when per-vertex Field multipliers are present
+    for rs, init_rs in zip(rs_list, rt.initial_resolved):
+        if init_rs.stretch_comp_mult is not None:
+            rs.stretch_compliance = init_rs.stretch_compliance
+        if init_rs.bend_comp_mult is not None:
+            rs.bend_compliance = init_rs.bend_compliance
+        if init_rs.friction_mult is not None:
+            rs.friction = init_rs.friction
+        if init_rs.thickness_mult is not None:
+            rs.cloth_thickness = init_rs.cloth_thickness
+
+    scfg = getattr(scene, "gpuxpbd", None)
+    adaptive_on = bool(getattr(scfg, "adaptive_realtime", False)) or any(r.realtime_adaptive for r in rs_list)
+    base_sub = max(r.substeps for r in rs_list)
+    base_it = max(r.constraint_iters for r in rs_list)
+    eff_sub, eff_it, eff_sc = rt.adaptive_ctrl.resolve(base_sub, base_it, 1, adaptive_on)
+
     gp = rs_list[0].to_c_params(fps)
-    gp.substeps = max(r.substeps for r in rs_list)
-    gp.constraint_iters = max(r.constraint_iters for r in rs_list)
+    gp.substeps = eff_sub
+    gp.constraint_iters = eff_it
+    gp.self_collision_interval = eff_sc
     rt.solver.set_params(gp)
     rt.solver.set_garment_configs([r.to_garment_config() for r in rs_list])
+    return adaptive_on
 
 
 @persistent
@@ -1760,8 +1841,13 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
 
     _IN_TIMELINE_HANDLER = True
     try:
-        from .core.extractor import ColliderSet, sample_cloth_skinned_world_positions, update_collider_world_verts
+        from .core.extractor import (
+            ColliderSet,
+            sample_cloth_skinned_world_positions_ex,
+            update_collider_world_verts_ex,
+        )
 
+        t_frame_start = time.perf_counter()
         cur_frame = int(scene.frame_current)
         f_start = int(scene.frame_start)
         garment_ptrs = tuple(p[0].as_pointer() for p in pairs)
@@ -1788,17 +1874,34 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                             st_stack.enter_context(suspend_gn_post_cloth_for_sample(b))
                     if any(rt.has_pre_deformers):
                         depsgraph = bpy.context.evaluated_depsgraph_get()
-                    for (r0, r1), g, bl, pre in zip(
-                        rt.slices, rt.garment_objs, rt.base_locals, rt.has_pre_deformers
+                    for gi, ((r0, r1), g, bl, pre) in enumerate(
+                        zip(rt.slices, rt.garment_objs, rt.base_locals, rt.has_pre_deformers)
                     ):
-                        sample_cloth_skinned_world_positions(
-                            g, depsgraph, bl, pre, out=rt.pin_buf[r0:r1], scratch_1d=rt.scratch_1d, ignore_gn_carrier=True
+                        sample_cloth_skinned_world_positions_ex(
+                            g,
+                            depsgraph,
+                            bl,
+                            pre,
+                            out=rt.pin_buf[r0:r1],
+                            scratch_1d=rt.scratch_1d,
+                            ignore_gn_carrier=True,
+                            last_mw=None,
                         )
-                rt.solver.reset(rt.pin_buf)
-                for (r0, r1), car, b, rbuf in zip(rt.slices, rt.carriers, bindings, rt.ratio_bufs):
-                    rbuf.fill(1.0)
-                    update_gn_carrier_frame(car, rt.pin_buf[r0:r1], rbuf)
-                    b.set_value("_Cache Active", True)
+                        if not pre:
+                            rt.last_cloth_mws[gi] = np.asarray(
+                                g.evaluated_get(depsgraph).matrix_world, dtype=np.float32
+                            ).copy()
+                if rt.coll_objs and isinstance(rt.cset, ColliderSet):
+                    rt.cset.last_matrices = [None] * len(rt.coll_objs)
+                    rt.coll_buf, _ = update_collider_world_verts_ex(
+                        rt.cset, depsgraph, rt.coll_buf, scratch_1d=rt.scratch_1d
+                    )
+                rt.solver.reset(rt.pin_buf, rt.coll_buf)
+                rt.adaptive_ctrl.reset()
+                for (r0, r1), car, b in zip(rt.slices, rt.carriers, bindings):
+                    rst_ratios = np.ones(r1 - r0, dtype=np.float32) if b.needs_residual_error() else None
+                    update_gn_carrier_frame(car, rt.pin_buf[r0:r1], rst_ratios)
+                    b.ensure_cache_active(True)
                 rt.last_frame = cur_frame
                 return
 
@@ -1814,9 +1917,9 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
             return
 
         steps_to_run = min(4, cur_frame - rt.last_frame)
-        if not any(rt.base_mults_present):
-            _sync_live_gn_scalars(rt, scene, bindings)
+        adaptive_on = _sync_live_gn_scalars(rt, scene, bindings)
 
+        any_pins_moved = False
         depsgraph = bpy.context.evaluated_depsgraph_get()
         if any(rt.has_pre_deformers):
             with ExitStack() as st_stack:
@@ -1824,44 +1927,64 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                     if pre:
                         st_stack.enter_context(suspend_gn_post_cloth_for_sample(b))
                 depsgraph_up = bpy.context.evaluated_depsgraph_get()
-                for (r0, r1), g, bl, pre in zip(
-                    rt.slices, rt.garment_objs, rt.base_locals, rt.has_pre_deformers
+                for gi, ((r0, r1), g, bl, pre) in enumerate(
+                    zip(rt.slices, rt.garment_objs, rt.base_locals, rt.has_pre_deformers)
                 ):
-                    sample_cloth_skinned_world_positions(
-                        g, depsgraph_up, bl, pre, out=rt.pin_buf[r0:r1], scratch_1d=rt.scratch_1d, ignore_gn_carrier=True
+                    _, moved = sample_cloth_skinned_world_positions_ex(
+                        g,
+                        depsgraph_up,
+                        bl,
+                        pre,
+                        out=rt.pin_buf[r0:r1],
+                        scratch_1d=rt.scratch_1d,
+                        ignore_gn_carrier=True,
+                        last_mw=rt.last_cloth_mws[gi],
                     )
+                    if moved:
+                        any_pins_moved = True
             depsgraph = bpy.context.evaluated_depsgraph_get()
         else:
-            for (r0, r1), g, bl in zip(rt.slices, rt.garment_objs, rt.base_locals):
-                sample_cloth_skinned_world_positions(
-                    g, depsgraph, bl, False, out=rt.pin_buf[r0:r1], scratch_1d=rt.scratch_1d, ignore_gn_carrier=True
+            for gi, ((r0, r1), g, bl) in enumerate(zip(rt.slices, rt.garment_objs, rt.base_locals)):
+                _, moved = sample_cloth_skinned_world_positions_ex(
+                    g,
+                    depsgraph,
+                    bl,
+                    False,
+                    out=rt.pin_buf[r0:r1],
+                    scratch_1d=rt.scratch_1d,
+                    ignore_gn_carrier=True,
+                    last_mw=rt.last_cloth_mws[gi],
                 )
+                if moved:
+                    any_pins_moved = True
 
-        if rt.coll_objs:
-            cset_view = ColliderSet(
-                objects=rt.coll_objs,
-                vert_counts=rt.coll_vcounts,
-                world_verts=np.empty((0, 3), dtype=np.float32),
-                triangles=np.empty((0, 3), dtype=np.int32),
-            )
-            rt.coll_buf = update_collider_world_verts(
-                cset_view, depsgraph, rt.coll_buf, scratch_1d=rt.scratch_1d
+        any_coll_moved = False
+        if rt.coll_objs and isinstance(rt.cset, ColliderSet):
+            rt.coll_buf, any_coll_moved = update_collider_world_verts_ex(
+                rt.cset, depsgraph, rt.coll_buf, scratch_1d=rt.scratch_1d
             )
 
+        pin_arg = rt.pin_buf if any_pins_moved else None
+        coll_arg = rt.coll_buf if any_coll_moved else None
         sim_out = rt.pin_buf
-        for _ in range(steps_to_run):
-            sim_out = rt.solver.step_frame(rt.pin_buf, rt.coll_buf)
+        for s_idx in range(steps_to_run):
+            # Only the first catch-up step carries new frame kinematics; subsequent catch-up steps settle at target
+            sim_out = rt.solver.step_frame(pin_arg if s_idx == 0 else None, coll_arg if s_idx == 0 else None)
+
+        want_err = [b.needs_residual_error() for b in bindings]
+        gpu_vert_ratios = rt.solver.get_vertex_stretch_ratios() if any(want_err) else None
 
         step_ms = rt.solver.get_stats().last_step_ms
-        for (r0, r1), g, car, b, (edges, rlens), rbuf in zip(
-            rt.slices, rt.garment_objs, rt.carriers, bindings, rt.edges_list, rt.ratio_bufs
-        ):
+        for (r0, r1), g, car, b, w_err in zip(rt.slices, rt.garment_objs, rt.carriers, bindings, want_err):
             g_world = sim_out[r0:r1]
-            compute_vertex_stretch_ratios(g_world, edges, rlens, out_buf=rbuf)
-            update_gn_carrier_frame(car, g_world, rbuf)
-            b.set_value("_Cache Active", True)
+            v_ratios = gpu_vert_ratios[r0:r1] if (w_err and gpu_vert_ratios is not None) else None
+            update_gn_carrier_frame(car, g_world, v_ratios)
+            b.ensure_cache_active(True)
             g.gpuxpbd.stat_last_ms = step_ms
 
+        total_frame_ms = (time.perf_counter() - t_frame_start) * 1000.0
+        target_fps = int(getattr(scfg, "realtime_target_fps", 30))
+        rt.adaptive_ctrl.record_frame_ms(total_frame_ms, adaptive_on, target_fps)
         rt.last_frame = cur_frame
     except Exception:
         close_gn_timeline_session()

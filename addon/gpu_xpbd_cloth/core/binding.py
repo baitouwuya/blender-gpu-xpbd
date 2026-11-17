@@ -264,11 +264,19 @@ def _load_dll() -> ctypes.CDLL:
     lib.gpuxpbd_set_vertex_maps.argtypes = [ctypes.c_void_p, f_ptr, f_ptr, f_ptr, f_ptr]
     lib.gpuxpbd_set_vertex_maps.restype = ctypes.c_int
 
+    if hasattr(lib, "gpuxpbd_set_pin_weights"):
+        lib.gpuxpbd_set_pin_weights.argtypes = [ctypes.c_void_p, f_ptr]
+        lib.gpuxpbd_set_pin_weights.restype = ctypes.c_int
+
     lib.gpuxpbd_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(GpuXpbdStats)]
     lib.gpuxpbd_get_stats.restype = ctypes.c_int
 
     lib.gpuxpbd_get_garment_max_stretch.argtypes = [ctypes.c_void_p, ctypes.c_int, f_ptr]
     lib.gpuxpbd_get_garment_max_stretch.restype = ctypes.c_int
+
+    if hasattr(lib, "gpuxpbd_get_vertex_stretch_ratios"):
+        lib.gpuxpbd_get_vertex_stretch_ratios.argtypes = [ctypes.c_void_p, ctypes.c_int, f_ptr]
+        lib.gpuxpbd_get_vertex_stretch_ratios.restype = ctypes.c_int
 
     lib.gpuxpbd_reset_state.argtypes = [ctypes.c_void_p, f_ptr, f_ptr]
     lib.gpuxpbd_reset_state.restype = ctypes.c_int
@@ -448,6 +456,9 @@ class GpuClothSolver:
         self._stretch_buf = np.ones(self.num_garments, dtype=np.float32)
         self._stretch_readonly = self._stretch_buf.view()
         self._stretch_readonly.flags.writeable = False
+        self._vert_stretch_buf = np.ones(self.num_render_verts, dtype=np.float32)
+        self._vert_stretch_readonly = self._vert_stretch_buf.view()
+        self._vert_stretch_readonly.flags.writeable = False
 
         if any(
             m is not None
@@ -523,6 +534,21 @@ class GpuClothSolver:
         if not self._lib.gpuxpbd_set_vertex_maps(self._handle, sc_p, bc_p, tm_p, fm_p):
             raise RuntimeError(f"gpuxpbd_set_vertex_maps failed: {get_last_error()}")
 
+    def set_pin_weights(self, pin_weights: Optional[np.ndarray]) -> None:
+        """Dynamically updates per-vertex pin weights `[0..1]` on GPU without rebuilding topology."""
+        if not self._handle:
+            raise RuntimeError("Solver is closed")
+        fn = getattr(self._lib, "gpuxpbd_set_pin_weights", None)
+        if fn is None:
+            return
+        if pin_weights is not None and pin_weights.size != self.num_render_verts:
+            raise ValueError(
+                f"pin_weights length ({pin_weights.size}) must equal num_render_verts ({self.num_render_verts})"
+            )
+        pw_c, pw_p = _as_f32_ptr(pin_weights)
+        if not fn(self._handle, pw_p):
+            raise RuntimeError(f"gpuxpbd_set_pin_weights failed: {get_last_error()}")
+
     def reset(
         self,
         initial_render_positions: Optional[np.ndarray] = None,
@@ -564,6 +590,18 @@ class GpuClothSolver:
         st_p = self._stretch_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._lib.gpuxpbd_get_garment_max_stretch(self._handle, self.num_garments, st_p)
         return self._stretch_buf.copy() if copy else self._stretch_readonly
+
+    def get_vertex_stretch_ratios(self, *, copy: bool = False) -> np.ndarray:
+        """Reads GPU-computed per-render-vertex peak stretch ratios (`>= 1.0`) on demand."""
+        if not self._handle:
+            raise RuntimeError("Solver is closed")
+        fn = getattr(self._lib, "gpuxpbd_get_vertex_stretch_ratios", None)
+        if fn is None:
+            return self._vert_stretch_buf.copy() if copy else self._vert_stretch_readonly
+        vs_p = self._vert_stretch_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        if not fn(self._handle, self.num_render_verts, vs_p):
+            raise RuntimeError(f"gpuxpbd_get_vertex_stretch_ratios failed: {get_last_error()}")
+        return self._vert_stretch_buf.copy() if copy else self._vert_stretch_readonly
 
     def get_stats(self) -> GpuXpbdStats:
         if not self._handle:

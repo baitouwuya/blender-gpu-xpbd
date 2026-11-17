@@ -240,6 +240,7 @@ kernel void main0(
     const device int* garment_id [[buffer(2)]],
     const device packed_float3* pos [[buffer(3)]],
     device atomic_int* out_max_ratio_bits [[buffer(4)]],
+    device atomic_int* out_vert_ratio_bits [[buffer(5)]],
     constant ReduceStretchPC& pc [[buffer(30)]],
     uint gid [[thread_position_in_grid]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -257,6 +258,11 @@ kernel void main0(
             float3 du = float3(pos[uv.x]) - float3(pos[uv.y]);
             ratio = length(du) / l0;
             g = garment_id[uv.x];
+            if (ratio > 0.0f) {
+                int rbits = as_type<int>(ratio);
+                atomic_fetch_max_explicit(&out_vert_ratio_bits[uv.x], rbits, memory_order_relaxed);
+                atomic_fetch_max_explicit(&out_vert_ratio_bits[uv.y], rbits, memory_order_relaxed);
+            }
         }
     }
 
@@ -299,7 +305,7 @@ kernel void main0(
 }
 )MSL";
 
-// 8. Coalesced Render Scatter (`packed_float3` 12-byte vector load/store)
+// 8. Coalesced Render Scatter (`packed_float3` 12-byte vector load/store + per-vertex stretch scatter)
 static const char g_apple_msl_scatter_render[] = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -310,12 +316,17 @@ kernel void main0(
     const device int* render_to_sim [[buffer(0)]],
     const device packed_float3* sim_pos [[buffer(1)]],
     device packed_float3* out_render_pos [[buffer(2)]],
+    const device int* sim_vert_ratio_bits [[buffer(3)]],
+    device float* out_render_stretch [[buffer(4)]],
     constant ScatterPC& pc [[buffer(30)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (int(gid) >= pc.num_render_verts) return;
     int s = render_to_sim[gid];
     out_render_pos[gid] = sim_pos[s];
+    int sb = sim_vert_ratio_bits[s];
+    float sr = (sb > 0) ? as_type<float>(sb) : 1.0f;
+    out_render_stretch[gid] = fmax(1.0f, sr);
 }
 )MSL";
 

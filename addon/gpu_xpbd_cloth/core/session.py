@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.1).
+Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.2).
 Shared by both Timeline Cache Baking (synchronous & modal) and Real-Time Live Drape:
   - Canonical order-independent multi-garment discovery & per-garment GPU material configs
   - Native C++ per-garment UV-seam welding (eliminates duplicate Python KDTree welding)
@@ -13,7 +13,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 import weakref
 
 import bpy
@@ -29,9 +29,9 @@ from .extractor import (
     extract_cloth_topology,
     gather_collider_objects,
     is_rna_alive,
-    sample_cloth_skinned_world_positions,
+    sample_cloth_skinned_world_positions_ex,
     suspend_post_cloth_state,
-    update_collider_world_verts,
+    update_collider_world_verts_ex,
     world_to_local_points,
 )
 from .pc2_io import (
@@ -42,6 +42,7 @@ from .pc2_io import (
     default_cache_path_for_object,
     ensure_mesh_cache_modifier,
 )
+from .realtime import AdaptiveStepController
 
 
 def scene_fps(scene: bpy.types.Scene) -> float:
@@ -160,8 +161,8 @@ class SimulationSession:
         self.gn_bindings: List[Optional[object]] = []
         self.gn_resolved: List[Optional[object]] = []
         self.gn_carriers: List[Optional[bpy.types.Object]] = []
-        self.gn_edges: List[Optional[Tuple[np.ndarray, np.ndarray]]] = []
         self.last_world_frames: List[Optional[np.ndarray]] = []
+        self.last_cloth_mws: List[Optional[np.ndarray]] = []
         self.render_slices: List[Tuple[int, int]] = []
         self.orig_mws: List = []
         self.auto_arms: List[Optional[bpy.types.Object]] = []
@@ -170,9 +171,11 @@ class SimulationSession:
         self.coll_set: Optional[ColliderSet] = None
         self.coll_buf: Optional[np.ndarray] = None
         self.pin_buf: Optional[np.ndarray] = None
+        self.comb_pin: Optional[np.ndarray] = None
         self.local_out_bufs: List[np.ndarray] = []
         self._cloth_scratch_1d: Optional[np.ndarray] = None
         self._coll_scratch_1d: Optional[np.ndarray] = None
+        self.adaptive_ctrl: AdaptiveStepController = AdaptiveStepController()
         self.monitors: List[StabilityMonitor] = []
         self.writers: List[Pc2StreamWriter] = []
         self.step_times: List[float] = []
@@ -200,7 +203,6 @@ class SimulationSession:
 
     def open(self, context: bpy.types.Context) -> "SimulationSession":
         from ..geonodes import (
-            build_unique_mesh_edges,
             close_gn_timeline_session,
             ensure_gn_carrier_object,
             find_gn_cloth_binding,
@@ -220,8 +222,9 @@ class SimulationSession:
             self.gn_bindings = [find_gn_cloth_binding(g) for g in self.garment_objs]
             self.gn_resolved = [None] * self.num_garments
             self.gn_carriers = [None] * self.num_garments
-            self.gn_edges = [None] * self.num_garments
             self.last_world_frames = [None] * self.num_garments
+            self.last_cloth_mws = [None] * self.num_garments
+            self.adaptive_ctrl.reset()
 
             if self.for_bake:
                 for b in self.gn_bindings:
@@ -304,10 +307,11 @@ class SimulationSession:
                     if self.for_bake:
                         remove_mesh_cache_modifier(car, delete_file=False)
                     self.gn_carriers[gi] = car
-                    self.gn_edges[gi] = build_unique_mesh_edges(cd.rest_world_pos, cd.triangles)
                 else:
                     densities.append(float(g.gpuxpbd.fabric_density))
                     weld_tols.append(float(g.gpuxpbd.weld_distance) if g.gpuxpbd.weld_uv_seams else 0.0)
+                if not cd.has_pre_deformers:
+                    self.last_cloth_mws[gi] = np.asarray(g.matrix_world, dtype=np.float32).copy()
                 self.render_slices.append((v_off, v_off + nv))
                 v_off += nv
 
@@ -350,6 +354,7 @@ class SimulationSession:
                 )
             )
 
+            self.comb_pin = comb_pin
             self.pin_buf = comb_rest.copy()
             self.coll_buf = (
                 self.coll_set.world_verts.copy() if self.coll_set.world_verts.size > 0 else None
@@ -437,9 +442,21 @@ class SimulationSession:
                 g_cfgs.append(g.gpuxpbd.to_garment_config(sew_scale_override=sew_override))
 
         assert first_params is not None
-        first_params.substeps = max(substeps_list)
-        first_params.constraint_iters = max(iters_list)
-        first_params.self_collision_interval = min(intervals_list)
+        base_sub = max(substeps_list)
+        base_it = max(iters_list)
+        base_sc = min(intervals_list)
+        if not self.for_bake and preroll_step is None:
+            scfg = getattr(self.scene, "gpuxpbd", None)
+            adapt_on = bool(getattr(scfg, "adaptive_realtime", False)) or any(
+                bool(getattr(r, "realtime_adaptive", False)) for r in self.gn_resolved if r is not None
+            )
+            eff_sub, eff_it, eff_sc = self.adaptive_ctrl.resolve(base_sub, base_it, base_sc, adapt_on)
+        else:
+            eff_sub, eff_it, eff_sc = base_sub, base_it, base_sc
+
+        first_params.substeps = eff_sub
+        first_params.constraint_iters = eff_it
+        first_params.self_collision_interval = eff_sc
         first_params.frame_dt = 1.0 / max(1.0, self.fps)
         self.solver.set_params(first_params)
         self.solver.set_garment_configs(g_cfgs)
@@ -485,22 +502,30 @@ class SimulationSession:
                 if float(np.max(np.abs(cur_mw - arm_mw0))) > 1e-4:
                     self.arm_moved_flags[gi] = True
 
-        for (r0, r1), g, cd in zip(self.render_slices, self.garment_objs, self.cloth_datas):
-            sample_cloth_skinned_world_positions(
+        any_pins_moved = False
+        for gi, ((r0, r1), g, cd) in enumerate(zip(self.render_slices, self.garment_objs, self.cloth_datas)):
+            _, moved = sample_cloth_skinned_world_positions_ex(
                 g,
                 depsgraph,
                 cd.base_local_pos,
                 cd.has_pre_deformers,
                 out=self.pin_buf[r0:r1],
                 scratch_1d=self._cloth_scratch_1d,
+                last_mw=self.last_cloth_mws[gi],
             )
+            if moved:
+                any_pins_moved = True
 
+        any_coll_moved = False
         if self.coll_set.objects:
-            self.coll_buf = update_collider_world_verts(
+            self.coll_buf, any_coll_moved = update_collider_world_verts_ex(
                 self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
             )
 
-        sim_out = self.solver.step_frame(self.pin_buf, self.coll_buf)
+        sim_out = self.solver.step_frame(
+            self.pin_buf if any_pins_moved else None,
+            self.coll_buf if any_coll_moved else None,
+        )
         gpu_stretches = self.solver.get_garment_max_stretch()
         st = self.solver.get_stats()
         self.step_times.append(st.last_step_ms)
@@ -516,11 +541,17 @@ class SimulationSession:
             else:
                 wr.append_frame(world_to_local_points(g_world, omw, out=lbuf))
 
-    def step_live_frame(self, context: bpy.types.Context) -> Tuple[np.ndarray, float]:
-        """Advances 1 interactive frame across all coupled garments, supporting posed Armatures."""
+    def step_live_frame(
+        self,
+        context: bpy.types.Context,
+        grab_override_cb: Optional[Callable[[np.ndarray], bool]] = None,
+    ) -> Tuple[np.ndarray, float]:
+        """Advances 1 interactive frame across all coupled garments, supporting posed Armatures & 3D grabbing."""
         assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
         self.sync_parameters()
 
+        any_pins_moved = False
+        any_coll_moved = False
         any_deform = any(cd.has_pre_deformers for cd in self.cloth_datas)
         if any_deform:
             with ExitStack() as sample_stack:
@@ -534,17 +565,22 @@ class SimulationSession:
                             suspend_post_cloth_state(g, mute_armature=False, auto_parent_armature=True)
                         )
                 depsgraph = context.evaluated_depsgraph_get()
-                for (r0, r1), g, cd in zip(self.render_slices, self.garment_objs, self.cloth_datas):
-                    sample_cloth_skinned_world_positions(
+                for gi, ((r0, r1), g, cd) in enumerate(
+                    zip(self.render_slices, self.garment_objs, self.cloth_datas)
+                ):
+                    _, moved = sample_cloth_skinned_world_positions_ex(
                         g,
                         depsgraph,
                         cd.base_local_pos,
                         cd.has_pre_deformers,
                         out=self.pin_buf[r0:r1],
                         scratch_1d=self._cloth_scratch_1d,
+                        last_mw=self.last_cloth_mws[gi],
                     )
+                    if moved:
+                        any_pins_moved = True
                 if self.coll_set.objects:
-                    self.coll_buf = update_collider_world_verts(
+                    self.coll_buf, any_coll_moved = update_collider_world_verts_ex(
                         self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
                     )
             # Re-mute ARMATURE on cloth garments so live shape key isn't double-transformed
@@ -555,21 +591,32 @@ class SimulationSession:
                             m.show_viewport = False
         else:
             depsgraph = context.evaluated_depsgraph_get()
-            for (r0, r1), g, cd in zip(self.render_slices, self.garment_objs, self.cloth_datas):
-                sample_cloth_skinned_world_positions(
+            for gi, ((r0, r1), g, cd) in enumerate(
+                zip(self.render_slices, self.garment_objs, self.cloth_datas)
+            ):
+                _, moved = sample_cloth_skinned_world_positions_ex(
                     g,
                     depsgraph,
                     cd.base_local_pos,
                     False,
                     out=self.pin_buf[r0:r1],
                     scratch_1d=self._cloth_scratch_1d,
+                    last_mw=self.last_cloth_mws[gi],
                 )
+                if moved:
+                    any_pins_moved = True
             if self.coll_set.objects:
-                self.coll_buf = update_collider_world_verts(
+                self.coll_buf, any_coll_moved = update_collider_world_verts_ex(
                     self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
                 )
 
-        sim_out = self.solver.step_frame(self.pin_buf, self.coll_buf)
+        if grab_override_cb is not None and grab_override_cb(self.pin_buf):
+            any_pins_moved = True
+
+        sim_out = self.solver.step_frame(
+            self.pin_buf if any_pins_moved else None,
+            self.coll_buf if any_coll_moved else None,
+        )
         st = self.solver.get_stats()
         return sim_out, st.last_step_ms
 
@@ -624,23 +671,33 @@ class SimulationSession:
             gcfg.stat_collider_warning = has_g_warn
             gcfg.stat_collider_summary = " | ".join(notes)
 
+        want_err = [bool(b is not None and b.needs_residual_error()) for b in self.gn_bindings]
+        final_vert_ratios = (
+            self.solver.get_vertex_stretch_ratios(copy=True) if any(want_err) else None
+        )
+
         # Close solver & flush .pc2 files + restore suspended modifier/parent state BEFORE binding MeshCache
         self.close()
 
-        from ..geonodes import compute_vertex_stretch_ratios, update_gn_carrier_frame
+        from ..geonodes import update_gn_carrier_frame
 
-        for gi, (g, p_path) in enumerate(zip(self.garment_objs, self.pc2_paths)):
+        for gi, (g, p_path, (r0, r1)) in enumerate(
+            zip(self.garment_objs, self.pc2_paths, self.render_slices)
+        ):
             car = self.gn_carriers[gi]
             gn_b = self.gn_bindings[gi]
             if car is not None and gn_b is not None:
                 last_w = self.last_world_frames[gi]
-                epair = self.gn_edges[gi]
-                if last_w is not None and epair is not None:
-                    ratios = compute_vertex_stretch_ratios(last_w, epair[0], epair[1])
+                if last_w is not None:
+                    ratios = (
+                        final_vert_ratios[r0:r1]
+                        if (want_err[gi] and final_vert_ratios is not None)
+                        else None
+                    )
                     update_gn_carrier_frame(car, last_w, ratios)
                 ensure_mesh_cache_modifier(car, p_path, self.f_start)
                 gn_b.set_value("_Cache Carrier", car)
-                gn_b.set_value("_Cache Active", True)
+                gn_b.ensure_cache_active(True)
                 g.update_tag()
             else:
                 if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
