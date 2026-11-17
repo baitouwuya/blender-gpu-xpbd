@@ -334,14 +334,28 @@ extern "C" __global__ void solve_distance_color_gs_kernel(DistanceSolveArgs a) {
         : gp.shrink_factor;
     float omega = (a.constraint_kind == 0) ? gp.sor_omega : 1.0f;
 
-    float l0 = a.rest_lengths[cid] * rest_scale;
+    float raw_l0 = a.rest_lengths[cid];
+    bool is_diag_unilateral = (raw_l0 < 0.0f);
+    float l0 = fabsf(raw_l0) * rest_scale;
     float C = len - l0;
     if (a.constraint_kind == 2 && C <= 0.0f) return;
 
-    float eff_comp = (base_comp * a.inv_dt2) * a.comp_mult[cid];
     float lam = a.is_first_iter ? 0.0f : a.lambdas[cid];
+    if (is_diag_unilateral && C <= 0.0f && lam == 0.0f) {
+        if (a.is_first_iter) a.lambdas[cid] = 0.0f;
+        return;
+    }
+
+    float eff_comp = (base_comp * a.inv_dt2) * a.comp_mult[cid];
     float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    a.lambdas[cid] = lam + dlam;
+    if (is_diag_unilateral) {
+        float new_lam = fminf(0.0f, lam + dlam);
+        dlam = new_lam - lam;
+        a.lambdas[cid] = new_lam;
+        if (fabsf(dlam) <= 1e-12f) return;
+    } else {
+        a.lambdas[cid] = lam + dlam;
+    }
 
     Vec3 corr = v3_mul(diff, (omega * dlam) / len);
     if (w0 > 0.0f) store_v3(a.pos, i0, v3_add(p0, v3_mul(corr, w0)));
@@ -375,12 +389,26 @@ extern "C" __global__ void solve_distance_overflow_jacobi_kernel(DistanceSolveAr
         ? ((a.sew_scale_override >= 0.0f) ? a.sew_scale_override : gp.sew_rest_scale)
         : gp.shrink_factor;
 
-    float C = len - a.rest_lengths[cid] * rest_scale;
+    float raw_l0 = a.rest_lengths[cid];
+    bool is_diag_unilateral = (raw_l0 < 0.0f);
+    float C = len - fabsf(raw_l0) * rest_scale;
     if (a.constraint_kind == 2 && C <= 0.0f) return;
-    float eff_comp = (base_comp * a.inv_dt2) * a.comp_mult[cid];
+
     float lam = a.is_first_iter ? 0.0f : a.lambdas[cid];
+    if (is_diag_unilateral && C <= 0.0f && lam == 0.0f) {
+        if (a.is_first_iter) a.lambdas[cid] = 0.0f;
+        return;
+    }
+    float eff_comp = (base_comp * a.inv_dt2) * a.comp_mult[cid];
     float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    a.lambdas[cid] = lam + dlam;
+    if (is_diag_unilateral) {
+        float new_lam = fminf(0.0f, lam + dlam);
+        dlam = new_lam - lam;
+        a.lambdas[cid] = new_lam;
+        if (fabsf(dlam) <= 1e-12f) return;
+    } else {
+        a.lambdas[cid] = lam + dlam;
+    }
 
     Vec3 corr = v3_mul(diff, dlam / len);
     if (w0 > 0.0f) {
@@ -430,9 +458,10 @@ __device__ __forceinline__ bool eval_dihedral_hinge(
     if (dtheta > 3.14159265f) dtheta -= 6.28318530f;
     else if (dtheta < -3.14159265f) dtheta += 6.28318530f;
 
-    // Continuous S1 taper near +-pi prevents 180-deg tight-fold branch-cut flip chatter
+    // Continuous S1 taper near +-pi + compressed cross-diagonal taper prevents flip chatter on >130-deg folds
     float abs_dt = fabsf(dtheta);
-    float taper = fminf(1.0f, fmaxf(0.0f, (3.10f - abs_dt) * 2.0f));
+    float elen_taper = fminf(1.0f, fmaxf(0.0f, (elen - 0.35f * h_hinge) / fmaxf(1e-6f, 0.45f * h_hinge)));
+    float taper = fminf(1.0f, fmaxf(0.0f, (3.10f - abs_dt) * 2.0f)) * elen_taper;
     if (taper <= 1e-5f) return false;
 
     *out_C = h_hinge * dtheta * taper;
@@ -1853,7 +1882,7 @@ extern "C" __global__ void reduce_garment_stretch_kernel(
 ) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= num_edges) return;
-    float l0 = rest_lengths[e];
+    float l0 = fabsf(rest_lengths[e]);
     if (l0 <= 1e-6f) return;
     int u = pairs[e * 2 + 0];
     int v = pairs[e * 2 + 1];

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.0).
+Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.1).
 """
 
 from __future__ import annotations

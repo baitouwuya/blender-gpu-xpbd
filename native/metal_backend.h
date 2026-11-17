@@ -776,7 +776,7 @@ public:
 
             copy_to(bend_quads, c.bend_set.quads.data(), nb * 4 * sizeof(int));
             copy_to(bend_rest_info, c.bend_set.rest_info.data(), nb * 2 * sizeof(float));
-            fill_f32(bend_comp_mult, nb, 1.0f);
+            copy_to(bend_comp_mult, c.bend_set.base_comp_mult.data(), nb * sizeof(float));
 
             copy_to(comp_id, topo.comp_id.data(), si1);
             copy_to(sc_nbr_offsets, topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int));

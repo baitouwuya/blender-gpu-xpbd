@@ -2121,6 +2121,7 @@ def test_geometry_nodes_workflow() -> None:
         cloth_node.node_tree = ng_cloth
         cloth_node.inputs["Mass"].default_value = 1.80
         cloth_node.inputs["Bendiness"].default_value = 0.50
+        cloth_node.inputs["Linear Damping"].default_value = 6.0
         cloth_node.inputs["Self Collision"].default_value = False
 
         st_stress = outer.nodes.new("GeometryNodeStoreNamedAttribute")
@@ -2211,6 +2212,143 @@ def test_geometry_nodes_workflow() -> None:
     print("  [PASS] Native-style Geometry Nodes modifiers, procedural graph, Field weights, Residual Error & live timeline verified.")
 
 
+def test_diagonal_bias_fold_and_triangulation_symmetry() -> None:
+    print("\n=== [15/15] Testing Diagonal Bias Folding (No K4 Tetra-Lock / Saddle-Twist) & '/' vs '\\' Symmetry ===")
+
+    def make_split_quad_grid(n: int, size: float, z0: float, slash_mode: str):
+        xs = np.linspace(-0.5 * size, 0.5 * size, n, dtype=np.float32)
+        ys = np.linspace(-0.5 * size, 0.5 * size, n, dtype=np.float32)
+        gx, gy = np.meshgrid(xs, ys)
+        gz = np.full_like(gx, z0)
+        verts = np.ascontiguousarray(np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1), dtype=np.float32)
+        tris = []
+        for r in range(n - 1):
+            for c in range(n - 1):
+                i0 = r * n + c
+                i1 = i0 + 1
+                i2 = (r + 1) * n + c
+                i3 = i2 + 1
+                if slash_mode == "SLASH":
+                    # Split along +45° diagonal (i0 -> i3)
+                    tris.append((i0, i1, i3))
+                    tris.append((i0, i3, i2))
+                else:
+                    # Split along -45° diagonal (i1 -> i2)
+                    tris.append((i0, i1, i2))
+                    tris.append((i1, i3, i2))
+        return verts, np.ascontiguousarray(tris, dtype=np.int32)
+
+    n = 21
+    size = 0.60
+    z0 = 1.00
+    # 15.1 Sharp -45° Crease Fold Across +45° Triangulated Quads (CUDA & Vulkan):
+    # Pin the anti-diagonal (r + c == n - 1). Every quad crossing the crease is split along (i0 -> i3),
+    # perpendicular to the pinned crease! With bilateral diagonals this locked into a rigid K4 sheet near Z~1.0m;
+    # with unilateral tension-only dual diagonals, both free corners (-0.3,-0.3) and (+0.3,+0.3) fold cleanly down!
+    v_slash, t_slash = make_split_quad_grid(n, size, z0, "SLASH")
+    pins_crease = np.zeros(n * n, dtype=np.float32)
+    for r in range(n):
+        pins_crease[r * n + (n - 1 - r)] = 1.0
+
+    for bk in ("CUDA", "VULKAN"):
+        solver = GpuClothSolver(v_slash, t_slash, pin_weights=pins_crease, weld_tolerance=0.0, backend=bk)
+        try:
+            p = GpuXpbdParams()
+            p.substeps = 16
+            p.constraint_iters = 4
+            p.frame_dt = 1.0 / 24.0
+            p.stretch_compliance = 1e-7   # Ultra-stiff inextensible woven fabric
+            p.bend_compliance = 0.25      # Soft silk/cotton drape
+            p.pin_compliance = 0.0
+            p.shrink_factor = 1.0
+            p.sor_omega = 1.05
+            p.hard_pin_mode = 1
+            p.enable_tether = 0
+            p.gravity[:] = (0.0, 0.0, -9.81)
+            p.damping = 2.2
+            p.max_speed = 20.0
+            p.sleep_threshold = 0.0
+            p.enable_self_collision = 1
+            p.self_collision_interval = 1
+            p.cloth_thickness = 0.002
+            p.self_friction = 0.2
+            p.enable_body_collision = 0
+            p.enable_ground = 0
+            solver.set_params(p)
+
+            out = v_slash
+            for _ in range(42):
+                out = solver.step_frame(v_slash, None)
+
+            c_lo = out[0]              # (-0.30, -0.30) free flap tip, arm length = 0.424m
+            c_hi = out[n * n - 1]      # (+0.30, +0.30) free flap tip, arm length = 0.424m
+            drop_lo = z0 - float(c_lo[2])
+            drop_hi = z0 - float(c_hi[2])
+            flap_sym_err = abs(drop_lo - drop_hi)
+            # Anti-saddle-twist check: both tips lie on x == y symmetry plane, so |x - y| must stay ~0!
+            twist_err = max(abs(float(c_lo[0] - c_lo[1])), abs(float(c_hi[0] - c_hi[1])))
+            print(
+                f"  [{bk:6s} 45° Cross-Diag Fold] Free corner drop: lo={drop_lo:.3f}m, hi={drop_hi:.3f}m (arm=0.424m) | "
+                f"sym_err={flap_sym_err*1000:.2f}mm | twist_err={twist_err*1000:.2f}mm"
+            )
+            assert_true(
+                drop_lo > 0.34 and drop_hi > 0.34,
+                f"[{bk}] Diagonal fold locked! Expected >0.34m vertical drop on 0.424m flap, got {drop_lo:.3f}m / {drop_hi:.3f}m",
+            )
+            assert_true(twist_err < 0.003, f"[{bk}] Saddle-twist asymmetry detected: {twist_err*1000:.2f}mm")
+        finally:
+            solver.close()
+
+    # 15.2 '/' (SLASH) vs '\' (BACKSLASH) Triangulation Direction Invariance on Pedestal Tablecloth Drape
+    v_bslash, t_bslash = make_split_quad_grid(n, size, z0, "BACKSLASH")
+    pins_center = np.zeros(n * n, dtype=np.float32)
+    mid = n // 2
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            pins_center[(mid + dr) * n + (mid + dc)] = 1.0
+
+    outs = {}
+    for mode_key, (vm, tm) in (("SLASH", (v_slash, t_slash)), ("BACKSLASH", (v_bslash, t_bslash))):
+        solver = GpuClothSolver(vm, tm, pin_weights=pins_center, weld_tolerance=0.0, backend="CUDA")
+        try:
+            p = GpuXpbdParams()
+            p.substeps = 16
+            p.constraint_iters = 4
+            p.frame_dt = 1.0 / 24.0
+            p.stretch_compliance = 1e-6
+            p.bend_compliance = 0.08
+            p.shrink_factor = 1.0
+            p.sor_omega = 1.05
+            p.hard_pin_mode = 1
+            p.enable_tether = 1
+            p.tether_max_scale = 1.05
+            p.tether_stiffness = 0.85
+            p.gravity[:] = (0.0, 0.0, -9.81)
+            p.damping = 2.0
+            p.max_speed = 20.0
+            p.enable_self_collision = 0
+            p.enable_body_collision = 0
+            p.enable_ground = 0
+            solver.set_params(p)
+            res = vm
+            for _ in range(36):
+                res = solver.step_frame(vm, None)
+            outs[mode_key] = res.copy()
+        finally:
+            solver.close()
+
+    rms_tri_diff = float(np.sqrt(np.mean(np.sum((outs["SLASH"] - outs["BACKSLASH"]) ** 2, axis=1))))
+    c00, c01, c10, c11 = outs["SLASH"][0], outs["SLASH"][n - 1], outs["SLASH"][(n - 1) * n], outs["SLASH"][n * n - 1]
+    corner_z_spread = float(np.max([c00[2], c01[2], c10[2], c11[2]]) - np.min([c00[2], c01[2], c10[2], c11[2]]))
+    print(
+        f"  [Slash vs Backslash Invariance] '/' vs '\\' RMS diff={rms_tri_diff*1000:.3f}mm | "
+        f"4-corner Z spread={corner_z_spread*1000:.3f}mm"
+    )
+    assert_true(rms_tri_diff < 0.0015, f"Expected '/' vs '\\' triangulation RMS diff < 1.5mm, got {rms_tri_diff*1000:.3f}mm")
+    assert_true(corner_z_spread < 0.0015, f"Expected 4-corner Z symmetry < 1.5mm, got {corner_z_spread*1000:.3f}mm")
+    print("  [PASS] Diagonal bias folding (zero K4 tetra-lock / saddle-twist) & '/' vs '\\' symmetry verified.")
+
+
 def main() -> None:
     gpu_xpbd_cloth.register()
     try:
@@ -2228,6 +2366,7 @@ def main() -> None:
         test_memory_lifecycle_and_safety()
         test_bilingual_i18n_support()
         test_geometry_nodes_workflow()
+        test_diagonal_bias_fold_and_triangulation_symmetry()
         print("\n================================================================")
         print("ALL BLENDER 5.3 + CUDA / METAL / VULKAN + GEONODES + I18N E2E TESTS PASSED!")
         print("================================================================")

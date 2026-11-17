@@ -160,7 +160,8 @@ bool eval_dihedral_hinge(
     else if (dtheta < -3.14159265) dtheta += 6.28318530;
 
     float abs_dt = abs(dtheta);
-    float taper = clamp((3.10 - abs_dt) * 2.0, 0.0, 1.0);
+    float elen_taper = clamp((elen - 0.35 * h_hinge) / max(1e-6, 0.45 * h_hinge), 0.0, 1.0);
+    float taper = clamp((3.10 - abs_dt) * 2.0, 0.0, 1.0) * elen_taper;
     if (taper <= 1e-5) return false;
 
     out_C = h_hinge * dtheta * taper;
@@ -911,13 +912,27 @@ void main() {
         : gp.shrink_factor;
     float omega = (pc.constraint_kind == 0) ? gp.sor_omega : 1.0;
 
-    float C = len - rest_lengths[cid] * rest_scale;
+    float raw_l0 = rest_lengths[cid];
+    bool is_diag_unilateral = (raw_l0 < 0.0);
+    float C = len - abs(raw_l0) * rest_scale;
     if (pc.constraint_kind == 2 && C <= 0.0) return;
 
-    float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
     float lam = (pc.is_first_iter != 0) ? 0.0 : lambdas[cid];
+    if (is_diag_unilateral && C <= 0.0 && lam == 0.0) {
+        if (pc.is_first_iter != 0) lambdas[cid] = 0.0;
+        return;
+    }
+
+    float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
     float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    lambdas[cid] = lam + dlam;
+    if (is_diag_unilateral) {
+        float new_lam = min(0.0, lam + dlam);
+        dlam = new_lam - lam;
+        lambdas[cid] = new_lam;
+        if (abs(dlam) <= 1e-12) return;
+    } else {
+        lambdas[cid] = lam + dlam;
+    }
 
     vec3 corr = diff * ((omega * dlam) / len);
     if (w0 > 0.0) {
@@ -989,13 +1004,27 @@ void main() {
         ? ((pc.sew_scale_override >= 0.0) ? pc.sew_scale_override : gp.sew_rest_scale)
         : gp.shrink_factor;
 
-    float C = len - rest_lengths[cid] * rest_scale;
+    float raw_l0 = rest_lengths[cid];
+    bool is_diag_unilateral = (raw_l0 < 0.0);
+    float C = len - abs(raw_l0) * rest_scale;
     if (pc.constraint_kind == 2 && C <= 0.0) return;
 
-    float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
     float lam = (pc.is_first_iter != 0) ? 0.0 : lambdas[cid];
+    if (is_diag_unilateral && C <= 0.0 && lam == 0.0) {
+        if (pc.is_first_iter != 0) lambdas[cid] = 0.0;
+        return;
+    }
+
+    float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
     float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    lambdas[cid] = lam + dlam;
+    if (is_diag_unilateral) {
+        float new_lam = min(0.0, lam + dlam);
+        dlam = new_lam - lam;
+        lambdas[cid] = new_lam;
+        if (abs(dlam) <= 1e-12) return;
+    } else {
+        lambdas[cid] = lam + dlam;
+    }
 
     vec3 corr = diff * (dlam / len);
     if (w0 > 0.0) accum_j(i0, corr * w0);
@@ -2111,7 +2140,7 @@ layout(std430, binding = 4) buffer B4 { int out_max_ratio_bits[]; };
 void main() {
     int e = int(gl_GlobalInvocationID.x);
     if (e >= pc.num_edges) return;
-    float l0 = rest_lengths[e];
+    float l0 = abs(rest_lengths[e]);
     if (l0 <= 1e-6) return;
     int u = pairs[e * 2 + 0] * 3;
     int v = pairs[e * 2 + 1] * 3;

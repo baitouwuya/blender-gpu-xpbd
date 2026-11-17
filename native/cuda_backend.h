@@ -360,10 +360,9 @@ public:
 
         if (c.bend_set.total_count() > 0) {
             size_t nb = static_cast<size_t>(c.bend_set.total_count());
-            std::vector<float> ones_b(nb, 1.0f);
             ok &= cons.bend_quads.upload(c.bend_set.quads.data(), c.bend_set.quads.size() * sizeof(int), stream);
             ok &= cons.bend_rest_info.upload(c.bend_set.rest_info.data(), c.bend_set.rest_info.size() * sizeof(float), stream);
-            ok &= cons.bend_comp_mult.upload(ones_b.data(), nb * sizeof(float), stream);
+            ok &= cons.bend_comp_mult.upload(c.bend_set.base_comp_mult.data(), nb * sizeof(float), stream);
             ok &= cons.bend_lambdas.alloc(nb * sizeof(float));
             cons.bend_lambdas.zero_d32(stream);
         }

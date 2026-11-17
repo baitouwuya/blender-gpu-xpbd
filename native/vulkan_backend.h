@@ -571,7 +571,6 @@ public:
         std::vector<float> ones_v(V, 1.0f);
         std::vector<float> ones_se(ne, 1.0f);
         std::vector<float> ones_sw(ns, 1.0f);
-        std::vector<float> ones_bd(nb, 1.0f);
 
         std::vector<UploadItem> uploads = {
             {&render_to_sim, c.host_render_to_sim.data(), static_cast<size_t>(c.num_render_verts) * sizeof(int)},
@@ -600,7 +599,7 @@ public:
             {&sew_comp_mult, ones_sw.data(), ns * sizeof(float)},
             {&bend_quads, c.bend_set.quads.data(), nb * 4 * sizeof(int)},
             {&bend_rest_info, c.bend_set.rest_info.data(), nb * 2 * sizeof(float)},
-            {&bend_comp_mult, ones_bd.data(), nb * sizeof(float)},
+            {&bend_comp_mult, c.bend_set.base_comp_mult.data(), nb * sizeof(float)},
             {&comp_id, topo.comp_id.data(), si1},
             {&sc_nbr_offsets, topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int)},
             {&sc_nbr_ids, topo.sc_nbr_ids.data(), topo.sc_nbr_ids.size() * sizeof(int)},

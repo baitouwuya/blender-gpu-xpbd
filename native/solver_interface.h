@@ -191,7 +191,8 @@ struct SolverCommon {
             int i1 = bend_set.quads[k * 4 + 1];
             int i2 = bend_set.quads[k * 4 + 2];
             int i3 = bend_set.quads[k * 4 + 3];
-            out_bend_hinges[k] = 0.25f * (sim_bend[i0] + sim_bend[i1] + sim_bend[i2] + sim_bend[i3]);
+            float base_cm = (k < static_cast<int>(bend_set.base_comp_mult.size())) ? bend_set.base_comp_mult[k] : 1.0f;
+            out_bend_hinges[k] = base_cm * 0.25f * (sim_bend[i0] + sim_bend[i1] + sim_bend[i2] + sim_bend[i3]);
         }
     }
 };

@@ -1,4 +1,4 @@
-# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.2.0)
+# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.2.1)
 
 专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
 - **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
@@ -12,7 +12,7 @@
 
 1. **Small-Steps XPBD + Welsh-Powell 图着色 Gauss-Seidel + 真实面外二面角弯曲**
    - 借鉴 *Macklin et al. 2019 (Small Steps in Physics Simulation)*、*Fratarcangeli et al. 2016 (Vivace)* 与 *Bridson et al. 2003* 二面角铰链公式。
-   - 初始化阶段采用按度数排序的 **Welsh-Powell 贪心图着色**拆分边拉伸（2-vertex Stretch + 对称四边面剪切对角线）与 **4 顶点面外二面角弯曲铰链（Dihedral Angle Bending）**，彻底解耦弯曲刚度与面内拉伸柔度（消除跨边距离弹簧锁死拉伸动态范围的问题），在 $S^1$ 分支切口处连续平滑过渡。
+   - 初始化阶段采用按度数排序的 **Welsh-Powell 贪心图着色**拆分边拉伸（2-vertex Stretch + 单边只抗拉双内对角线，彻底消除四边面 $K_4$ 刚性四面体锁死与斜向折叠“拧麻花”）与 **`/` vs `\` 剖分无关对称 4 顶点面外二面角弯曲铰链（Dihedral Angle Bending）**，彻底解耦弯曲刚度与面内拉伸柔度，在 $S^1$ 分支切口处连续平滑过渡。
 2. **服装专用拓扑处理（C++ 逐件独立 UV 接缝焊接 + 松散边版片缝合 + 弹性感知测地线 LRA）**
    - **Native Per-Garment Split-UV Seam Welding**：在 C++ 层按 `garment_id` 隔离自动焊接空间重合的 UV 裂口顶点用于物理求解，解算完成后散射回原始渲染网格，既防止紧贴合模拟的多件衣物跨件误焊，又 100% 保留原始 UV 与材质法线。
    - **Pattern Sewing Springs**：兼容 Blender 原生服装版片工作流，自动识别无面松散边（`is_loose == True`）并在预滚（Pre-Roll）与模拟中平滑拉合缝制。
@@ -96,7 +96,7 @@ gpu-xpbd-cloth/
 │           ├── gpu_xpbd.dll         # Windows 原生动态库（CUDA + Vulkan）
 │           └── libgpu_xpbd.dylib    # macOS arm64 原生动态库（Metal + Vulkan）
 └── tests/
-    └── test_blender53_e2e.py        # 14 阶段 Blender 5.3 端到端测试（含多后端精度对标、几何节点工作流、中英国际化与内存安全校验）
+    └── test_blender53_e2e.py        # 15 阶段 Blender 5.3 端到端测试（含多后端精度对标、几何节点工作流、斜向折叠/剖分对称性、中英国际化与内存安全校验）
 ```
 
 ---
@@ -114,7 +114,7 @@ python build.py --package
 命令行一键安装并启用：
 
 ```powershell
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.0-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.1-windows_x64.zip"
 ```
 
 或在 Blender 5.3 界面打开 **Edit > Preferences > Get Extensions > 右上角下拉菜单 > Install from Disk...** 选择 `.zip` 包。

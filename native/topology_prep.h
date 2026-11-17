@@ -33,9 +33,10 @@ struct ColoredEdgeSet {
 };
 
 struct ColoredHingeSet {
-    std::vector<int> quads;          // 4 * C: (i0, i1, i2, i3)
-    std::vector<float> rest_info;    // 2 * C: (theta0, h_hinge) (released from CPU after GPU upload)
-    std::vector<int> color_offsets;  // num_colors + 1
+    std::vector<int> quads;              // 4 * C: (i0, i1, i2, i3)
+    std::vector<float> rest_info;        // 2 * C: (theta0, h_hinge) (released from CPU after GPU upload)
+    std::vector<float> base_comp_mult;   // C: 1.0f for mesh edges, 2.0f for paired dual quad-diagonal hinges
+    std::vector<int> color_offsets;      // num_colors + 1
     int total_constraints = 0;
     int overflow_offset = 0;
     int overflow_count = 0;
@@ -130,6 +131,7 @@ struct RawDihedralHinge {
     int i0, i1, i2, i3;
     float theta0;
     float h_hinge;
+    float base_comp_mult = 1.0f;
 };
 
 inline void build_colored_hinges(
@@ -196,6 +198,7 @@ inline void build_colored_hinges(
 
     out.quads.reserve(static_cast<size_t>(C) * 4);
     out.rest_info.reserve(static_cast<size_t>(C) * 2);
+    out.base_comp_mult.reserve(static_cast<size_t>(C));
     out.color_offsets.push_back(0);
 
     auto append_hinge = [&](int cid) {
@@ -206,6 +209,7 @@ inline void build_colored_hinges(
         out.quads.push_back(h.i3);
         out.rest_info.push_back(h.theta0);
         out.rest_info.push_back(h.h_hinge);
+        out.base_comp_mult.push_back(h.base_comp_mult);
     };
 
     for (int c = 0; c <= max_color_used; ++c) {
@@ -478,11 +482,6 @@ inline bool prepare_cloth_topology(
         out.cloth_max_tri_radius = std::max(1e-5f, tri_radii[p99_idx]);
     }
 
-    out.inv_mass.resize(V, 0.0f);
-    for (int i = 0; i < V; ++i) {
-        out.inv_mass[i] = 1.0f / std::max(mass[i], 1e-7f);
-    }
-
     // Build flat deterministic sorted unique edges via O(V + T) CSR bucket sort (zero per-node mallocs)
     struct HalfEdgeTarget {
         int hi;
@@ -558,17 +557,33 @@ inline bool prepare_cloth_topology(
         std::vector<int>().swap(he_offsets);
     }
 
-    auto has_mesh_edge = [&](int a, int b) -> bool {
+    auto find_mesh_edge_idx = [&](int a, int b) -> int {
         int lo = std::min(a, b);
         int hi = std::max(a, b);
         int beg = edge_u_offsets[lo];
         int end = edge_u_offsets[lo + 1];
         for (int idx = beg; idx < end; ++idx) {
             int ev = unique_edges[idx].v;
-            if (ev == hi) return true;
-            if (ev > hi) return false;
+            if (ev == hi) return idx;
+            if (ev > hi) return -1;
         }
-        return false;
+        return -1;
+    };
+    auto has_mesh_edge = [&](int a, int b) -> bool {
+        return find_mesh_edge_idx(a, b) >= 0;
+    };
+
+    auto tri_area3 = [&](int a, int b, int c) -> float {
+        float abx = out.sim_pos[b * 3 + 0] - out.sim_pos[a * 3 + 0];
+        float aby = out.sim_pos[b * 3 + 1] - out.sim_pos[a * 3 + 1];
+        float abz = out.sim_pos[b * 3 + 2] - out.sim_pos[a * 3 + 2];
+        float acx = out.sim_pos[c * 3 + 0] - out.sim_pos[a * 3 + 0];
+        float acy = out.sim_pos[c * 3 + 1] - out.sim_pos[a * 3 + 1];
+        float acz = out.sim_pos[c * 3 + 2] - out.sim_pos[a * 3 + 2];
+        float cx = aby * acz - abz * acy;
+        float cy = abz * acx - abx * acz;
+        float cz = abx * acy - aby * acx;
+        return 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
     };
 
     const size_t num_mesh_edges = unique_edges.size();
@@ -578,7 +593,7 @@ inline bool prepare_cloth_topology(
     stretch_lengths.reserve(num_mesh_edges + num_mesh_edges / 3);
 
     std::vector<RawDihedralHinge> dihedral_hinges;
-    dihedral_hinges.reserve(num_mesh_edges);
+    dihedral_hinges.reserve(num_mesh_edges * 2);
 
     // Flat O(1) per-vertex linked list for shear-diagonal deduplication (replaces unordered_map)
     std::vector<int> shear_head(V, -1);
@@ -587,87 +602,184 @@ inline bool prepare_cloth_topology(
     shear_next.reserve(num_mesh_edges / 3 + 16);
     shear_hi.reserve(num_mesh_edges / 3 + 16);
 
-    double stretch_len_sum = 0.0;
-    std::vector<double> g_edge_sum(num_garments, 0.0);
-    std::vector<int> g_edge_cnt(num_garments, 0);
+    auto eval_rest_hinge = [&](int a, int b, int o0, int o1, float elen, float& out_cos, float& out_theta0, float& out_h) -> bool {
+        float ex = out.sim_pos[b * 3 + 0] - out.sim_pos[a * 3 + 0];
+        float ey = out.sim_pos[b * 3 + 1] - out.sim_pos[a * 3 + 1];
+        float ez = out.sim_pos[b * 3 + 2] - out.sim_pos[a * 3 + 2];
 
-    for (const auto& ue : unique_edges) {
+        float d2x = out.sim_pos[o0 * 3 + 0] - out.sim_pos[a * 3 + 0];
+        float d2y = out.sim_pos[o0 * 3 + 1] - out.sim_pos[a * 3 + 1];
+        float d2z = out.sim_pos[o0 * 3 + 2] - out.sim_pos[a * 3 + 2];
+
+        float d3x = out.sim_pos[o1 * 3 + 0] - out.sim_pos[a * 3 + 0];
+        float d3y = out.sim_pos[o1 * 3 + 1] - out.sim_pos[a * 3 + 1];
+        float d3z = out.sim_pos[o1 * 3 + 2] - out.sim_pos[a * 3 + 2];
+
+        // n1 = e x (p2 - p0), n2 = (p3 - p0) x e -> identical normal direction on flat unfolded quads
+        float n1x = ey * d2z - ez * d2y;
+        float n1y = ez * d2x - ex * d2z;
+        float n1z = ex * d2y - ey * d2x;
+        float a1 = std::sqrt(n1x * n1x + n1y * n1y + n1z * n1z);
+
+        float n2x = d3y * ez - d3z * ey;
+        float n2y = d3z * ex - d3x * ez;
+        float n2z = d3x * ey - d3y * ex;
+        float a2 = std::sqrt(n2x * n2x + n2y * n2y + n2z * n2z);
+
+        if (a1 <= 1e-10f || a2 <= 1e-10f) return false;
+        float h = 0.5f * ((a1 + a2) / elen);
+        if (h <= 1e-6f) return false;
+
+        n1x /= a1; n1y /= a1; n1z /= a1;
+        n2x /= a2; n2y /= a2; n2z /= a2;
+        float inv_e = 1.0f / elen;
+        float ehx = ex * inv_e, ehy = ey * inv_e, ehz = ez * inv_e;
+
+        float cx = n1y * n2z - n1z * n2y;
+        float cy = n1z * n2x - n1x * n2z;
+        float cz = n1x * n2y - n1y * n2x;
+        float sin_t = cx * ehx + cy * ehy + cz * ehz;
+        float cos_t = std::clamp(n1x * n2x + n1y * n2y + n1z * n2z, -1.0f, 1.0f);
+
+        out_cos = cos_t;
+        out_theta0 = std::atan2(sin_t, cos_t);
+        out_h = h;
+        return true;
+    };
+
+    auto make_canonical_hinge = [&](int a, int b, int o0, int o1, float mult, RawDihedralHinge& out_h) -> bool {
+        if (a == b || o0 == o1 || o0 == a || o0 == b || o1 == a || o1 == b) return false;
+        int i0 = std::min(a, b);
+        int i1 = std::max(a, b);
+        int i2 = std::min(o0, o1);
+        int i3 = std::max(o0, o1);
+        float elen = dist3(i0, i1);
+        if (elen <= 1e-6f) return false;
+        float cos_h = 0.0f, th0 = 0.0f, hh = 0.0f;
+        if (!eval_rest_hinge(i0, i1, i2, i3, elen, cos_h, th0, hh)) return false;
+        out_h = RawDihedralHinge{i0, i1, i2, i3, th0, hh, mult};
+        return true;
+    };
+
+    // Pass 2a: Detect split-quad internal diagonals first so both quad mass lumping
+    // and perimeter rung hinges are 100% invariant to '/' vs '\' triangulation.
+    std::vector<uint8_t> is_diag_edge(num_mesh_edges, 0);
+    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+        const auto& ue = unique_edges[e_idx];
+        if (ue.opp0 < 0 || ue.opp1 < 0) continue;
+        float len = dist3(ue.u, ue.v);
+        if (len <= 1e-6f) continue;
+        int s_lo = std::min(ue.opp0, ue.opp1);
+        int s_hi = std::max(ue.opp0, ue.opp1);
+        float cross_len = dist3(s_lo, s_hi);
+        if (cross_len <= 1e-6f || cross_len < 0.78f * len || cross_len > 1.22f * len) continue;
+        if (has_mesh_edge(s_lo, s_hi)) continue;
+        float cos_t = 0.0f, th0 = 0.0f, hh = 0.0f;
+        if (eval_rest_hinge(ue.u, ue.v, s_lo, s_hi, len, cos_t, th0, hh) && cos_t > 0.80f) {
+            is_diag_edge[e_idx] = 1;
+            // Symmetrize lumped vertex mass across both triangulations of the quad (1/4 area per corner on rectangles)
+            int i0 = ue.u, i1 = ue.v, i2 = ue.opp0, i3 = ue.opp1;
+            int gid = out.sim_garment_id[i0];
+            float density = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
+            float a_cur0 = tri_area3(i0, i1, i2);
+            float a_cur1 = tri_area3(i0, i1, i3);
+            float a_alt0 = tri_area3(i2, i3, i0);
+            float a_alt1 = tri_area3(i2, i3, i1);
+            float half_d3 = (0.5f * density) * (1.0f / 3.0f);
+            mass[i0] += half_d3 * (a_alt0 - (a_cur0 + a_cur1));
+            mass[i1] += half_d3 * (a_alt1 - (a_cur0 + a_cur1));
+            mass[i2] += half_d3 * ((a_alt0 + a_alt1) - a_cur0);
+            mass[i3] += half_d3 * ((a_alt0 + a_alt1) - a_cur1);
+        }
+    }
+
+    out.inv_mass.resize(V, 0.0f);
+    for (int i = 0; i < V; ++i) {
+        out.inv_mass[i] = 1.0f / std::max(mass[i], 1e-7f);
+    }
+
+    auto resolve_quad_rung = [&](int u, int v, int opp, int& out_qu, int& out_qv) -> bool {
+        int d_u = find_mesh_edge_idx(u, opp);
+        if (d_u >= 0 && is_diag_edge[static_cast<size_t>(d_u)]) {
+            const auto& de = unique_edges[static_cast<size_t>(d_u)];
+            if (de.opp0 == v || de.opp1 == v) {
+                out_qu = (de.opp0 == v) ? de.opp1 : de.opp0;
+                out_qv = opp;
+                return true;
+            }
+        }
+        int d_v = find_mesh_edge_idx(v, opp);
+        if (d_v >= 0 && is_diag_edge[static_cast<size_t>(d_v)]) {
+            const auto& de = unique_edges[static_cast<size_t>(d_v)];
+            if (de.opp0 == u || de.opp1 == u) {
+                out_qu = opp;
+                out_qv = (de.opp0 == u) ? de.opp1 : de.opp0;
+                return true;
+            }
+        }
+        out_qu = opp;
+        out_qv = opp;
+        return false;
+    };
+
+    // Pass 2b: Emit stretch edges (unilateral dual diagonals on split quads, bilateral perimeter edges)
+    // and triangulation-invariant dihedral hinges (paired dual-diagonal + paired perimeter rung hinges).
+    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+        const auto& ue = unique_edges[e_idx];
         int u = ue.u;
         int v = ue.v;
         float len = dist3(u, v);
+        size_t mesh_stretch_idx = stretch_lengths.size();
         stretch_edges.emplace_back(u, v);
         stretch_lengths.push_back(len);
-        stretch_len_sum += static_cast<double>(len);
-        int gid = out.sim_garment_id[u];
-        g_edge_sum[gid] += static_cast<double>(len);
-        g_edge_cnt[gid] += 1;
 
         if (ue.opp0 >= 0 && ue.opp1 >= 0 && len > 1e-6f) {
-            int i0 = u, i1 = v, i2 = ue.opp0, i3 = ue.opp1;
-            float cross_len = dist3(i2, i3);
+            if (is_diag_edge[e_idx]) {
+                int i0 = u, i1 = v;
+                int s_lo = std::min(ue.opp0, ue.opp1);
+                int s_hi = std::max(ue.opp0, ue.opp1);
+                float cross_len = dist3(s_lo, s_hi);
 
-            float ex = out.sim_pos[i1 * 3 + 0] - out.sim_pos[i0 * 3 + 0];
-            float ey = out.sim_pos[i1 * 3 + 1] - out.sim_pos[i0 * 3 + 1];
-            float ez = out.sim_pos[i1 * 3 + 2] - out.sim_pos[i0 * 3 + 2];
+                stretch_lengths[mesh_stretch_idx] = -len;
 
-            float d2x = out.sim_pos[i2 * 3 + 0] - out.sim_pos[i0 * 3 + 0];
-            float d2y = out.sim_pos[i2 * 3 + 1] - out.sim_pos[i0 * 3 + 1];
-            float d2z = out.sim_pos[i2 * 3 + 2] - out.sim_pos[i0 * 3 + 2];
-
-            float d3x = out.sim_pos[i3 * 3 + 0] - out.sim_pos[i0 * 3 + 0];
-            float d3y = out.sim_pos[i3 * 3 + 1] - out.sim_pos[i0 * 3 + 1];
-            float d3z = out.sim_pos[i3 * 3 + 2] - out.sim_pos[i0 * 3 + 2];
-
-            // n1 = e x (p2 - p0), n2 = (p3 - p0) x e -> identical normal direction on flat unfolded quads
-            float n1x = ey * d2z - ez * d2y;
-            float n1y = ez * d2x - ex * d2z;
-            float n1z = ex * d2y - ey * d2x;
-            float a1 = std::sqrt(n1x * n1x + n1y * n1y + n1z * n1z);
-
-            float n2x = d3y * ez - d3z * ey;
-            float n2y = d3z * ex - d3x * ez;
-            float n2z = d3x * ey - d3y * ex;
-            float a2 = std::sqrt(n2x * n2x + n2y * n2y + n2z * n2z);
-
-            if (a1 > 1e-10f && a2 > 1e-10f) {
-                float h_hinge = 0.5f * ((a1 + a2) / len);
-                if (h_hinge > 1e-6f) {
-                    n1x /= a1; n1y /= a1; n1z /= a1;
-                    n2x /= a2; n2y /= a2; n2z /= a2;
-                    float inv_e = 1.0f / len;
-                    float ehx = ex * inv_e, ehy = ey * inv_e, ehz = ez * inv_e;
-
-                    float cx = n1y * n2z - n1z * n2y;
-                    float cy = n1z * n2x - n1x * n2z;
-                    float cz = n1x * n2y - n1y * n2x;
-                    float sin_t = cx * ehx + cy * ehy + cz * ehz;
-                    float cos_t = std::clamp(n1x * n2x + n1y * n2y + n1z * n2z, -1.0f, 1.0f);
-                    float theta0 = std::atan2(sin_t, cos_t);
-                    dihedral_hinges.push_back(RawDihedralHinge{i0, i1, i2, i3, theta0, h_hinge});
-
-                    // Detect split-quad internal diagonal: add symmetric opposite quad diagonal to stretch_set
-                    // so quad shear is symmetric AND controlled by stretch_compliance (not bend_compliance!)
-                    if (cross_len > 1e-6f && cross_len <= 1.22f * len && cos_t > 0.85f) {
-                        int s_lo = std::min(i2, i3);
-                        int s_hi = std::max(i2, i3);
-                        if (!has_mesh_edge(s_lo, s_hi)) {
-                            bool seen = false;
-                            for (int cur = shear_head[s_lo]; cur != -1; cur = shear_next[cur]) {
-                                if (shear_hi[cur] == s_hi) {
-                                    seen = true;
-                                    break;
-                                }
-                            }
-                            if (!seen) {
-                                int new_id = static_cast<int>(shear_hi.size());
-                                shear_hi.push_back(s_hi);
-                                shear_next.push_back(shear_head[s_lo]);
-                                shear_head[s_lo] = new_id;
-                                stretch_edges.emplace_back(s_lo, s_hi);
-                                stretch_lengths.push_back(cross_len);
-                            }
-                        }
+                bool seen = false;
+                for (int cur = shear_head[s_lo]; cur != -1; cur = shear_next[cur]) {
+                    if (shear_hi[cur] == s_hi) {
+                        seen = true;
+                        break;
                     }
+                }
+                if (!seen) {
+                    int new_id = static_cast<int>(shear_hi.size());
+                    shear_hi.push_back(s_hi);
+                    shear_next.push_back(shear_head[s_lo]);
+                    shear_head[s_lo] = new_id;
+                    stretch_edges.emplace_back(s_lo, s_hi);
+                    stretch_lengths.push_back(-cross_len);
+                }
+
+                RawDihedralHinge h_pri{}, h_dual{}, h_fallback{};
+                if (!seen &&
+                    make_canonical_hinge(i0, i1, s_lo, s_hi, 2.0f, h_pri) &&
+                    make_canonical_hinge(s_lo, s_hi, i0, i1, 2.0f, h_dual)) {
+                    dihedral_hinges.push_back(h_pri);
+                    dihedral_hinges.push_back(h_dual);
+                } else if (make_canonical_hinge(i0, i1, s_lo, s_hi, 1.0f, h_fallback)) {
+                    dihedral_hinges.push_back(h_fallback);
+                }
+            } else {
+                int q0_u = ue.opp0, q0_v = ue.opp0;
+                int q1_u = ue.opp1, q1_v = ue.opp1;
+                bool q0_split = resolve_quad_rung(u, v, ue.opp0, q0_u, q0_v);
+                bool q1_split = resolve_quad_rung(u, v, ue.opp1, q1_u, q1_v);
+                RawDihedralHinge h_rung_u{}, h_rung_v{}, h_single{};
+                if ((q0_split || q1_split) &&
+                    make_canonical_hinge(u, v, q0_u, q1_u, 2.0f, h_rung_u) &&
+                    make_canonical_hinge(u, v, q0_v, q1_v, 2.0f, h_rung_v)) {
+                    dihedral_hinges.push_back(h_rung_u);
+                    dihedral_hinges.push_back(h_rung_v);
+                } else if (make_canonical_hinge(u, v, ue.opp0, ue.opp1, 1.0f, h_single)) {
+                    dihedral_hinges.push_back(h_single);
                 }
             }
         }
@@ -676,6 +788,111 @@ inline bool prepare_cloth_topology(
         std::vector<int>().swap(shear_head);
         std::vector<int>().swap(shear_next);
         std::vector<int>().swap(shear_hi);
+        std::vector<uint8_t>().swap(is_diag_edge);
+    }
+
+    // Canonical O(V + C) bucket sort of stretch_edges and dihedral_hinges so constraint coloring
+    // is deterministic and invariant to input triangle/diagonal ordering.
+    {
+        const int n_se = static_cast<int>(stretch_edges.size());
+        std::vector<int> se_off(static_cast<size_t>(V) + 1, 0);
+        for (const auto& [u, v] : stretch_edges) {
+            se_off[u + 1] += 1;
+        }
+        for (int i = 0; i < V; ++i) {
+            se_off[i + 1] += se_off[i];
+        }
+        std::vector<int> se_wr = se_off;
+        std::vector<std::pair<int, int>> sorted_edges(static_cast<size_t>(n_se));
+        std::vector<float> sorted_lens(static_cast<size_t>(n_se));
+        for (int k = 0; k < n_se; ++k) {
+            int dst = se_wr[stretch_edges[k].first]++;
+            sorted_edges[dst] = stretch_edges[k];
+            sorted_lens[dst] = stretch_lengths[k];
+        }
+        for (int u = 0; u < V; ++u) {
+            int beg = se_off[u], end = se_off[u + 1];
+            if (end - beg <= 32) {
+                for (int a = beg + 1; a < end; ++a) {
+                    auto ce = sorted_edges[a];
+                    float cl = sorted_lens[a];
+                    int b = a - 1;
+                    while (b >= beg && sorted_edges[b].second > ce.second) {
+                        sorted_edges[b + 1] = sorted_edges[b];
+                        sorted_lens[b + 1] = sorted_lens[b];
+                        --b;
+                    }
+                    sorted_edges[b + 1] = ce;
+                    sorted_lens[b + 1] = cl;
+                }
+            } else {
+                std::vector<int> perm(static_cast<size_t>(end - beg));
+                std::iota(perm.begin(), perm.end(), beg);
+                std::sort(perm.begin(), perm.end(), [&](int a, int b) {
+                    return sorted_edges[a].second < sorted_edges[b].second;
+                });
+                std::vector<std::pair<int, int>> tmp_e(perm.size());
+                std::vector<float> tmp_l(perm.size());
+                for (size_t q = 0; q < perm.size(); ++q) {
+                    tmp_e[q] = sorted_edges[perm[q]];
+                    tmp_l[q] = sorted_lens[perm[q]];
+                }
+                for (size_t q = 0; q < perm.size(); ++q) {
+                    sorted_edges[beg + static_cast<int>(q)] = tmp_e[q];
+                    sorted_lens[beg + static_cast<int>(q)] = tmp_l[q];
+                }
+            }
+        }
+        stretch_edges.swap(sorted_edges);
+        stretch_lengths.swap(sorted_lens);
+    }
+    {
+        auto hinge_less = [](const RawDihedralHinge& a, const RawDihedralHinge& b) {
+            if (a.i1 != b.i1) return a.i1 < b.i1;
+            if (a.i2 != b.i2) return a.i2 < b.i2;
+            return a.i3 < b.i3;
+        };
+        const int n_dh = static_cast<int>(dihedral_hinges.size());
+        std::vector<int> dh_off(static_cast<size_t>(V) + 1, 0);
+        for (const auto& h : dihedral_hinges) {
+            dh_off[h.i0 + 1] += 1;
+        }
+        for (int i = 0; i < V; ++i) {
+            dh_off[i + 1] += dh_off[i];
+        }
+        std::vector<int> dh_wr = dh_off;
+        std::vector<RawDihedralHinge> sorted_dh(static_cast<size_t>(n_dh));
+        for (int k = 0; k < n_dh; ++k) {
+            sorted_dh[dh_wr[dihedral_hinges[k].i0]++] = dihedral_hinges[k];
+        }
+        for (int u = 0; u < V; ++u) {
+            int beg = dh_off[u], end = dh_off[u + 1];
+            if (end - beg <= 32) {
+                for (int a = beg + 1; a < end; ++a) {
+                    RawDihedralHinge cur = sorted_dh[a];
+                    int b = a - 1;
+                    while (b >= beg && hinge_less(cur, sorted_dh[b])) {
+                        sorted_dh[b + 1] = sorted_dh[b];
+                        --b;
+                    }
+                    sorted_dh[b + 1] = cur;
+                }
+            } else {
+                std::sort(sorted_dh.begin() + beg, sorted_dh.begin() + end, hinge_less);
+            }
+        }
+        dihedral_hinges.swap(sorted_dh);
+    }
+
+    double stretch_len_sum = 0.0;
+    std::vector<double> g_edge_sum(num_garments, 0.0);
+    std::vector<int> g_edge_cnt(num_garments, 0);
+    for (size_t k = 0; k < stretch_edges.size(); ++k) {
+        double alen = static_cast<double>(std::abs(stretch_lengths[k]));
+        stretch_len_sum += alen;
+        int gid = out.sim_garment_id[stretch_edges[k].first];
+        g_edge_sum[gid] += alen;
+        g_edge_cnt[gid] += 1;
     }
 
     out.cloth_avg_edge = stretch_lengths.empty()
@@ -724,6 +941,7 @@ inline bool prepare_cloth_topology(
     }
     {
         std::vector<int>().swap(edge_u_offsets);
+        std::vector<UniqueMeshEdge>().swap(unique_edges);
     }
 
     build_colored_edges(V, stretch_edges, stretch_lengths, out.stretch_set);
@@ -732,9 +950,9 @@ inline bool prepare_cloth_topology(
 
     // 4. Sorted 2-hop topological neighborhood CSR & connected components (flat CSR ring1, zero per-vert mallocs)
     std::vector<int> ring1_off(static_cast<size_t>(V) + 1, 0);
-    for (const auto& ue : unique_edges) {
-        ring1_off[ue.u + 1] += 1;
-        ring1_off[ue.v + 1] += 1;
+    for (const auto& [u, v] : stretch_edges) {
+        ring1_off[u + 1] += 1;
+        ring1_off[v + 1] += 1;
     }
     for (const auto& [u, v] : sew_edges) {
         ring1_off[u + 1] += 1;
@@ -745,9 +963,9 @@ inline bool prepare_cloth_topology(
     }
     std::vector<int> ring1_write = ring1_off;
     std::vector<int> ring1_nbrs(static_cast<size_t>(ring1_off[V]));
-    for (const auto& ue : unique_edges) {
-        ring1_nbrs[ring1_write[ue.u]++] = ue.v;
-        ring1_nbrs[ring1_write[ue.v]++] = ue.u;
+    for (const auto& [u, v] : stretch_edges) {
+        ring1_nbrs[ring1_write[u]++] = v;
+        ring1_nbrs[ring1_write[v]++] = u;
     }
     for (const auto& [u, v] : sew_edges) {
         ring1_nbrs[ring1_write[u]++] = v;
@@ -849,9 +1067,9 @@ inline bool prepare_cloth_topology(
     }
     if (!pq.empty()) {
         std::vector<int> adj_off(static_cast<size_t>(V) + 1, 0);
-        for (const auto& ue : unique_edges) {
-            adj_off[ue.u + 1] += 1;
-            adj_off[ue.v + 1] += 1;
+        for (const auto& [u, v] : stretch_edges) {
+            adj_off[u + 1] += 1;
+            adj_off[v + 1] += 1;
         }
         for (int i = 0; i < V; ++i) {
             adj_off[i + 1] += adj_off[i];
@@ -859,13 +1077,15 @@ inline bool prepare_cloth_topology(
         std::vector<int> adj_write = adj_off;
         std::vector<int> adj_nbrs(static_cast<size_t>(adj_off[V]));
         std::vector<float> adj_lens(static_cast<size_t>(adj_off[V]));
-        for (const auto& ue : unique_edges) {
-            float wlen = dist3(ue.u, ue.v);
-            int pu = adj_write[ue.u]++;
-            int pv = adj_write[ue.v]++;
-            adj_nbrs[pu] = ue.v;
+        for (size_t e = 0; e < stretch_edges.size(); ++e) {
+            int u = stretch_edges[e].first;
+            int v = stretch_edges[e].second;
+            float wlen = std::abs(stretch_lengths[e]);
+            int pu = adj_write[u]++;
+            int pv = adj_write[v]++;
+            adj_nbrs[pu] = v;
             adj_lens[pu] = wlen;
-            adj_nbrs[pv] = ue.u;
+            adj_nbrs[pv] = u;
             adj_lens[pv] = wlen;
         }
         {
