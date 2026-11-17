@@ -6,7 +6,7 @@
 //   - Reserved macOS Apple Silicon Native Metal Slot (metal_backend_stub.h)
 
 #include "cuda_backend.h"
-#include "metal_backend_stub.h"
+#include "metal_backend.h"
 #include "solver_interface.h"
 #include "vulkan_backend.h"
 
@@ -195,24 +195,31 @@ static void* create_solver_with_backend(
     } else if (backend_pref == GPUXPBD_BACKEND_VULKAN) {
         if (!try_init_backend(std::make_unique<VulkanSolverBackend>())) return nullptr;
     } else if (backend_pref == GPUXPBD_BACKEND_METAL) {
-        if (!try_init_backend(std::unique_ptr<IGpuSolverBackend>(create_metal_backend_stub()))) return nullptr;
+        if (!try_init_backend(std::unique_ptr<IGpuSolverBackend>(create_metal_backend()))) return nullptr;
     } else {
-        // AUTO: 1. CUDA Fast Path -> 2. Universal Vulkan Compute -> 3. macOS Metal
+#if defined(__APPLE__)
+        // macOS AUTO: 1. Native Apple Silicon Metal Fast Path -> 2. Vulkan Compute (MoltenVK)
+        std::string mtl_err;
+        if (!try_init_backend(std::unique_ptr<IGpuSolverBackend>(create_metal_backend()))) {
+            mtl_err = g_last_error;
+            if (!try_init_backend(std::make_unique<VulkanSolverBackend>())) {
+                std::string vk_err = g_last_error;
+                g_last_error = "AUTO backend init failed | Metal: " + mtl_err + " | Vulkan: " + vk_err;
+                return nullptr;
+            }
+        }
+#else
+        // Windows / Linux AUTO: 1. CUDA Fast Path -> 2. Universal Vulkan Compute
         std::string cuda_err;
         if (!try_init_backend(std::make_unique<CudaSolverBackend>())) {
             cuda_err = g_last_error;
             if (!try_init_backend(std::make_unique<VulkanSolverBackend>())) {
                 std::string vk_err = g_last_error;
-#if defined(__APPLE__)
-                if (try_init_backend(std::unique_ptr<IGpuSolverBackend>(create_metal_backend_stub()))) {
-                    c.release_uploaded_rest_data();
-                    return sess.release();
-                }
-#endif
                 g_last_error = "AUTO backend init failed | CUDA: " + cuda_err + " | Vulkan: " + vk_err;
                 return nullptr;
             }
         }
+#endif
     }
 
     c.release_uploaded_rest_data();
@@ -250,6 +257,7 @@ GPUXPBD_API int gpuxpbd_shutdown() {
         return 0;
     }
     g_vk.shutdown();
+    shutdown_metal_runtime();
     return 1;
     GPUXPBD_GUARD_END_RET(0)
 }
@@ -277,26 +285,27 @@ GPUXPBD_API int gpuxpbd_query_backend_device(
         return 1;
     }
     if (backend_pref == GPUXPBD_BACKEND_METAL) {
-        if (!query_metal_device_stub(out_name, name_cap, out_major, out_minor, out_sm_count, out_vram_bytes, out_driver_version)) return 0;
+        if (!query_metal_device(out_name, name_cap, out_major, out_minor, out_sm_count, out_vram_bytes, out_driver_version)) return 0;
         if (out_resolved_backend) *out_resolved_backend = GPUXPBD_BACKEND_METAL;
         return 1;
     }
 
     // AUTO
+#if defined(__APPLE__)
+    if (query_metal_device(out_name, name_cap, out_major, out_minor, out_sm_count, out_vram_bytes, out_driver_version)) {
+        if (out_resolved_backend) *out_resolved_backend = GPUXPBD_BACKEND_METAL;
+        return 1;
+    }
+#else
     if (query_cuda_info(out_name, name_cap, out_major, out_minor, out_sm_count, out_vram_bytes, out_driver_version)) {
         if (out_resolved_backend) *out_resolved_backend = GPUXPBD_BACKEND_CUDA;
         return 1;
     }
+#endif
     if (query_vulkan_info(out_name, name_cap, out_major, out_minor, out_sm_count, out_vram_bytes, out_driver_version)) {
         if (out_resolved_backend) *out_resolved_backend = GPUXPBD_BACKEND_VULKAN;
         return 1;
     }
-#if defined(__APPLE__)
-    if (query_metal_device_stub(out_name, name_cap, out_major, out_minor, out_sm_count, out_vram_bytes, out_driver_version)) {
-        if (out_resolved_backend) *out_resolved_backend = GPUXPBD_BACKEND_METAL;
-        return 1;
-    }
-#endif
     return 0;
     GPUXPBD_GUARD_END_RET(0)
 }

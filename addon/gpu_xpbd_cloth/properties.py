@@ -18,7 +18,19 @@ from bpy.props import (
 
 from .core.binding import GpuXpbdGarmentConfig, GpuXpbdParams
 from .core.mac_adapter import backend_enum_items
+from .i18n import ADDON_DOMAIN, LANGUAGE_ENUM_ITEMS, make_translated_enum_callback
 from .presets import FABRIC_PRESETS, PRESET_ENUM_ITEMS
+
+ROLE_ENUM_ITEMS = [
+    ("NONE", "None", "Not participating in GPU XPBD cloth simulation"),
+    ("CLOTH", "Cloth Garment", "Simulated on GPU via XPBD solver (CUDA / Metal / Vulkan)"),
+    ("COLLIDER", "Collision Obstacle", "Deforming/animated body or obstacle mesh"),
+]
+
+_ROLE_ITEMS_CB = make_translated_enum_callback("role", ROLE_ENUM_ITEMS)
+_PRESET_ITEMS_CB = make_translated_enum_callback("fabric_preset", PRESET_ENUM_ITEMS)
+_BACKEND_ITEMS_CB = make_translated_enum_callback("compute_backend", backend_enum_items())
+_DEFAULT_PRESET_INDEX = [k for k, _lbl, _desc in PRESET_ENUM_ITEMS].index("COTTON")
 
 
 def _on_preset_changed(self, _context) -> None:
@@ -42,12 +54,8 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
     role: EnumProperty(
         name="Physics Role",
         description="Assign this mesh as a GPU simulated garment or collision obstacle",
-        items=[
-            ("NONE", "None", "Not participating in GPU XPBD cloth simulation"),
-            ("CLOTH", "Cloth Garment", "Simulated on GPU via XPBD solver (CUDA / Vulkan)"),
-            ("COLLIDER", "Collision Obstacle", "Deforming/animated body or obstacle mesh"),
-        ],
-        default="NONE",
+        items=_ROLE_ITEMS_CB,
+        default=0,
     )
 
     collider_enabled: BoolProperty(
@@ -59,8 +67,8 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
     fabric_preset: EnumProperty(
         name="Fabric Preset",
         description="Select a calibrated garment material preset",
-        items=PRESET_ENUM_ITEMS,
-        default="COTTON",
+        items=_PRESET_ITEMS_CB,
+        default=_DEFAULT_PRESET_INDEX,
         update=_on_preset_changed,
     )
 
@@ -546,9 +554,9 @@ def _on_backend_changed(self, _context) -> None:
 class GPUXPBD_SceneSettings(bpy.types.PropertyGroup):
     compute_backend: EnumProperty(
         name="Compute Backend",
-        description="GPU compute backend: Auto prefers NVIDIA CUDA fast path and falls back to Universal Vulkan Compute",
-        items=backend_enum_items(),
-        default="AUTO",
+        description="GPU compute backend: Auto prefers NVIDIA CUDA or Apple Silicon Metal fast path and falls back to Universal Vulkan Compute",
+        items=_BACKEND_ITEMS_CB,
+        default=0,
         update=_on_backend_changed,
     )
     live_running: BoolProperty(
@@ -571,3 +579,43 @@ class GPUXPBD_SceneSettings(bpy.types.PropertyGroup):
         name="GPU Device Summary",
         default="",
     )
+
+
+def _on_ui_language_changed(self, context) -> None:
+    if getattr(context, "screen", None) is not None:
+        for area in context.screen.areas:
+            area.tag_redraw()
+
+
+class GPUXPBD_AddonPreferences(bpy.types.AddonPreferences):
+    bl_idname = ADDON_DOMAIN
+
+    ui_language: EnumProperty(
+        name="Interface Language",
+        description="Choose GPU XPBD Cloth UI language (Automatic follows Blender's global Interface > Translation setting)",
+        items=LANGUAGE_ENUM_ITEMS,
+        default="AUTO",
+        update=_on_ui_language_changed,
+    )
+
+    def draw(self, _context) -> None:
+        from .i18n import get_ui_language, tr_iface
+
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        explicit = get_ui_language() != "AUTO"
+        layout.prop(
+            self,
+            "ui_language",
+            text=tr_iface("Interface Language") if explicit else "Interface Language",
+            translate=not explicit,
+        )
+        if self.ui_language != "AUTO":
+            row = layout.row()
+            row.operator(
+                "gpuxpbd.sync_blender_language",
+                text=tr_iface("Apply to Blender Global Language"),
+                translate=False,
+                icon="WORLD",
+            )

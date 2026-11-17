@@ -21,6 +21,7 @@ import numpy as np
 
 from .binding import GpuClothSolver, GpuXpbdGarmentConfig, GpuXpbdParams
 from .diagnostics import BakeStabilityReport, StabilityMonitor, analyze_collider_topology
+from ..i18n import tr_iface
 from .extractor import (
     ClothMeshData,
     ColliderSet,
@@ -369,7 +370,7 @@ class SimulationSession:
         if not missing:
             return ""
         items = ", ".join(f"{slot}='{name}'" for slot, name in missing)
-        return f"Missing vertex group(s): {items} (ignored)"
+        return tr_iface("Missing vertex group(s): {items} (ignored)").format(items=items)
 
     def collect_all_missing_group_warnings(self) -> List[str]:
         msgs: List[str] = []
@@ -494,9 +495,11 @@ class SimulationSession:
                 notes.append(coll_rep.summary)
             if self.num_garments > 1:
                 others = [o.name for o in self.garment_objs if o != g]
-                notes.append(f"Co-simulated with {', '.join(others)}")
+                notes.append(tr_iface("Co-simulated with {names}").format(names=", ".join(others)))
             if self.arm_moved_flags[gi]:
-                notes.append("Auto-synced unparented Armature object transform (tip: parent cloth to Armature)")
+                notes.append(
+                    tr_iface("Auto-synced unparented Armature object transform (tip: parent cloth to Armature)")
+                )
 
             has_g_warn = bool(missing_note) or coll_rep.has_warning or self.arm_moved_flags[gi]
             if has_g_warn:

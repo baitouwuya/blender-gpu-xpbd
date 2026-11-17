@@ -13,6 +13,12 @@ import numpy as np
 
 from .binding import GpuXpbdStats
 
+try:
+    from ..i18n import tr_iface
+except Exception:  # pragma: no cover
+    def tr_iface(msgid: str, _ctx: str = "*") -> str:
+        return msgid
+
 
 @dataclass(frozen=True)
 class ColliderTopologyReport:
@@ -52,7 +58,7 @@ def analyze_collider_topology(stats: GpuXpbdStats) -> ColliderTopologyReport:
             welded_verts=0,
             raw_verts=0,
             num_tris=0,
-            summary="No active body collider",
+            summary=tr_iface("No active body collider"),
         )
 
     open_e = int(stats.collider_open_edges)
@@ -64,19 +70,24 @@ def analyze_collider_topology(stats: GpuXpbdStats) -> ColliderTopologyReport:
 
     notes: list[str] = []
     if open_e > 0:
-        notes.append(f"{open_e} open rim edges (rim-safe mode)")
+        notes.append(tr_iface("{n} open rim edges (rim-safe mode)").format(n=open_e))
     if nonman_e > 0:
-        notes.append(f"{nonman_e} non-manifold/flipped edges")
+        notes.append(tr_iface("{n} non-manifold/flipped edges").format(n=nonman_e))
     if is_coarse:
-        notes.append(f"coarse tris (max {max_e * 1000.0:.0f}mm vs {cloth_e * 1000.0:.0f}mm cloth)")
+        notes.append(
+            tr_iface("coarse tris (max {max_mm:.0f}mm vs {cloth_mm:.0f}mm cloth)").format(
+                max_mm=max_e * 1000.0,
+                cloth_mm=cloth_e * 1000.0,
+            )
+        )
 
     has_warn = bool(notes)
     if has_warn:
-        summary = "Collider Warning: " + "; ".join(notes)
+        summary = tr_iface("Collider Warning: {notes}").format(notes="; ".join(notes))
     else:
-        summary = (
-            f"Collider OK: Watertight manifold "
-            f"({stats.collider_welded_verts:,} verts, {stats.num_collider_tris:,} tris)"
+        summary = tr_iface("Collider OK: Watertight manifold ({verts:,} verts, {tris:,} tris)").format(
+            verts=stats.collider_welded_verts,
+            tris=stats.num_collider_tris,
         )
 
     return ColliderTopologyReport(
@@ -217,21 +228,34 @@ class StabilityMonitor:
         passed = not (stretch_bad or jitter_bad)
 
         if passed:
-            summary = (
-                f"Stability PASS: max stretch {self.max_edge_ratio:.2f}x (F{self.max_edge_frame}), "
-                f"jitter verts {jitter_verts}/{self.num_verts} (max {max_jitter_mm:.2f} mm)"
+            summary = tr_iface(
+                "Stability PASS: max stretch {ratio:.2f}x (F{frame}), jitter verts {jv}/{tv} (max {jmm:.2f} mm)"
+            ).format(
+                ratio=self.max_edge_ratio,
+                frame=self.max_edge_frame,
+                jv=jitter_verts,
+                tv=self.num_verts,
+                jmm=max_jitter_mm,
             )
         else:
             issues = []
             if stretch_bad:
                 issues.append(
-                    f"max edge stretch {self.max_edge_ratio:.2f}x > {self.stretch_warn_limit:.2f}x at F{self.max_edge_frame}"
+                    tr_iface("max edge stretch {ratio:.2f}x > {limit:.2f}x at F{frame}").format(
+                        ratio=self.max_edge_ratio,
+                        limit=self.stretch_warn_limit,
+                        frame=self.max_edge_frame,
+                    )
                 )
             if jitter_bad:
                 issues.append(
-                    f"jittering verts {jitter_verts}/{self.num_verts} (max {max_jitter_mm:.1f} mm)"
+                    tr_iface("jittering verts {jv}/{tv} (max {jmm:.1f} mm)").format(
+                        jv=jitter_verts,
+                        tv=self.num_verts,
+                        jmm=max_jitter_mm,
+                    )
                 )
-            summary = "Stability WARNING: " + "; ".join(issues)
+            summary = tr_iface("Stability WARNING: {issues}").format(issues="; ".join(issues))
 
         return BakeStabilityReport(
             passed=passed,

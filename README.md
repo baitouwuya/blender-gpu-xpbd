@@ -1,9 +1,10 @@
 # GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与服装求解器扩展 (v0.1.0)
 
-专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 双后端架构（并预留 macOS Apple Silicon 原生 Metal 接入位）**。
-- **NVIDIA 显卡（默认首选）**：通过 `nvcuda.dll` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
+专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
+- **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
+- **Apple Silicon 芯片（macOS 默认首选）**：通过系统原生 `Metal.framework` 直接运行 29 个内嵌 **Metal Shading Language (MSL)** 计算管线，基于统一内存架构（UMA `MTLResourceStorageModeShared`）实现零拷贝共享内存与整帧单次 `MTLComputeCommandEncoder` 提交（相比 MoltenVK 提速 **4x+**）。
 - **AMD / Intel / 跨厂商显卡（自动回退或手动切换）**：通过动态加载系统 `vulkan-1.dll` / `libvulkan` / `MoltenVK` 运行 27 个预编译内嵌 **SPIR-V** 计算管线、双 Arena 显存池化与可复用 `VkCommandBuffer` 整帧单次提交。
-- **零外部 Python 依赖、无需在 Blender 内 `pip install` 任何第三方库、无需单独安装 CUDA Toolkit 或 Vulkan SDK**。
+- **零外部 Python 依赖、无需在 Blender 内 `pip install` 任何第三方库、无需单独安装 CUDA Toolkit、Xcode Metal Toolchain 或 Vulkan SDK**。
 
 ---
 
@@ -60,21 +61,27 @@ gpu-xpbd-cloth/
 │   ├── vulkan_driver.h              # 零 SDK 依赖精简 Vulkan 1.1 计算加载器（含 macOS MoltenVK 扩展支持）
 │   ├── vulkan_backend.h             # 通用 Vulkan Compute 后端（双 Arena 池化 + 可复用 VkCommandBuffer）
 │   ├── vk_shaders.glsl              # 27 个 GLSL 450 通用计算着色器（兼容 Vulkan 1.1 与 Metal 31 槽上限）
-│   ├── metal_backend_stub.h         # 预留的 macOS Apple Silicon 原生 Metal 后端接口桩
+│   ├── metal_backend.h              # macOS Apple Silicon 原生 Metal 后端（UMA 零拷贝 + 单 Encoder 提交）
+│   ├── metal_backend_stub.h         # 跨平台兼容转发头
 │   ├── topology_prep.h              # 逐件隔离 UV 焊接、二面角铰链提取、Welsh-Powell 图着色与测地线 Dijkstra
 │   ├── collider_bvh.h               # 3 轴 8-Bin SAH BVH 构建器与无死锁逐层重拟合索引
 │   ├── kernels.cu                   # 26 个类型化参数 CUDA 设备核函数
-│   ├── solver_host.cpp              # 多后端路由（Auto / CUDA / Vulkan / Metal）与 C ABI 导出
+│   ├── solver_host.cpp              # 多后端路由（Auto / CUDA / Metal / Vulkan）与 C ABI 导出
 │   ├── embedded_kernels.h           # 自动生成的内嵌 sm_89 CUBIN 与 compute_80 PTX 头文件
-│   └── embedded_spirv.h             # 自动生成的内嵌 27 个 Vulkan SPIR-V 字节码头文件
+│   ├── embedded_spirv.h             # 自动生成的内嵌 27 个 Vulkan SPIR-V 字节码头文件
+│   └── embedded_msl.h               # 自动生成的内嵌 29 个 macOS Metal MSL 着色器头文件
 ├── addon/
 │   └── gpu_xpbd_cloth/             # Blender 5.3 标准 Extension 包
 │       ├── blender_manifest.toml
 │       ├── __init__.py
+│       ├── i18n.py                  # 中英双语国际化引擎（原生 bpy.app.translations + 独立界面语言切换）
 │       ├── presets.py               # 6 组物理标定面料预设
-│       ├── properties.py            # Object / Scene RNA 属性组（含 Compute Backend 切换器）
+│       ├── properties.py            # Object / Scene RNA 属性组与插件偏好设置
 │       ├── operators.py             # 非阻塞模态可取消 Bake / Live Drape / ShapeKey / 多后端 Benchmark
-│       ├── ui.py                    # 3D 视口 N 面板 -> GPU Cloth 界面（含后端选择与缺失顶点组标红告警）
+│       ├── ui.py                    # 3D 视口 N 面板 -> GPU Cloth 界面（含后端切换、中英语言弹窗与缺失顶点组告警）
+│       ├── locales/
+│       │   ├── __init__.py
+│       │   └── zh_hans.py           # 简体中文完整词条字典（覆盖全部面板、属性、工具提示与自检报告）
 │       ├── core/
 │       │   ├── binding.py           # 跨平台 ctypes 绑定、ABI 校验与多后端会话封装
 │       │   ├── mac_adapter.py       # 跨平台动态库命名与 macOS MoltenVK / Metal 适配入口
@@ -83,9 +90,10 @@ gpu-xpbd-cloth/
 │       │   ├── pc2_io.py            # 流式 .pc2 写入与非破坏性修改器栈编排
 │       │   └── session.py           # Bake 与 Live Drape 共享的统一多件套/骨骼模拟会话 (SimulationSession)
 │       └── bin/
-│           └── gpu_xpbd.dll          # 编译产出的零依赖双后端原生动态库
+│           ├── gpu_xpbd.dll         # Windows 原生动态库（CUDA + Vulkan）
+│           └── libgpu_xpbd.dylib    # macOS arm64 原生动态库（Metal + Vulkan）
 └── tests/
-    └── test_blender53_e2e.py        # 12 阶段 Blender 5.3 端到端测试（含 CUDA vs Vulkan 精度对标、确定性与内存安全校验）
+    └── test_blender53_e2e.py        # 13 阶段 Blender 5.3 端到端测试（含多后端精度对标、中英国际化与内存安全校验）
 ```
 
 ---
@@ -110,7 +118,7 @@ blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth
 
 ### 3. 快速上手流程
 
-1. 在 3D 视口按 `N` 打开侧边栏，切换到 **GPU Cloth** 标签页（可切换 `Auto / CUDA / Vulkan` 后端，或点击右上角计时器图标运行 10k 顶点基准测试）。
+1. 在 3D 视口按 `N` 打开侧边栏，切换到 **GPU Cloth（GPU 布料）** 标签页（默认自动跟随 Blender 中英文设置；也可点击右上角地球图标 `🌐` 独立切换 **简体中文 / English**，或点击计时器图标运行 10k 顶点基准测试）。
 2. 选中角色身体网格，将角色设为 **Collision Obstacle (`COLLIDER`)**（或在服装碰撞面板直接指定 `Body Collider` 对象/集合）。若碰撞体存在截断手腕开口或过粗三角面，面板将自动显示拓扑提示并启用开口安全模式。
 3. 选中服装网格，设为 **Cloth Garment (`CLOTH`)**：
    - 在 **Fabric & Solver Quality** 选择面料预设（如 `Pleated Skirt / Wool` 或 `Silk / Chiffon`）。

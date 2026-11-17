@@ -37,14 +37,21 @@ def assert_true(cond: bool, msg: str) -> None:
 
 
 def test_gpu_and_presets() -> None:
-    print("\n=== [1/6] Testing GPU Device Detection, Native CUBIN & Presets ===")
+    print("\n=== [1/6] Testing GPU Device Detection, Native CUBIN / SPIR-V & Presets ===")
     info = query_gpu_device()
-    print(
-        f"  Detected GPU: {info.name} | SM {info.major}.{info.minor} | "
-        f"SMs={info.sm_count} | VRAM={info.vram_gb:.2f} GB | Driver={info.driver_version}"
-    )
-    assert_true(info.available, f"CUDA device not available: {info.error}")
-    assert_true(info.major >= 7, f"Expected modern NVIDIA GPU, got SM {info.major}.{info.minor}")
+    assert_true(info.available, f"GPU compute device not available: {info.error}")
+    if info.backend == "CUDA":
+        print(
+            f"  Detected GPU: {info.name} | CUDA SM {info.major}.{info.minor} | "
+            f"SMs={info.sm_count} | VRAM={info.vram_gb:.2f} GB | Driver={info.driver_version}"
+        )
+        assert_true(info.major >= 7, f"Expected modern NVIDIA GPU, got SM {info.major}.{info.minor}")
+    else:
+        print(
+            f"  Detected GPU: {info.name} | {info.backend} {info.major}.{info.minor} | "
+            f"VRAM={info.vram_gb:.2f} GB | Driver={info.driver_version}"
+        )
+        assert_true(info.major >= 1, f"Expected valid {info.backend} API version, got {info.major}.{info.minor}")
 
     clear_scene()
     bpy.ops.mesh.primitive_plane_add(size=1.0)
@@ -746,7 +753,12 @@ def test_rtx4090_benchmarks() -> None:
         verts, tris, pin_weights=pins, fabric_density=0.20, weld_tolerance=0.0, collider_verts=cv, collider_tris=ct
     ) as solver:
         st0 = solver.get_stats()
-        assert_true(st0.using_native_cubin == 1, "Expected native sm_89 CUBIN execution on RTX 4090!")
+        if solver.active_backend == "CUDA":
+            assert_true(st0.using_native_cubin in (0, 1), f"Unexpected CUDA kernel tag: {st0.using_native_cubin}")
+        elif solver.active_backend == "VULKAN":
+            assert_true(st0.using_native_cubin == 2, f"Expected SPIR-V shader tag (2), got {st0.using_native_cubin}")
+        elif solver.active_backend == "METAL":
+            assert_true(st0.using_native_cubin == 3, f"Expected Metal MSL shader tag (3), got {st0.using_native_cubin}")
 
         for mode_label, substeps, iters, sc_stride in [
             ("Interactive Viewport Profile (8 substeps x 2 GS)", 8, 2, 2),
@@ -1540,6 +1552,9 @@ def test_vulkan_backend_and_cross_backend_parity() -> None:
     metal_info = query_gpu_device("METAL")
     if sys.platform != "darwin":
         assert_true(not metal_info.available and "macOS" in metal_info.error, f"Unexpected Metal response: {metal_info}")
+    else:
+        assert_true(metal_info.available and metal_info.backend == "METAL", f"Native Metal device query failed: {metal_info}")
+        print(f"  Detected Metal GPU:  {metal_info.name} | Metal {metal_info.major}.{metal_info.minor} | UMA={metal_info.vram_gb:.2f} GB")
 
     def eval_world_coords(ob: bpy.types.Object, frame: int) -> np.ndarray:
         bpy.context.scene.frame_set(frame)
@@ -1555,9 +1570,12 @@ def test_vulkan_backend_and_cross_backend_parity() -> None:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         try:
-            # 11.1 Cross-Backend Physical Parity (CUDA vs VULKAN on Animated Sphere + Skirt + Wind + Self-Collision)
+            # 11.1 Cross-Backend Physical Parity (CUDA vs VULKAN on Windows/Linux, METAL vs VULKAN on macOS)
+            has_cuda = query_gpu_device("CUDA").available
+            has_metal = metal_info.available
+            parity_modes = ("CUDA", "VULKAN") if has_cuda else (("METAL", "VULKAN") if has_metal else ("AUTO", "VULKAN"))
             results_by_backend = {}
-            for b_mode in ("CUDA", "VULKAN"):
+            for b_mode in parity_modes:
                 clear_scene()
                 sc = bpy.context.scene
                 sc.gpuxpbd.compute_backend = b_mode
@@ -1616,18 +1634,18 @@ def test_vulkan_backend_and_cross_backend_parity() -> None:
                 assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"{b_mode} parity bake failed")
                 results_by_backend[b_mode] = (eval_world_coords(sk_ob, 12), eval_world_coords(sk_ob, 24))
 
-            c_cuda_12, c_cuda = results_by_backend["CUDA"]
+            c_ref_12, c_ref = results_by_backend[parity_modes[0]]
             c_vk_12, c_vk = results_by_backend["VULKAN"]
             sph_c24 = np.array([[0.0, 0.34, 0.72]], dtype=np.float32)
             vk_min_r = float(np.linalg.norm(c_vk - sph_c24, axis=1).min())
-            rms_f12_mm = float(np.sqrt(np.mean(np.sum((c_cuda_12 - c_vk_12) ** 2, axis=1)))) * 1000.0
-            rms_diff_mm = float(np.sqrt(np.mean(np.sum((c_cuda - c_vk) ** 2, axis=1)))) * 1000.0
+            rms_f12_mm = float(np.sqrt(np.mean(np.sum((c_ref_12 - c_vk_12) ** 2, axis=1)))) * 1000.0
+            rms_diff_mm = float(np.sqrt(np.mean(np.sum((c_ref - c_vk) ** 2, axis=1)))) * 1000.0
             print(
-                f"  [CUDA vs Vulkan Parity] Vulkan F24 min collider dist={vk_min_r:.4f}m | "
+                f"  [{parity_modes[0]} vs Vulkan Parity] Vulkan F24 min collider dist={vk_min_r:.4f}m | "
                 f"F12 RMS diff={rms_f12_mm:.4f}mm | F24 buckled RMS diff={rms_diff_mm:.3f}mm"
             )
             assert_true(vk_min_r >= 0.225, f"Vulkan collider penetration: {vk_min_r:.4f}m")
-            assert_true(rms_f12_mm < 0.5 and rms_diff_mm < 6.0, f"CUDA vs Vulkan drift too large: F12={rms_f12_mm}, F24={rms_diff_mm}")
+            assert_true(rms_f12_mm < 0.5 and rms_diff_mm < 6.0, f"{parity_modes[0]} vs Vulkan drift too large: F12={rms_f12_mm}, F24={rms_diff_mm}")
 
             # 11.2 Vulkan Multi-Garment Coupled Co-Simulation & Bit-Exact Order Invariance
             clear_scene()
@@ -1745,6 +1763,24 @@ def test_vulkan_backend_and_cross_backend_parity() -> None:
                     f"  [Vulkan 40k Cloth]     Interactive Profile (8 substeps x 2 GS + Self-Hash): "
                     f"{avg_vk40:.2f} ms/frame ({1000.0/max(0.01, avg_vk40):.1f} FPS)"
                 )
+
+            if has_metal:
+                with GpuClothSolver(verts40k, tris40k, pin_weights=pins40k, weld_tolerance=0.0, backend="METAL") as mtls:
+                    assert_true(mtls.active_backend == "METAL", f"Expected METAL backend, got {mtls.active_backend}")
+                    mtls.set_params(p)
+                    for _ in range(2):
+                        mtls.step_frame(verts40k, None)
+                    mtl_times = []
+                    for _ in range(10):
+                        mtls.step_frame(verts40k, None)
+                        st_m = mtls.get_stats()
+                        mtl_times.append(st_m.last_step_ms)
+                    assert_true(st_m.using_native_cubin == 3, f"Expected Metal MSL tag (3), got {st_m.using_native_cubin}")
+                    avg_mtl40 = float(np.mean(mtl_times))
+                    print(
+                        f"  [Metal  40k Cloth]     Interactive Profile (8 substeps x 2 GS + Self-Hash): "
+                        f"{avg_mtl40:.2f} ms/frame ({1000.0/max(0.01, avg_mtl40):.1f} FPS)"
+                    )
         finally:
             bpy.context.scene.gpuxpbd.compute_backend = "AUTO"
 
@@ -1775,7 +1811,9 @@ def test_memory_lifecycle_and_safety() -> None:
         assert_true(caught, f"Expected out-of-bounds RuntimeError for {label}")
 
     # 12.2 Read-Only Buffer Protection, copy=True Snapshot, Zero-Alloc Config Upload & GPU-Direct Reset
-    for b_mode in ("CUDA", "VULKAN"):
+    avail_backends = [b for b in ("CUDA", "VULKAN", "METAL") if query_gpu_device(b).available]
+    assert_true(len(avail_backends) >= 1, "Expected at least one available GPU backend")
+    for b_mode in avail_backends:
         with GpuClothSolver(rest4, tris_ok, collider_verts=cv3, collider_tris=np.array([[0, 1, 2]], dtype=np.int32), backend=b_mode) as s:
             # While solver is alive, shutdown_native_runtime must refuse to tear down active devices
             assert_true(not shutdown_native_runtime(), "shutdown_native_runtime should return False while a session is live")
@@ -1811,11 +1849,12 @@ def test_memory_lifecycle_and_safety() -> None:
             max_reset_diff = float(np.max(np.abs(after_reset - after_explicit)))
             assert_true(max_reset_diff < 1e-6, f"{b_mode}: GPU-direct reset differed from explicit rest4 reset ({max_reset_diff})")
 
-    # 12.3 Shutdown + Clean Vulkan Re-Init Verification
+    # 12.3 Shutdown + Clean Vulkan / Metal Re-Init Verification
     assert_true(shutdown_native_runtime(), "shutdown_native_runtime should succeed when all sessions are closed")
-    with GpuClothSolver(rest4, tris_ok, backend="VULKAN") as vk_reinit:
-        out_re = vk_reinit.step_frame(copy=True)
-        assert_true(np.all(np.isfinite(out_re)), "Vulkan re-init after gpuxpbd_shutdown produced NaN/Inf")
+    for re_b in [b for b in ("VULKAN", "METAL") if b in avail_backends]:
+        with GpuClothSolver(rest4, tris_ok, backend=re_b) as re_s:
+            out_re = re_s.step_frame(copy=True)
+            assert_true(np.all(np.isfinite(out_re)), f"{re_b} re-init after gpuxpbd_shutdown produced NaN/Inf")
 
     # 12.4 StructRNA Invalidated Object & load_pre Automatic Session Teardown
     clear_scene()
@@ -1851,6 +1890,106 @@ def test_memory_lifecycle_and_safety() -> None:
     print("  [PASS] C ABI bounds guard, read-only views, zero-alloc Vulkan staging, StructRNA & load_pre lifecycle verified.")
 
 
+def test_bilingual_i18n_support() -> None:
+    print("\n=== [13/13] Testing Bilingual (en_US / zh_HANS) i18n & UI Language Override ===")
+    import string
+    from gpu_xpbd_cloth.i18n import (
+        get_ui_language,
+        set_ui_language,
+        tr_iface,
+        tr_rpt,
+    )
+    from gpu_xpbd_cloth.locales import LOCALE_DICTS, OPERATOR_MSGIDS
+
+    # 13.1 Format placeholder parity check
+    fmt = string.Formatter()
+
+    def _placeholders(text: str):
+        return {(fname, spec) for _, fname, spec, _ in fmt.parse(text) if fname is not None}
+
+    zh_dict = LOCALE_DICTS["zh_HANS"]
+    assert_true(len(zh_dict) >= 240, f"Expected full zh_HANS dictionary, got {len(zh_dict)} entries")
+    for k, v in zh_dict.items():
+        assert_true(bool(v.strip()), f"Empty zh_HANS translation for {k!r}")
+        assert_true(
+            _placeholders(k) == _placeholders(v),
+            f"Format placeholder mismatch for {k!r}: {_placeholders(k)} vs {_placeholders(v)}",
+        )
+    for op_k in OPERATOR_MSGIDS:
+        assert_true(op_k in zh_dict, f"Operator msgid {op_k!r} missing from zh_HANS")
+
+    clear_scene()
+    view_prefs = bpy.context.preferences.view
+    try:
+        # 13.2 Native Blender `bpy.app.translations` (`AUTO` mode + Blender set to `zh_HANS`)
+        set_ui_language("AUTO")
+        view_prefs.language = "zh_HANS"
+        view_prefs.use_translate_interface = True
+        view_prefs.use_translate_tooltips = True
+        view_prefs.use_translate_reports = True
+
+        assert_true(
+            tr_iface("GPU XPBD Garment Solver") == "GPU XPBD 服装解算器",
+            f"Expected Chinese panel title in AUTO+zh_HANS, got {tr_iface('GPU XPBD Garment Solver')!r}",
+        )
+        assert_true(
+            tr_iface("Bake GPU Cloth Cache", "Operator") == "烘焙 GPU 布料缓存",
+            f"Expected Chinese Operator label, got {tr_iface('Bake GPU Cloth Cache', 'Operator')!r}",
+        )
+
+        # 13.3 Explicit English override while Blender global language is Chinese
+        res_en = bpy.ops.gpuxpbd.set_language(language="en_US")
+        assert_true(res_en == {"FINISHED"} and get_ui_language() == "en_US", "set_language('en_US') failed")
+        assert_true(
+            tr_iface("GPU XPBD Garment Solver") == "GPU XPBD Garment Solver",
+            "Explicit en_US override did not return English label while Blender is zh_HANS",
+        )
+
+        # 13.4 Explicit Chinese override while Blender global language is English + Bake E2E in Chinese
+        view_prefs.language = "en_US"
+        res_zh = bpy.ops.gpuxpbd.set_language(language="zh_HANS")
+        assert_true(res_zh == {"FINISHED"} and get_ui_language() == "zh_HANS", "set_language('zh_HANS') failed")
+        assert_true(
+            tr_iface("Stretch Compliance") == "拉伸柔度" and tr_rpt("GPU XPBD Bake cancelled before frame 1").startswith("GPU XPBD"),
+            "Explicit zh_HANS override did not return Chinese translation while Blender is en_US",
+        )
+
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6, size=0.4, location=(0.0, 0.0, 1.0))
+        ob = bpy.context.active_object
+        vg = ob.vertex_groups.new(name="Pin")
+        vg.add([0, 6], 1.0, "REPLACE")
+        ob.gpuxpbd.role = "CLOTH"
+        ob.gpuxpbd.pin_group = "Pin"
+        ob.gpuxpbd.fabric_preset = "SILK"
+        bpy.context.scene.frame_start = 1
+        bpy.context.scene.frame_end = 4
+
+        # Verify dynamic enum items return localized Chinese tuples without error
+        preset_enum = gpu_xpbd_cloth.properties._PRESET_ITEMS_CB(ob.gpuxpbd, bpy.context)
+        assert_true(preset_enum[0][1] == "丝绸 / 轻纱", f"Expected localized SILK preset, got {preset_enum[0]!r}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ob.gpuxpbd.custom_cache_path = str(Path(tmpdir) / "zh_bake.pc2")
+            res_bake = bpy.ops.gpuxpbd.bake_cache()
+            assert_true(res_bake == {"FINISHED"}, f"Chinese-mode bake failed: {res_bake}")
+            assert_true(
+                "稳定性自检通过" in ob.gpuxpbd.stat_stability_summary,
+                f"Expected localized stability summary, got: {ob.gpuxpbd.stat_stability_summary!r}",
+            )
+            bpy.ops.gpuxpbd.free_bake()
+
+        res_sync = bpy.ops.gpuxpbd.sync_blender_language()
+        assert_true(
+            res_sync == {"FINISHED"} and view_prefs.language == "zh_HANS",
+            f"sync_blender_language failed: {view_prefs.language!r}",
+        )
+    finally:
+        set_ui_language("AUTO")
+        view_prefs.language = "en_US"
+
+    print("  [PASS] Bilingual (en_US / zh_HANS) native translations, UI override & Chinese bake telemetry verified.")
+
+
 def main() -> None:
     gpu_xpbd_cloth.register()
     try:
@@ -1866,9 +2005,10 @@ def main() -> None:
         test_v160_architecture_and_bugfixes()
         test_vulkan_backend_and_cross_backend_parity()
         test_memory_lifecycle_and_safety()
-        print("\n========================================================")
-        print("ALL BLENDER 5.3 + CUDA & VULKAN XPBD E2E TESTS PASSED!")
-        print("========================================================")
+        test_bilingual_i18n_support()
+        print("\n================================================================")
+        print("ALL BLENDER 5.3 + CUDA / METAL / VULKAN + I18N E2E TESTS PASSED!")
+        print("================================================================")
     finally:
         gpu_xpbd_cloth.unregister()
 

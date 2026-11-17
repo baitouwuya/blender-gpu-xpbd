@@ -10,6 +10,7 @@ import time
 from typing import List, Optional, Sequence, Tuple
 
 import bpy
+from bpy.props import StringProperty
 import numpy as np
 
 from .core.binding import GpuClothSolver, GpuXpbdParams, query_gpu_device
@@ -22,6 +23,7 @@ from .core.pc2_io import (
     remove_mesh_cache_modifier,
 )
 from .core.session import BakeFinalizeSummary, SimulationSession
+from .i18n import effective_locale, set_ui_language, tr_iface, tr_rpt
 
 
 def _ensure_live_shapekey(obj: bpy.types.Object) -> bpy.types.ShapeKey:
@@ -45,12 +47,32 @@ def _emit_bake_report(
     extra_warnings: List[str],
     cancelled: bool = False,
 ) -> None:
-    co_tag = f" ({summary.num_garments} garments)" if summary.num_garments > 1 else ""
-    prefix = "Cancelled bake at" if cancelled else "Baked"
-    perf_msg = (
-        f"{prefix} {summary.total_frames}f{co_tag} in {elapsed_s:.2f}s "
-        f"({summary.avg_step_ms:.2f} ms/f, {1000.0 / max(0.01, summary.avg_step_ms):.0f} FPS)"
+    co_tag = (
+        tr_rpt(" ({n} garments)").format(n=summary.num_garments)
+        if summary.num_garments > 1
+        else ""
     )
+    fps_val = 1000.0 / max(0.01, summary.avg_step_ms)
+    if cancelled:
+        perf_msg = tr_rpt(
+            "Cancelled bake at {frames}f{co_tag} in {elapsed:.2f}s ({ms:.2f} ms/f, {fps:.0f} FPS)"
+        ).format(
+            frames=summary.total_frames,
+            co_tag=co_tag,
+            elapsed=elapsed_s,
+            ms=summary.avg_step_ms,
+            fps=fps_val,
+        )
+    else:
+        perf_msg = tr_rpt(
+            "Baked {frames}f{co_tag} in {elapsed:.2f}s ({ms:.2f} ms/f, {fps:.0f} FPS)"
+        ).format(
+            frames=summary.total_frames,
+            co_tag=co_tag,
+            elapsed=elapsed_s,
+            ms=summary.avg_step_ms,
+            fps=fps_val,
+        )
     warn_parts: List[str] = []
     if summary.warning_summary:
         warn_parts.append(summary.warning_summary)
@@ -71,7 +93,7 @@ def _emit_bake_report(
 class GPUXPBD_OT_bake_cache(bpy.types.Operator):
     bl_idname = "gpuxpbd.bake_cache"
     bl_label = "Bake GPU Cloth Cache"
-    bl_description = "Simulate garment(s) on NVIDIA GPU via CUDA XPBD and bind non-destructive .pc2 Mesh Cache (ESC to cancel)"
+    bl_description = "Simulate garment(s) on GPU via XPBD (CUDA / Metal / Vulkan) and bind non-destructive .pc2 Mesh Cache (ESC to cancel)"
     bl_options = {"REGISTER"}
 
     _timer: Optional[bpy.types.Timer] = None
@@ -106,7 +128,7 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
         f_start = int(scene.frame_start)
         f_end = int(scene.frame_end)
         if f_end < f_start:
-            self.report({"ERROR"}, "Scene frame_end must be >= frame_start")
+            self.report({"ERROR"}, tr_rpt("Scene frame_end must be >= frame_start"))
             return {"CANCELLED"}
 
         orig_frame = scene.frame_current
@@ -127,7 +149,7 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
         except Exception as exc:
             wm.progress_end()
             scene.frame_set(orig_frame)
-            self.report({"ERROR"}, f"GPU XPBD Bake failed: {exc}")
+            self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
             return {"CANCELLED"}
 
         wm.progress_end()
@@ -147,7 +169,7 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
         f_start = int(scene.frame_start)
         f_end = int(scene.frame_end)
         if f_end < f_start:
-            self.report({"ERROR"}, "Scene frame_end must be >= frame_start")
+            self.report({"ERROR"}, tr_rpt("Scene frame_end must be >= frame_start"))
             return {"CANCELLED"}
 
         self._orig_frame = scene.frame_current
@@ -164,12 +186,15 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
                 self._session.close()
                 self._session = None
             scene.frame_set(self._orig_frame)
-            self.report({"ERROR"}, f"GPU XPBD Bake failed: {exc}")
+            self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
             return {"CANCELLED"}
 
         total_frames = f_end - f_start + 1
         scene.gpuxpbd.bake_running = True
-        scene.gpuxpbd.bake_progress_text = f"Baking {0}/{total_frames} (ESC to cancel)"
+        scene.gpuxpbd.bake_progress_text = tr_iface("Baking {done}/{total} (ESC to cancel)").format(
+            done=0,
+            total=total_frames,
+        )
 
         wm = context.window_manager
         wm.progress_begin(0, total_frames)
@@ -196,19 +221,24 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
             try:
                 while self._f_curr <= self._f_end:
                     if not self._session.are_objects_valid(scene):
-                        raise RuntimeError("Participating scene object was removed or invalidated during bake")
+                        raise RuntimeError(
+                            tr_rpt("Participating scene object was removed or invalidated during bake")
+                        )
                     self._session.step_bake_frame(context, self._f_curr)
                     self._f_curr += 1
                     if time.perf_counter() >= slice_deadline:
                         break
             except Exception as exc:
                 self._abort_modal(context)
-                self.report({"ERROR"}, f"GPU XPBD Bake failed: {exc}")
+                self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
                 return {"CANCELLED"}
 
             done = self._f_curr - f_start
             context.window_manager.progress_update(done)
-            scene.gpuxpbd.bake_progress_text = f"Baking {done}/{total_frames} (ESC to cancel)"
+            scene.gpuxpbd.bake_progress_text = tr_iface("Baking {done}/{total} (ESC to cancel)").format(
+                done=done,
+                total=total_frames,
+            )
             if getattr(context, "screen", None) is not None:
                 for area in context.screen.areas:
                     if area.type == "VIEW_3D":
@@ -256,7 +286,7 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
                     self._session.close()
                     if scene_ok:
                         scene.frame_set(self._orig_frame)
-                    self.report({"INFO"}, "GPU XPBD Bake cancelled before frame 1")
+                    self.report({"INFO"}, tr_rpt("GPU XPBD Bake cancelled before frame 1"))
             finally:
                 self._session.close()
                 self._session = None
@@ -315,7 +345,7 @@ class GPUXPBD_OT_free_bake(bpy.types.Operator):
         remove_mesh_cache_modifier(obj, delete_file=True)
         obj.gpuxpbd.stat_baked_frames = 0
         context.view_layer.update()
-        self.report({"INFO"}, f"Cleared GPU cloth cache on '{obj.name}'")
+        self.report({"INFO"}, tr_rpt("Cleared GPU cloth cache on '{name}'").format(name=obj.name))
         return {"FINISHED"}
 
 
@@ -381,7 +411,7 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                     notes.append(coll_rep.summary)
                 if self._session.num_garments > 1:
                     others = [o.name for o in self._session.garment_objs if o != g]
-                    notes.append(f"Co-simulated with {', '.join(others)}")
+                    notes.append(tr_iface("Co-simulated with {names}").format(names=", ".join(others)))
 
                 gcfg.stat_sim_verts = st.num_sim_verts if self._session.num_garments == 1 else (r1 - r0)
                 gcfg.stat_constraints = (
@@ -399,7 +429,7 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
 
         except Exception as exc:
             self._cleanup(context, restore_drape=True)
-            self.report({"ERROR"}, f"Could not start Live GPU Sim: {exc}")
+            self.report({"ERROR"}, tr_rpt("Could not start Live GPU Sim: {err}").format(err=exc))
             return {"CANCELLED"}
 
         scene.gpuxpbd.live_running = True
@@ -443,7 +473,7 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                     g.gpuxpbd.stat_last_ms = step_ms
             except Exception as exc:
                 self._cleanup(context, restore_drape=False)
-                self.report({"ERROR"}, f"Live GPU Drape stopped: {exc}")
+                self.report({"ERROR"}, tr_rpt("Live GPU Drape stopped: {err}").format(err=exc))
                 return {"CANCELLED"}
 
             if getattr(context, "screen", None) is not None:
@@ -551,7 +581,7 @@ class GPUXPBD_OT_save_drape_shapekey(bpy.types.Operator):
             ev = ev_ob.to_mesh()
             try:
                 if len(ev.vertices) != len(ob.data.vertices):
-                    self.report({"ERROR"}, "Evaluated vertex count differs from base mesh")
+                    self.report({"ERROR"}, tr_rpt("Evaluated vertex count differs from base mesh"))
                     return {"CANCELLED"}
                 coords = np.empty(len(ev.vertices) * 3, dtype=np.float32)
                 ev.vertices.foreach_get("co", coords)
@@ -572,21 +602,27 @@ class GPUXPBD_OT_save_drape_shapekey(bpy.types.Operator):
         sk.data.foreach_set("co", coords)
         sk.value = 1.0
         ob.data.update()
-        self.report({"INFO"}, f"Saved shape key '{sk.name}'")
+        self.report({"INFO"}, tr_rpt("Saved shape key '{name}'").format(name=sk.name))
         return {"FINISHED"}
 
 
 class GPUXPBD_OT_benchmark_gpu(bpy.types.Operator):
     bl_idname = "gpuxpbd.benchmark_gpu"
     bl_label = "Check GPU & Run 10k-Vert Benchmark"
-    bl_description = "Verify selected GPU backend (CUDA / Vulkan) and benchmark 10,201-vertex cloth (16 substeps x 3 GS iters + self-collision)"
+    bl_description = "Verify selected GPU backend (CUDA / Metal / Vulkan) and benchmark 10,201-vertex cloth (16 substeps x 3 GS iters + self-collision)"
 
     def execute(self, context):
         backend_pref = context.scene.gpuxpbd.compute_backend
         info = query_gpu_device(backend_pref)
         if not info.available:
-            context.scene.gpuxpbd.gpu_summary = f"Unavailable: {info.error}"
-            self.report({"ERROR"}, f"GPU backend ({backend_pref}) unavailable: {info.error}")
+            context.scene.gpuxpbd.gpu_summary = tr_iface("Unavailable: {err}").format(err=info.error)
+            self.report(
+                {"ERROR"},
+                tr_rpt("GPU backend ({backend}) unavailable: {err}").format(
+                    backend=backend_pref,
+                    err=info.error,
+                ),
+            )
             return {"CANCELLED"}
 
         n = 101
@@ -656,14 +692,52 @@ class GPUXPBD_OT_benchmark_gpu(bpy.types.Operator):
         if info.backend == "VULKAN":
             arch_tag = f"Vulkan {info.major}.{info.minor} SPIR-V"
         elif info.backend == "METAL":
-            arch_tag = "Metal MSL"
+            arch_tag = f"Metal {info.major}.{info.minor} MSL"
         else:
             cubin_tag = "SASS" if st.using_native_cubin == 1 else "PTX-JIT"
             arch_tag = f"SM {info.major}.{info.minor} {cubin_tag}"
-        summary = (
-            f"{info.name} ({arch_tag}) | "
-            f"10k cloth: {avg_ms:.2f} ms/frame ({fps_eq:.0f} FPS)"
+        summary = tr_iface("{name} ({arch}) | 10k cloth: {ms:.2f} ms/frame ({fps:.0f} FPS)").format(
+            name=info.name,
+            arch=arch_tag,
+            ms=avg_ms,
+            fps=fps_eq,
         )
         context.scene.gpuxpbd.gpu_summary = summary
         self.report({"INFO"}, summary)
+        return {"FINISHED"}
+
+
+class GPUXPBD_OT_set_language(bpy.types.Operator):
+    bl_idname = "gpuxpbd.set_language"
+    bl_label = "Select UI Language"
+    bl_description = "Switch GPU XPBD Cloth interface language"
+
+    language: StringProperty(
+        name="Language",
+        default="AUTO",
+    )
+
+    def execute(self, context):
+        set_ui_language(self.language)
+        if getattr(context, "screen", None) is not None:
+            for area in context.screen.areas:
+                area.tag_redraw()
+        return {"FINISHED"}
+
+
+class GPUXPBD_OT_sync_blender_language(bpy.types.Operator):
+    bl_idname = "gpuxpbd.sync_blender_language"
+    bl_label = "Apply to Blender Global Language"
+    bl_description = "Apply the selected language to Blender's global Interface & Tooltip translation settings"
+
+    def execute(self, context):
+        loc = effective_locale()
+        view = context.preferences.view
+        view.language = loc
+        if loc != "en_US":
+            view.use_translate_interface = True
+            view.use_translate_tooltips = True
+        if getattr(context, "screen", None) is not None:
+            for area in context.screen.areas:
+                area.tag_redraw()
         return {"FINISHED"}

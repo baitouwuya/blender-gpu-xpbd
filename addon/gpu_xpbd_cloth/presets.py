@@ -9,7 +9,7 @@ from typing import Dict, Any
 
 FABRIC_PRESETS: Dict[str, Dict[str, Any]] = {
     "SILK": {
-        "label": "Silk / Chiffon (丝绸轻纱)",
+        "label": "Silk / Chiffon",
         "description": "Ultra-light flowing silk, hanfu wide sleeves, ribbons, and sheer scarves",
         "fabric_density": 0.07,
         "stretch_compliance": 1e-6,
@@ -24,7 +24,7 @@ FABRIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "air_lift": 0.22,
     },
     "COTTON": {
-        "label": "Cotton T-Shirt (日常棉质)",
+        "label": "Cotton T-Shirt",
         "description": "Balanced everyday shirts, dresses, trousers, and casual garments",
         "fabric_density": 0.18,
         "stretch_compliance": 5e-6,
@@ -39,7 +39,7 @@ FABRIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "air_lift": 0.10,
     },
     "PLEATED_UNIFORM": {
-        "label": "Pleated Skirt / Wool (百褶裙/制服呢)",
+        "label": "Pleated Skirt / Wool",
         "description": "Crisp 3D pleat angle memory and anti-stretch hem stability for idol/JK skirts",
         "fabric_density": 0.24,
         "stretch_compliance": 5e-7,
@@ -54,7 +54,7 @@ FABRIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "air_lift": 0.08,
     },
     "DENIM_COAT": {
-        "label": "Denim / Techwear Coat (牛仔/厚外套)",
+        "label": "Denim / Techwear Coat",
         "description": "Heavyweight structured jackets, denim jeans, and techwear coats",
         "fabric_density": 0.42,
         "stretch_compliance": 1e-7,
@@ -69,7 +69,7 @@ FABRIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "air_lift": 0.05,
     },
     "KNIT_STRETCH": {
-        "label": "Elastic Knitwear (弹力针织)",
+        "label": "Elastic Knitwear",
         "description": "Form-fitting sweaters, sportswear, and gently shrinking stretch fabrics",
         "fabric_density": 0.20,
         "stretch_compliance": 8e-5,
@@ -84,7 +84,7 @@ FABRIC_PRESETS: Dict[str, Dict[str, Any]] = {
         "air_lift": 0.06,
     },
     "LEATHER": {
-        "label": "Leather / Heavy Cape (皮革/重披风)",
+        "label": "Leather / Heavy Cape",
         "description": "High bending stiffness leather armor skirts, belts, and heavy cloaks",
         "fabric_density": 0.55,
         "stretch_compliance": 5e-8,

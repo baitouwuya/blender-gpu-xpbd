@@ -107,6 +107,55 @@ def locate_nvrtc_dll() -> Path | None:
     return None
 
 
+def _vulkan_sdk_roots() -> list[Path]:
+    roots: list[Path] = []
+    vk_sdk = os.environ.get("VULKAN_SDK")
+    if vk_sdk:
+        roots.append(Path(vk_sdk))
+    if sys.platform == "darwin":
+        sdk_home = Path.home() / "VulkanSDK"
+        if sdk_home.is_dir():
+            roots.extend(sorted(sdk_home.glob("*/macOS"), reverse=True))
+    return roots
+
+
+def locate_moltenvk_dylib() -> Path | None:
+    if sys.platform != "darwin":
+        return None
+    candidates: list[Path] = []
+    for sdk_root in _vulkan_sdk_roots():
+        candidates.append(sdk_root / "lib" / "libMoltenVK.dylib")
+    candidates.extend([
+        Path("/opt/homebrew/lib/libMoltenVK.dylib"),
+        Path("/usr/local/lib/libMoltenVK.dylib"),
+    ])
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def locate_spirv_cross_lib() -> Path | None:
+    candidates: list[Path] = []
+    env_override = os.environ.get("GPUXPBD_SPIRV_CROSS_LIB")
+    if env_override:
+        candidates.append(Path(env_override))
+    for vk_root in _vulkan_sdk_roots():
+        candidates.extend([
+            vk_root / "Bin" / "spirv-cross-c-shared.dll",
+            vk_root / "lib" / "libspirv-cross-c-shared.dylib",
+            vk_root / "lib" / "libspirv-cross-c-shared.so",
+        ])
+    candidates.extend([
+        Path("/opt/homebrew/lib/libspirv-cross-c-shared.dylib"),
+        Path("/usr/local/lib/libspirv-cross-c-shared.dylib"),
+    ])
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
 def locate_shaderc_dll() -> Path | None:
     candidates: list[Path] = []
     env_override = os.environ.get("GPUXPBD_SHADERC_LIB")
@@ -120,9 +169,7 @@ def locate_shaderc_dll() -> Path | None:
         candidates.append(parent / "lib" / "libshaderc_shared.dylib")
         candidates.append(parent / "lib" / "libshaderc_shared.so")
 
-    vk_sdk = os.environ.get("VULKAN_SDK")
-    if vk_sdk:
-        vk_root = Path(vk_sdk)
+    for vk_root in _vulkan_sdk_roots():
         candidates.extend([
             vk_root / "Bin" / "shaderc_shared.dll",
             vk_root / "lib" / "libshaderc_shared.dylib",
@@ -285,6 +332,15 @@ def compile_vulkan_spirv_all() -> dict[str, bytes]:
         return results
 
     glslc_exe = shutil.which("glslc")
+    if not glslc_exe:
+        for vk_root in _vulkan_sdk_roots():
+            for rel_glslc in ("Bin/glslc.exe", "bin/glslc"):
+                cand_glslc = vk_root / rel_glslc
+                if cand_glslc.is_file():
+                    glslc_exe = str(cand_glslc)
+                    break
+            if glslc_exe:
+                break
     if glslc_exe:
         with tempfile.TemporaryDirectory() as tmp:
             for short_name, macro in VULKAN_SHADER_KERNELS:
@@ -328,22 +384,195 @@ def format_c_u32_array(name: str, data: bytes) -> str:
     return "\n".join(lines)
 
 
-def build_spirv_header() -> int:
-    spv_map = compile_vulkan_spirv_all()
+def format_c_string_literal(name: str, text: str) -> str:
+    lines = [f"static const char {name}[] ="]
+    for raw_line in text.splitlines(keepends=True):
+        escaped = (
+            raw_line.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "")
+            .replace("\n", "\\n")
+        )
+        lines.append(f'    "{escaped}"')
+    lines[-1] += ";"
+    return "\n".join(lines)
+
+
+def compile_metal_msl_from_spirv(spv_map: dict[str, bytes]) -> dict[str, str] | None:
+    spvc_path = locate_spirv_cross_lib()
+    if spvc_path is None:
+        return None
+
+    lib = ctypes.CDLL(str(spvc_path))
+
+    class SpvcMslResourceBinding2(ctypes.Structure):
+        _fields_ = [
+            ("stage", ctypes.c_uint),
+            ("desc_set", ctypes.c_uint),
+            ("binding", ctypes.c_uint),
+            ("count", ctypes.c_uint),
+            ("msl_buffer", ctypes.c_uint),
+            ("msl_texture", ctypes.c_uint),
+            ("msl_sampler", ctypes.c_uint),
+        ]
+
+    lib.spvc_context_create.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.spvc_context_create.restype = ctypes.c_int
+    lib.spvc_context_destroy.argtypes = [ctypes.c_void_p]
+    lib.spvc_context_get_last_error_string.argtypes = [ctypes.c_void_p]
+    lib.spvc_context_get_last_error_string.restype = ctypes.c_char_p
+    lib.spvc_context_parse_spirv.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.spvc_context_parse_spirv.restype = ctypes.c_int
+    lib.spvc_context_create_compiler.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.spvc_context_create_compiler.restype = ctypes.c_int
+    lib.spvc_compiler_create_compiler_options.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.spvc_compiler_create_compiler_options.restype = ctypes.c_int
+    lib.spvc_compiler_options_set_uint.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
+    lib.spvc_compiler_options_set_uint.restype = ctypes.c_int
+    lib.spvc_compiler_install_compiler_options.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.spvc_compiler_install_compiler_options.restype = ctypes.c_int
+    lib.spvc_msl_resource_binding_init_2.argtypes = [ctypes.POINTER(SpvcMslResourceBinding2)]
+    lib.spvc_compiler_msl_add_resource_binding_2.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(SpvcMslResourceBinding2),
+    ]
+    lib.spvc_compiler_msl_add_resource_binding_2.restype = ctypes.c_int
+    lib.spvc_compiler_compile.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]
+    lib.spvc_compiler_compile.restype = ctypes.c_int
+    lib.spvc_compiler_msl_needs_buffer_size_buffer.argtypes = [ctypes.c_void_p]
+    lib.spvc_compiler_msl_needs_buffer_size_buffer.restype = ctypes.c_ubyte
+
+    ctx = ctypes.c_void_p()
+    if lib.spvc_context_create(ctypes.byref(ctx)) != 0:
+        raise RuntimeError("spvc_context_create failed")
+
+    SPVC_BACKEND_MSL = 3
+    SPVC_CAPTURE_TAKE_OWNERSHIP = 1
+    SPVC_STAGE_COMPUTE = 5
+    SPVC_MSL_BIT = 0x8000000
+    SPVC_OPT_MSL_VERSION = 17 | SPVC_MSL_BIT
+    SPVC_OPT_MSL_PLATFORM = 31 | SPVC_MSL_BIT
+    MSL_MACOS = 1
+
+    msl_map: dict[str, str] = {}
+    try:
+        for short_name, _macro in VULKAN_SHADER_KERNELS:
+            blob = spv_map[short_name]
+            words = (ctypes.c_uint32 * (len(blob) // 4)).from_buffer_copy(blob)
+            ir = ctypes.c_void_p()
+            if lib.spvc_context_parse_spirv(ctx, words, len(words), ctypes.byref(ir)) != 0:
+                err = lib.spvc_context_get_last_error_string(ctx)
+                raise RuntimeError(f"SPIR-V parse failed for {short_name}: {err}")
+            comp = ctypes.c_void_p()
+            if lib.spvc_context_create_compiler(ctx, SPVC_BACKEND_MSL, ir, SPVC_CAPTURE_TAKE_OWNERSHIP, ctypes.byref(comp)) != 0:
+                raise RuntimeError(f"spvc_context_create_compiler failed for {short_name}")
+
+            opts = ctypes.c_void_p()
+            lib.spvc_compiler_create_compiler_options(comp, ctypes.byref(opts))
+            lib.spvc_compiler_options_set_uint(opts, SPVC_OPT_MSL_VERSION, 20300)  # Metal 2.3+
+            lib.spvc_compiler_options_set_uint(opts, SPVC_OPT_MSL_PLATFORM, MSL_MACOS)
+            lib.spvc_compiler_install_compiler_options(comp, opts)
+
+            # Map SSBO bindings 0..27 -> [[buffer(0..27)]], Push Constants -> [[buffer(30)]]
+            for b_idx in range(28):
+                rb = SpvcMslResourceBinding2()
+                lib.spvc_msl_resource_binding_init_2(ctypes.byref(rb))
+                rb.stage = SPVC_STAGE_COMPUTE
+                rb.desc_set = 0
+                rb.binding = b_idx
+                rb.count = 1
+                rb.msl_buffer = b_idx
+                lib.spvc_compiler_msl_add_resource_binding_2(comp, ctypes.byref(rb))
+
+            pc_rb = SpvcMslResourceBinding2()
+            lib.spvc_msl_resource_binding_init_2(ctypes.byref(pc_rb))
+            pc_rb.stage = SPVC_STAGE_COMPUTE
+            pc_rb.desc_set = 0xFFFFFFFF  # SPVC_MSL_PUSH_CONSTANT_DESC_SET
+            pc_rb.binding = 0
+            pc_rb.count = 1
+            pc_rb.msl_buffer = 30
+            lib.spvc_compiler_msl_add_resource_binding_2(comp, ctypes.byref(pc_rb))
+
+            out_cstr = ctypes.c_char_p()
+            if lib.spvc_compiler_compile(comp, ctypes.byref(out_cstr)) != 0 or not out_cstr.value:
+                err = lib.spvc_context_get_last_error_string(ctx)
+                raise RuntimeError(f"MSL translation failed for {short_name}: {err}")
+            if lib.spvc_compiler_msl_needs_buffer_size_buffer(comp):
+                raise RuntimeError(f"MSL shader {short_name} unexpectedly requires an auxiliary buffer-size buffer")
+
+            msl_map[short_name] = out_cstr.value.decode("utf-8")
+    finally:
+        lib.spvc_context_destroy(ctx)
+
+    return msl_map
+
+
+def build_spirv_and_msl_headers() -> tuple[int, int]:
+    spirv_hdr = NATIVE_DIR / "embedded_spirv.h"
+    msl_hdr = NATIVE_DIR / "embedded_msl.h"
+    try:
+        spv_map = compile_vulkan_spirv_all()
+    except FileNotFoundError:
+        if spirv_hdr.is_file():
+            print("      [Note] shaderc/glslc not found; reusing existing native/embedded_spirv.h")
+            return 0, 0
+        raise
+
     sections = [
         "#pragma once",
         "// Auto-generated by build.py from native/vk_shaders.glsl - DO NOT EDIT MANUALLY",
         "#include <cstddef>",
         "#include <cstdint>",
     ]
-    total_bytes = 0
+    total_spv_bytes = 0
     for short_name, _macro in VULKAN_SHADER_KERNELS:
         blob = spv_map[short_name]
-        total_bytes += len(blob)
+        total_spv_bytes += len(blob)
         sections.append(format_c_u32_array(f"g_spv_{short_name}", blob))
 
-    (NATIVE_DIR / "embedded_spirv.h").write_text("\n\n".join(sections) + "\n", encoding="utf-8")
-    return total_bytes
+    spirv_hdr.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+
+    msl_map = compile_metal_msl_from_spirv(spv_map)
+    total_msl_bytes = 0
+    if msl_map is not None:
+        msl_sections = [
+            "#pragma once",
+            "// Auto-generated by build.py via SPIRV-Cross (Metal Shading Language 2.3) - DO NOT EDIT MANUALLY",
+        ]
+        for short_name, _macro in VULKAN_SHADER_KERNELS:
+            src = msl_map[short_name]
+            total_msl_bytes += len(src.encode("utf-8"))
+            msl_sections.append(format_c_string_literal(f"g_msl_{short_name}", src))
+
+        clear_msl = (
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct ClearPC { uint count; uint val; };\n"
+            "kernel void main0(device uint* dst [[buffer(0)]], constant ClearPC& pc [[buffer(30)]], "
+            "uint3 gid [[thread_position_in_grid]]) {\n"
+            "    if (gid.x < pc.count) { dst[gid.x] = pc.val; }\n"
+            "}\n"
+        )
+        copy_msl = (
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "struct CopyPC { uint count; };\n"
+            "kernel void main0(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], "
+            "constant CopyPC& pc [[buffer(30)]], uint3 gid [[thread_position_in_grid]]) {\n"
+            "    if (gid.x < pc.count) { dst[gid.x] = src[gid.x]; }\n"
+            "}\n"
+        )
+        msl_sections.append(format_c_string_literal("g_msl_clear_u32", clear_msl))
+        msl_sections.append(format_c_string_literal("g_msl_copy_u32", copy_msl))
+        total_msl_bytes += len(clear_msl) + len(copy_msl)
+        msl_hdr.write_text("\n\n".join(msl_sections) + "\n", encoding="utf-8")
+    elif not msl_hdr.is_file() and sys.platform == "darwin":
+        raise FileNotFoundError("Could not locate SPIRV-Cross library and native/embedded_msl.h does not exist.")
+
+    return total_spv_bytes, total_msl_bytes
 
 
 def build_cuda_header() -> tuple[int, int]:
@@ -351,15 +580,7 @@ def build_cuda_header() -> tuple[int, int]:
     header_path = NATIVE_DIR / "embedded_kernels.h"
     if nvrtc_path is None:
         if sys.platform == "darwin":
-            # macOS builds do not use CUDA; emit minimal stub so non-CUDA builds succeed cleanly
-            header_path.write_text(
-                "#pragma once\n"
-                "constexpr int EMBEDDED_CUBIN_MAJOR = 0;\n"
-                "constexpr int EMBEDDED_CUBIN_MINOR = 0;\n"
-                "alignas(16) static const unsigned char g_embedded_cubin[1] = {0};\n"
-                "alignas(16) static const unsigned char g_embedded_ptx[1] = {0};\n",
-                encoding="utf-8",
-            )
+            # macOS builds omit CUDA via native/cuda_backend.h (#if defined(__APPLE__))
             return 0, 0
         if header_path.is_file():
             print("      [Note] NVRTC not found; reusing existing native/embedded_kernels.h")
@@ -392,9 +613,12 @@ def build_host_library() -> Path:
     if cubin_len > 0:
         print(f"      sm_89 CUBIN: {cubin_len:,} bytes | compute_80 PTX: {ptx_len:,} bytes")
 
-    print(f"[2/4] Compiling {len(VULKAN_SHADER_KERNELS)} Vulkan 1.1 SPIR-V compute shaders ...")
-    spv_total = build_spirv_header()
-    print(f"      SPIR-V bundle: {spv_total:,} bytes ({len(VULKAN_SHADER_KERNELS)} modules -> embedded_spirv.h)")
+    print(f"[2/4] Compiling {len(VULKAN_SHADER_KERNELS)} Vulkan 1.1 SPIR-V & macOS Metal MSL compute shaders ...")
+    spv_total, msl_total = build_spirv_and_msl_headers()
+    if spv_total > 0:
+        print(f"      SPIR-V bundle: {spv_total:,} bytes ({len(VULKAN_SHADER_KERNELS)} modules -> embedded_spirv.h)")
+    if msl_total > 0:
+        print(f"      Metal MSL bundle: {msl_total:,} bytes ({len(VULKAN_SHADER_KERNELS) + 2} kernels -> embedded_msl.h)")
 
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     BUILD_TMP.mkdir(parents=True, exist_ok=True)
@@ -422,17 +646,28 @@ def build_host_library() -> Path:
             raise RuntimeError(f"MSVC compilation failed with exit code {proc.returncode}")
     elif sys.platform == "darwin":
         out_lib = BIN_DIR / "libgpu_xpbd.dylib"
-        print("[3/4] Compiling multi-backend C++20 host dylib via Apple Clang ...")
+        print("[3/4] Compiling multi-backend Objective-C++20 host dylib (Metal + Vulkan) via Apple Clang ...")
         proc = subprocess.run(
             [
-                "clang++", "-std=c++20", "-O3", "-DNDEBUG", "-dynamiclib",
-                "-fvisibility=hidden", f"-I{NATIVE_DIR}", str(cpp_file), "-o", str(out_lib),
+                "clang++", "-x", "objective-c++", "-std=c++20", "-fobjc-arc",
+                "-O3", "-DNDEBUG", "-dynamiclib",
+                "-install_name", "@rpath/libgpu_xpbd.dylib",
+                "-Wl,-rpath,@loader_path",
+                "-fvisibility=hidden", f"-I{NATIVE_DIR}", str(cpp_file),
+                "-framework", "Metal", "-framework", "Foundation",
+                "-o", str(out_lib),
             ],
             capture_output=True,
             text=True,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"Apple Clang compilation failed:\n{proc.stderr}")
+        mvk_src = locate_moltenvk_dylib()
+        if mvk_src is not None:
+            mvk_dst = BIN_DIR / "libMoltenVK.dylib"
+            if not mvk_dst.is_file() or mvk_dst.stat().st_size != mvk_src.stat().st_size:
+                shutil.copy2(mvk_src, mvk_dst)
+            print(f"      Bundled MoltenVK runtime: {mvk_dst} ({mvk_dst.stat().st_size:,} bytes)")
     else:
         out_lib = BIN_DIR / "libgpu_xpbd.so"
         cxx = shutil.which("clang++") or shutil.which("g++") or "c++"
@@ -456,13 +691,21 @@ def package_extension_zip(out_zip: Path) -> Path:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
         out_zip.unlink()
+    foreign_bin_exts = {
+        "win32": {".dylib", ".so"},
+        "darwin": {".dll", ".so"},
+    }.get(sys.platform, {".dll", ".dylib"})
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(ADDON_DIR.rglob("*")):
             if file_path.is_dir():
                 continue
-            if "__pycache__" in file_path.parts or file_path.suffix == ".pyc":
-                continue
             rel = file_path.relative_to(ADDON_DIR)
+            if "__pycache__" in rel.parts or file_path.suffix == ".pyc":
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if rel.parts and rel.parts[0] == "bin" and file_path.suffix.lower() in foreign_bin_exts:
+                continue
             zf.write(file_path, arcname=str(rel).replace("\\", "/"))
     print(f"[4/4] Packaged Blender 5.3 extension zip: {out_zip} ({out_zip.stat().st_size:,} bytes)")
     return out_zip
@@ -470,8 +713,11 @@ def package_extension_zip(out_zip: Path) -> Path:
 
 if __name__ == "__main__":
     if "--compile-spirv-only" in sys.argv:
-        total = build_spirv_header()
-        print(f"Compiled {len(VULKAN_SHADER_KERNELS)} SPIR-V shaders ({total:,} bytes) -> embedded_spirv.h")
+        spv_total, msl_total = build_spirv_and_msl_headers()
+        print(
+            f"Compiled {len(VULKAN_SHADER_KERNELS)} shaders -> "
+            f"SPIR-V ({spv_total:,} B) + MSL ({msl_total:,} B)"
+        )
         sys.exit(0)
 
     build_host_library()

@@ -33,16 +33,21 @@ struct DynLib {
 
     bool is_open() const { return handle != nullptr; }
 
+    bool open(const char* name) {
+        if (handle) return true;
+        if (!name || !name[0]) return false;
+#if defined(_WIN32)
+        handle = LoadLibraryA(name);
+#else
+        handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+#endif
+        return handle != nullptr;
+    }
+
     bool open_any(std::initializer_list<const char*> names) {
         if (handle) return true;
         for (const char* name : names) {
-            if (!name || !name[0]) continue;
-#if defined(_WIN32)
-            handle = LoadLibraryA(name);
-#else
-            handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#endif
-            if (handle) return true;
+            if (open(name)) return true;
         }
         return false;
     }

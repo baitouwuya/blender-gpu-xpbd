@@ -9,7 +9,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#if defined(__APPLE__)
+#include <filesystem>
+#endif
 #include <mutex>
 #include <string>
 #include <vector>
@@ -524,21 +528,67 @@ struct VulkanApiTable {
     int32_t (VKAPI_PTR* vkQueueWaitIdle)(VkQueue) = nullptr;
     int32_t (VKAPI_PTR* vkDeviceWaitIdle)(VkDevice) = nullptr;
 
+    static void dladdr_anchor() {}
+
     bool load_library(std::string& err) {
         if (loaded) return true;
 #if defined(_WIN32)
         bool ok = lib.open_any({"vulkan-1.dll"});
 #elif defined(__APPLE__)
-        // macOS Vulkan Loader & direct MoltenVK dylib search paths (Homebrew / Vulkan SDK / Blender bundle)
-        bool ok = lib.open_any({
-            "libvulkan.1.dylib",
-            "libMoltenVK.dylib",
-            "@rpath/libMoltenVK.dylib",
+        // macOS direct MoltenVK & Vulkan Loader discovery:
+        // 1. Sibling libMoltenVK.dylib bundled alongside libgpu_xpbd.dylib (zero external SDK needed)
+        // 2. VULKAN_SDK / ~/VulkanSDK/<ver>/macOS/lib
+        // 3. Homebrew (/opt/homebrew/lib) & /usr/local/lib
+        std::vector<std::string> candidates;
+        Dl_info dl_info{};
+        if (dladdr(reinterpret_cast<const void*>(&VulkanApiTable::dladdr_anchor), &dl_info) != 0 && dl_info.dli_fname) {
+            std::error_code ec;
+            std::filesystem::path self_dir = std::filesystem::path(dl_info.dli_fname).parent_path();
+            if (!self_dir.empty()) {
+                candidates.push_back((self_dir / "libMoltenVK.dylib").string());
+                candidates.push_back((self_dir / "libvulkan.1.dylib").string());
+            }
+        }
+        candidates.push_back("@loader_path/libMoltenVK.dylib");
+        candidates.push_back("@rpath/libMoltenVK.dylib");
+        if (const char* vk_sdk = std::getenv("VULKAN_SDK"); vk_sdk && vk_sdk[0]) {
+            std::filesystem::path sdk_lib = std::filesystem::path(vk_sdk) / "lib";
+            candidates.push_back((sdk_lib / "libMoltenVK.dylib").string());
+            candidates.push_back((sdk_lib / "libvulkan.1.dylib").string());
+        }
+        if (const char* home = std::getenv("HOME"); home && home[0]) {
+            std::error_code ec;
+            std::filesystem::path sdk_base = std::filesystem::path(home) / "VulkanSDK";
+            if (std::filesystem::is_directory(sdk_base, ec)) {
+                std::vector<std::filesystem::path> vers;
+                for (const auto& entry : std::filesystem::directory_iterator(sdk_base, ec)) {
+                    if (entry.is_directory(ec)) vers.push_back(entry.path());
+                }
+                std::sort(vers.begin(), vers.end(), std::greater<std::filesystem::path>());
+                for (const auto& vdir : vers) {
+                    std::filesystem::path mlib = vdir / "macOS" / "lib";
+                    candidates.push_back((mlib / "libMoltenVK.dylib").string());
+                    candidates.push_back((mlib / "libvulkan.1.dylib").string());
+                }
+            }
+        }
+        for (const char* sys_path : {
             "/opt/homebrew/lib/libMoltenVK.dylib",
             "/opt/homebrew/lib/libvulkan.1.dylib",
             "/usr/local/lib/libMoltenVK.dylib",
-            "/usr/local/lib/libvulkan.1.dylib"
-        });
+            "/usr/local/lib/libvulkan.1.dylib",
+            "libMoltenVK.dylib",
+            "libvulkan.1.dylib",
+        }) {
+            candidates.emplace_back(sys_path);
+        }
+        bool ok = false;
+        for (const std::string& cand : candidates) {
+            if (lib.open(cand.c_str())) {
+                ok = true;
+                break;
+            }
+        }
 #else
         bool ok = lib.open_any({"libvulkan.so.1", "libvulkan.so"});
 #endif

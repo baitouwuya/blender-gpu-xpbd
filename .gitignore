@@ -1,6 +1,8 @@
 # Native build artifacts & intermediates
 build/
 dist/
+.DS_Store
+addon/gpu_xpbd_cloth/bin/libMoltenVK.dylib
 *.obj
 *.exp
 *.lib

@@ -1046,6 +1046,13 @@ public:
         int num_stretch_edges = c.stretch_set.total_count();
 
         auto record_sc_pass = [&](bool rebuild_hash, int inter_only) {
+            cmd_barrier(
+                sim_cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
+                VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+                VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V,
+                VK_ACCESS_TRANSFER_WRITE_BIT_V
+            );
             if (rebuild_hash) {
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sh_counts.handle, 0, sh_counts.alloc_bytes, 0U);
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_xyz.handle, 0, sc_accum_xyz.alloc_bytes, 0U);
@@ -1079,7 +1086,7 @@ public:
             cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_SC, ds_sh_solve_sc, nv, &pc_sc);
 
             if (any_inter_sc && num_stretch_edges > 0) {
-                // Commutative int32 atomicAdd into sc_accum_xyz/cnt allows concurrent overlap with VKK_SH_SOLVE_SC!
+                cmd_compute_barrier(sim_cmd_buf);
                 pc_sc.n_items = num_stretch_edges;
                 cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_EE, ds_sh_solve_ee, num_stretch_edges, &pc_sc);
             }

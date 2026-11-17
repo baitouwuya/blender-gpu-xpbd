@@ -4,7 +4,14 @@
 #pragma once
 
 #include "cuda_driver.h"
+#if defined(__APPLE__)
+constexpr int EMBEDDED_CUBIN_MAJOR = 0;
+constexpr int EMBEDDED_CUBIN_MINOR = 0;
+alignas(16) static const unsigned char g_embedded_cubin[1] = {0};
+alignas(16) static const unsigned char g_embedded_ptx[1] = {0};
+#else
 #include "embedded_kernels.h"
+#endif
 #include "solver_interface.h"
 
 #include <bit>

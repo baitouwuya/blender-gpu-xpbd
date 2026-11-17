@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-GPU XPBD Cloth - High-Performance GPU Garment & Cloth Solver Extension for Blender 5.3 (v1.7.1).
+GPU XPBD Cloth - High-Performance Multi-Backend GPU Garment & Cloth Solver Extension for Blender 5.3+.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from bpy.props import PointerProperty
 
 from .core.binding import shutdown_native_runtime
 from .core.session import close_all_active_sessions
+from .i18n import register_translations, unregister_translations
 from .operators import (
     GPUXPBD_OT_bake_cache,
     GPUXPBD_OT_benchmark_gpu,
@@ -19,12 +20,19 @@ from .operators import (
     GPUXPBD_OT_free_bake,
     GPUXPBD_OT_live_simulate,
     GPUXPBD_OT_save_drape_shapekey,
+    GPUXPBD_OT_set_language,
     GPUXPBD_OT_stop_live_simulate,
+    GPUXPBD_OT_sync_blender_language,
 )
-from .properties import GPUXPBD_ObjectSettings, GPUXPBD_SceneSettings
+from .properties import (
+    GPUXPBD_AddonPreferences,
+    GPUXPBD_ObjectSettings,
+    GPUXPBD_SceneSettings,
+)
 from .ui import (
     GPUXPBD_PT_collisions,
     GPUXPBD_PT_forces,
+    GPUXPBD_PT_language_popover,
     GPUXPBD_PT_main,
     GPUXPBD_PT_material,
     GPUXPBD_PT_pins,
@@ -32,6 +40,7 @@ from .ui import (
 )
 
 CLASSES = (
+    GPUXPBD_AddonPreferences,
     GPUXPBD_ObjectSettings,
     GPUXPBD_SceneSettings,
     GPUXPBD_OT_bake_cache,
@@ -42,6 +51,9 @@ CLASSES = (
     GPUXPBD_OT_clear_live_drape,
     GPUXPBD_OT_save_drape_shapekey,
     GPUXPBD_OT_benchmark_gpu,
+    GPUXPBD_OT_set_language,
+    GPUXPBD_OT_sync_blender_language,
+    GPUXPBD_PT_language_popover,
     GPUXPBD_PT_main,
     GPUXPBD_PT_material,
     GPUXPBD_PT_pins,
@@ -60,6 +72,7 @@ def _on_load_pre(_dummy) -> None:
 def register() -> None:
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    register_translations()
     bpy.types.Object.gpuxpbd = PointerProperty(type=GPUXPBD_ObjectSettings)
     bpy.types.Scene.gpuxpbd = PointerProperty(type=GPUXPBD_SceneSettings)
     if _on_load_pre not in bpy.app.handlers.load_pre:
@@ -74,6 +87,7 @@ def unregister() -> None:
         del bpy.types.Scene.gpuxpbd
     if hasattr(bpy.types.Object, "gpuxpbd"):
         del bpy.types.Object.gpuxpbd
+    unregister_translations()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
     shutdown_native_runtime()
