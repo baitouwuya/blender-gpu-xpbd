@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.2).
+Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.3).
 """
 
 from __future__ import annotations
@@ -62,6 +62,27 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         name="Enabled",
         description="Include this obstacle in scene-wide garment collision",
         default=True,
+    )
+    use_collider_override: BoolProperty(
+        name="Custom Margin & Friction",
+        description="Override contact margin and friction specifically on this obstacle mesh",
+        default=False,
+    )
+    collider_margin: FloatProperty(
+        name="Collider Margin",
+        description="Outer contact clearance margin around this obstacle mesh",
+        default=0.008,
+        min=0.0002,
+        max=0.1,
+        precision=4,
+        subtype="DISTANCE",
+    )
+    collider_friction: FloatProperty(
+        name="Collider Friction",
+        description="Coulomb friction coefficient on this obstacle mesh",
+        default=0.38,
+        min=0.0,
+        max=2.0,
     )
 
     fabric_preset: EnumProperty(
@@ -212,6 +233,42 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         default=2.0,
         min=0.0,
         max=10.0,
+    )
+
+    shrink_group: StringProperty(
+        name="Shrink Group",
+        description="Vertex group scaling rest edge length (weight 0 = base Shrink / Swell, weight 1 = scaled by Shrink Scale)",
+        default="",
+    )
+    invert_shrink: BoolProperty(
+        name="Invert Shrink Group",
+        description="Invert shrink vertex group weights",
+        default=False,
+    )
+    shrink_scale: FloatProperty(
+        name="Shrink Scale",
+        description="Rest edge length multiplier at weight = 1.0 (< 1 = elastic cuffs/gathering/ruffles, > 1 = flared ruffle hem)",
+        default=0.75,
+        min=0.1,
+        max=2.5,
+    )
+
+    mass_group: StringProperty(
+        name="Mass Group",
+        description="Vertex group scaling vertex mass density (weight 0 = base Area Density, weight 1 = scaled by Mass Scale)",
+        default="",
+    )
+    invert_mass: BoolProperty(
+        name="Invert Mass Group",
+        description="Invert mass vertex group weights",
+        default=False,
+    )
+    mass_scale: FloatProperty(
+        name="Mass Scale",
+        description="Mass multiplier at weight = 1.0 (> 1 = weighted hem/beaded trim, < 1 = sheer lightweight border)",
+        default=2.0,
+        min=0.05,
+        max=20.0,
     )
 
     # Material & Garment Shaping
@@ -392,6 +449,50 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         min=0.0,
         max=20.0,
     )
+    constraint_damping: FloatProperty(
+        name="Constraint Damping",
+        description="XPBD constraint-space Rayleigh damping (damps internal elastic & fold oscillations without slowing rigid free-fall)",
+        default=0.0,
+        min=0.0,
+        soft_max=2.0,
+        max=10.0,
+    )
+    enable_pressure: BoolProperty(
+        name="Pressure & Volume",
+        description="Enable surface overpressure inflation and exact closed-mesh XPBD volume preservation",
+        default=False,
+    )
+    pressure: FloatProperty(
+        name="Pressure Strength",
+        description="Uniform internal surface pressure along triangle normals in Pascals (works on both open sails/parachutes and closed puffers/pillows)",
+        default=0.0,
+        min=-500.0,
+        soft_min=-100.0,
+        soft_max=100.0,
+        max=500.0,
+    )
+    volume_scale: FloatProperty(
+        name="Target Volume Scale",
+        description="Target enclosed volume multiplier relative to rest volume on closed meshes (1.0 = preserve rest volume, > 1.0 = inflate)",
+        default=1.0,
+        min=0.1,
+        soft_max=10.0,
+        max=50.0,
+    )
+    volume_compliance: FloatProperty(
+        name="Volume Compliance",
+        description="Scale-invariant XPBD inverse stiffness of closed-mesh volume constraint (0 = incompressible, higher = compressible)",
+        default=1e-4,
+        min=0.0,
+        soft_max=1.0,
+        max=100.0,
+        precision=6,
+    )
+    effector_collection: PointerProperty(
+        name="Effector Collection",
+        description="Optional collection containing Blender Force Field objects (Wind, Force, Vortex, Turbulence, Harmonic)",
+        type=bpy.types.Collection,
+    )
     max_speed: FloatProperty(
         name="Max Speed Clamp",
         description="Safety velocity cap (m/s) to prevent blowups during sudden character teleports",
@@ -510,6 +611,11 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         p.enable_ground = 1 if self.enable_ground else 0
         p.ground_z = self.ground_z
         p.ground_friction = self.ground_friction
+        p.constraint_damping = self.constraint_damping
+        p.enable_pressure = 1 if self.enable_pressure else 0
+        p.pressure = self.pressure
+        p.volume_scale = self.volume_scale
+        p.volume_compliance = self.volume_compliance
         return p
 
     def to_garment_config(self, sew_scale_override: float | None = None) -> GpuXpbdGarmentConfig:
@@ -544,6 +650,11 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         gc.enable_ground = 1 if self.enable_ground else 0
         gc.ground_z = self.ground_z
         gc.ground_friction = self.ground_friction
+        gc.constraint_damping = self.constraint_damping
+        gc.enable_pressure = 1 if self.enable_pressure else 0
+        gc.pressure = self.pressure
+        gc.volume_scale = self.volume_scale
+        gc.volume_compliance = self.volume_compliance
         return gc
 
 

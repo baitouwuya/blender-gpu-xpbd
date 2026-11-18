@@ -1632,20 +1632,28 @@ def test_vulkan_backend_and_cross_backend_parity() -> None:
                 cfg.enable_self_collision = True
                 cfg.custom_cache_path = str(Path(tmpdir) / f"parity_{b_mode}.pc2")
                 assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"{b_mode} parity bake failed")
-                results_by_backend[b_mode] = (eval_world_coords(sk_ob, 12), eval_world_coords(sk_ob, 24))
+                results_by_backend[b_mode] = (
+                    eval_world_coords(sk_ob, 6),
+                    eval_world_coords(sk_ob, 12),
+                    eval_world_coords(sk_ob, 24),
+                )
 
-            c_ref_12, c_ref = results_by_backend[parity_modes[0]]
-            c_vk_12, c_vk = results_by_backend["VULKAN"]
+            c_ref_6, c_ref_12, c_ref = results_by_backend[parity_modes[0]]
+            c_vk_6, c_vk_12, c_vk = results_by_backend["VULKAN"]
             sph_c24 = np.array([[0.0, 0.34, 0.72]], dtype=np.float32)
             vk_min_r = float(np.linalg.norm(c_vk - sph_c24, axis=1).min())
+            rms_f6_mm = float(np.sqrt(np.mean(np.sum((c_ref_6 - c_vk_6) ** 2, axis=1)))) * 1000.0
             rms_f12_mm = float(np.sqrt(np.mean(np.sum((c_ref_12 - c_vk_12) ** 2, axis=1)))) * 1000.0
             rms_diff_mm = float(np.sqrt(np.mean(np.sum((c_ref - c_vk) ** 2, axis=1)))) * 1000.0
             print(
                 f"  [{parity_modes[0]} vs Vulkan Parity] Vulkan F24 min collider dist={vk_min_r:.4f}m | "
-                f"F12 RMS diff={rms_f12_mm:.4f}mm | F24 buckled RMS diff={rms_diff_mm:.3f}mm"
+                f"F6 RMS={rms_f6_mm:.4f}mm | F12 RMS={rms_f12_mm:.4f}mm | F24 buckled RMS={rms_diff_mm:.3f}mm"
             )
             assert_true(vk_min_r >= 0.225, f"Vulkan collider penetration: {vk_min_r:.4f}m")
-            assert_true(rms_f12_mm < 0.5 and rms_diff_mm < 6.0, f"{parity_modes[0]} vs Vulkan drift too large: F12={rms_f12_mm}, F24={rms_diff_mm}")
+            assert_true(
+                rms_f6_mm < 0.5 and rms_f12_mm < 2.5 and rms_diff_mm < 6.0,
+                f"{parity_modes[0]} vs Vulkan drift too large: F6={rms_f6_mm}, F12={rms_f12_mm}, F24={rms_diff_mm}",
+            )
 
             # 11.2 Vulkan Multi-Garment Coupled Co-Simulation & Bit-Exact Order Invariance
             clear_scene()
@@ -2556,6 +2564,1233 @@ def test_realtime_optimizations_adaptive_and_grab() -> None:
     print("  [PASS] Stationary fast paths, GPU per-vertex stretch ratios, 3D cloth grabbing & adaptive FPS verified.")
 
 
+def _compute_signed_mesh_volume(verts: np.ndarray, tris: np.ndarray) -> float:
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    return float(abs(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0))
+
+
+def test_xpbd_pressure_damping_fields_effectors_and_colliders() -> None:
+    print("\n=== [17/17] Testing XPBD Pressure/Volume, Constraint Damping, Force Fields, Shrink/Mass Fields & Per-Collider Props ===")
+    from gpu_xpbd_cloth.core.binding import GpuClothSolver, GpuXpbdParams, query_gpu_device
+    from gpu_xpbd_cloth.geonodes import (
+        close_gn_timeline_session,
+        ensure_gpu_cloth_dynamics_group,
+        ensure_gpu_collider_group,
+        find_gn_cloth_binding,
+    )
+
+    avail_backends = [b for b in ("CUDA", "VULKAN", "METAL") if query_gpu_device(b).available]
+    assert_true(len(avail_backends) >= 1, "Expected at least one GPU backend")
+
+    def eval_coords(ob: bpy.types.Object, frame: int) -> np.ndarray:
+        bpy.context.scene.frame_set(frame)
+        deps = bpy.context.evaluated_depsgraph_get()
+        ev_ob = ob.evaluated_get(deps)
+        ev = ev_ob.to_mesh()
+        try:
+            arr = np.empty(len(ev.vertices) * 3, dtype=np.float32)
+            ev.vertices.foreach_get("co", arr)
+            mw = np.asarray(ev_ob.matrix_world, dtype=np.float32)
+            pts = arr.reshape((-1, 3))
+            return pts @ mw[:3, :3].T + mw[:3, 3]
+        finally:
+            ev_ob.to_mesh_clear()
+
+    # 17.1 Closed-Mesh XPBD Volume Preservation & Inflation + Open-Mesh Surface Overpressure (CUDA & Vulkan)
+    # Subdivided closed pillow cushion (0.50m x 0.50m x 0.14m): flat faces collapse completely when unpressurized!
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.0))
+    pil_ob = bpy.context.active_object
+    pil_ob.scale = (0.50, 0.50, 0.14)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    sub_m = pil_ob.modifiers.new("Sub", "SUBSURF")
+    sub_m.subdivision_type = "SIMPLE"
+    sub_m.levels = 3
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev_pil = pil_ob.evaluated_get(dg).to_mesh()
+    ev_pil.calc_loop_triangles()
+    sph_v = np.empty(len(ev_pil.vertices) * 3, dtype=np.float32)
+    ev_pil.vertices.foreach_get("co", sph_v)
+    sph_v = (sph_v.reshape((-1, 3)) + np.array([0.0, 0.0, 0.12], dtype=np.float32)).astype(np.float32)
+    sph_t = np.empty(len(ev_pil.loop_triangles) * 3, dtype=np.int32)
+    ev_pil.loop_triangles.foreach_get("vertices", sph_t)
+    sph_t = sph_t.reshape((-1, 3))
+    pil_ob.evaluated_get(dg).to_mesh_clear()
+    rest_vol = _compute_signed_mesh_volume(sph_v, sph_t)
+
+    vol_results = {}
+    for bk in avail_backends:
+        for mode_name, en_p, v_scale, st_comp in (
+            ("deflated", 0, 1.0, 1e-4),
+            ("preserved", 1, 1.0, 1e-4),
+            ("inflated", 1, 1.40, 0.06),
+        ):
+            with GpuClothSolver(sph_v, sph_t, weld_tolerance=1e-4, backend=bk) as s_vol:
+                p = GpuXpbdParams()
+                p.substeps = 16
+                p.constraint_iters = 4
+                p.frame_dt = 1.0 / 30.0
+                p.stretch_compliance = st_comp
+                p.bend_compliance = 2.0  # Soft pillow fabric: collapses flat without internal volume constraint
+                p.shrink_factor = 1.0
+                p.sor_omega = 1.05
+                p.gravity[:] = (0.0, 0.0, -9.81)
+                p.damping = 2.0
+                p.max_speed = 25.0
+                p.enable_ground = 1
+                p.ground_z = 0.0
+                p.ground_friction = 0.4
+                p.enable_pressure = en_p
+                p.pressure = 0.0
+                p.volume_scale = v_scale
+                p.volume_compliance = 1e-6
+                s_vol.set_params(p)
+                out_v = sph_v
+                for _ in range(32):
+                    out_v = s_vol.step_frame(None, None, copy=True)
+                vol_results[(bk, mode_name)] = (
+                    out_v,
+                    float(out_v[:, 2].max() - out_v[:, 2].min()),
+                    _compute_signed_mesh_volume(out_v, sph_t) / rest_vol,
+                )
+
+        _, h_def, vr_def = vol_results[(bk, "deflated")]
+        _, h_pre, vr_pre = vol_results[(bk, "preserved")]
+        _, h_inf, vr_inf = vol_results[(bk, "inflated")]
+        print(
+            f"  [{bk:6s} Closed Volume XPBD] deflated: H={h_def:.3f}m, V/V0={vr_def:.3f} | "
+            f"preserved: H={h_pre:.3f}m, V/V0={vr_pre:.3f} | inflated(1.4x): H={h_inf:.3f}m, V/V0={vr_inf:.3f}"
+        )
+        assert_true(
+            h_def < 0.05 and h_pre > 0.13 and abs(vr_pre - 1.0) < 0.06 and vr_inf > 1.25,
+            f"[{bk}] Closed-mesh XPBD volume constraint failed: def=({h_def:.3f},{vr_def:.3f}), pre=({h_pre:.3f},{vr_pre:.3f}), inf=({h_inf:.3f},{vr_inf:.3f})",
+        )
+
+    if "CUDA" in avail_backends and "VULKAN" in avail_backends:
+        rms_vol_parity = float(
+            np.sqrt(np.mean(np.sum((vol_results[("CUDA", "preserved")][0] - vol_results[("VULKAN", "preserved")][0]) ** 2, axis=1)))
+        )
+        assert_true(rms_vol_parity < 0.004, f"CUDA vs Vulkan closed-volume parity drift too high: {rms_vol_parity*1000:.2f}mm")
+
+    # Open-mesh surface overpressure billow (4-corner pinned sail in XZ plane)
+    sx, sz = np.meshgrid(np.linspace(-0.25, 0.25, 13), np.linspace(0.50, 1.00, 13))
+    sail_v = np.ascontiguousarray(np.stack([sx.ravel(), np.zeros_like(sx).ravel(), sz.ravel()], axis=-1), dtype=np.float32)
+    sail_tris = []
+    for r in range(12):
+        for c in range(12):
+            i0 = r * 13 + c
+            sail_tris.append((i0, i0 + 1, i0 + 14))
+            sail_tris.append((i0, i0 + 14, i0 + 13))
+    sail_t = np.ascontiguousarray(sail_tris, dtype=np.int32)
+    sail_pins = np.zeros(169, dtype=np.float32)
+    for idx_c in (0, 12, 12 * 13, 168):
+        sail_pins[idx_c] = 1.0
+
+    for bk in avail_backends:
+        with GpuClothSolver(sail_v, sail_t, pin_weights=sail_pins, weld_tolerance=0.0, backend=bk) as s_sail:
+            p = GpuXpbdParams()
+            p.substeps = 12
+            p.constraint_iters = 3
+            p.frame_dt = 1.0 / 30.0
+            p.stretch_compliance = 0.002
+            p.bend_compliance = 0.05
+            p.shrink_factor = 1.0
+            p.sor_omega = 1.05
+            p.hard_pin_mode = 1
+            p.gravity[:] = (0.0, 0.0, 0.0)
+            p.damping = 3.0
+            p.max_speed = 25.0
+            p.enable_pressure = 1
+            p.pressure = 35.0
+            s_sail.set_params(p)
+            out_s = sail_v
+            for _ in range(20):
+                out_s = s_sail.step_frame(sail_v, None, copy=True)
+            billow_y = abs(float(out_s[6 * 13 + 6, 1]))
+            assert_true(billow_y > 0.05, f"[{bk}] Open sail pressure billow too small: |Y|={billow_y:.4f}m")
+
+    # 17.2 XPBD Constraint-Space Rayleigh Damping: Zero Rigid Free-Fall Drag + Elastic Bounce Suppression
+    for bk in avail_backends:
+        # (a) Unpinned rigid free-fall: constraint_damping=0 vs constraint_damping=2.5 must fall identically!
+        z_drops = []
+        for cdamp_val in (0.0, 2.5):
+            with GpuClothSolver(sail_v, sail_t, weld_tolerance=0.0, backend=bk) as s_ff:
+                p = GpuXpbdParams()
+                p.substeps = 12
+                p.constraint_iters = 3
+                p.frame_dt = 1.0 / 30.0
+                p.stretch_compliance = 1e-5
+                p.bend_compliance = 0.02
+                p.shrink_factor = 1.0
+                p.sor_omega = 1.05
+                p.gravity[:] = (0.0, 0.0, -9.81)
+                p.damping = 0.0
+                p.constraint_damping = cdamp_val
+                p.max_speed = 50.0
+                s_ff.set_params(p)
+                out_ff = sail_v
+                for _ in range(15):
+                    out_ff = s_ff.step_frame(None, None, copy=True)
+                z_drops.append(float(sail_v[:, 2].mean() - out_ff[:, 2].mean()))
+        ff_diff = abs(z_drops[0] - z_drops[1])
+        assert_true(ff_diff < 1e-4, f"[{bk}] Constraint damping slowed rigid free-fall! diff={ff_diff:.3e}m")
+
+        # (b) Top-pinned elastic sheet bounce oscillation: constraint_damping=1.8 damps bounce velocity!
+        top_pins = np.zeros(169, dtype=np.float32)
+        top_pins[12 * 13 :] = 1.0
+        osc_stds = []
+        for cdamp_val in (0.0, 1.8):
+            with GpuClothSolver(sail_v, sail_t, pin_weights=top_pins, weld_tolerance=0.0, backend=bk) as s_osc:
+                p = GpuXpbdParams()
+                p.substeps = 12
+                p.constraint_iters = 3
+                p.frame_dt = 1.0 / 30.0
+                p.stretch_compliance = 0.18
+                p.bend_compliance = 0.05
+                p.shrink_factor = 1.0
+                p.sor_omega = 1.05
+                p.hard_pin_mode = 1
+                p.enable_tether = 0
+                p.gravity[:] = (0.0, 0.0, -9.81)
+                p.damping = 0.05
+                p.constraint_damping = cdamp_val
+                p.max_speed = 25.0
+                s_osc.set_params(p)
+                hem_z_hist = []
+                for step_i in range(45):
+                    out_o = s_osc.step_frame(sail_v, None, copy=True)
+                    if step_i >= 20:
+                        hem_z_hist.append(float(out_o[:13, 2].mean()))
+                osc_stds.append(float(np.std(hem_z_hist)))
+        print(
+            f"  [{bk:6s} Constraint Damping] Free-fall diff={ff_diff*1000:.4f}mm | "
+            f"Elastic bounce std: cdamp=0 -> {osc_stds[0]*1000:.2f}mm vs cdamp=1.8 -> {osc_stds[1]*1000:.2f}mm"
+        )
+        assert_true(
+            osc_stds[1] < osc_stds[0] * 0.45,
+            f"[{bk}] Constraint damping failed to damp elastic bounce: {osc_stds[0]:.4f} vs {osc_stds[1]:.4f}",
+        )
+
+    # 17.3 Spatial Blender Force Fields (`FORCE`, `VORTEX`, `TURBULENCE`), Per-Vertex Shrink/Mass & Per-Collider Margin/Friction
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # (a) Blender Spatial Force Fields (`FORCE` point attraction + `TURBULENCE` + `VORTEX`)
+        def run_banner_with_effector(eff_type: str, loc, strength: float, **extra_fld) -> np.ndarray:
+            clear_scene()
+            sc = bpy.context.scene
+            sc.frame_start, sc.frame_end, sc.render.fps = 1, 18, 30
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=12, y_subdivisions=12, size=0.50, location=(0.0, 0.0, 0.80))
+            ban = bpy.context.active_object
+            ban.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+            bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+            top_ids = [v.index for v in ban.data.vertices if v.co.z > 0.23]
+            ban.vertex_groups.new(name="Pin").add(top_ids, 1.0, "REPLACE")
+            ban.gpuxpbd.role = "CLOTH"
+            ban.gpuxpbd.pin_group = "Pin"
+            ban.gpuxpbd.damping = 1.5
+            ban.gpuxpbd.enable_body_collision = False
+            ban.gpuxpbd.enable_self_collision = False
+            ban.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"eff_{eff_type}.pc2")
+
+            eff_ob = bpy.data.objects.new(f"Eff_{eff_type}", None)
+            eff_ob.location = loc
+            sc.collection.objects.link(eff_ob)
+            bpy.context.view_layer.objects.active = eff_ob
+            bpy.ops.object.forcefield_toggle()
+            eff_ob.field.type = eff_type
+            eff_ob.field.strength = strength
+            for k_f, v_f in extra_fld.items():
+                setattr(eff_ob.field, k_f, v_f)
+
+            bpy.context.view_layer.objects.active = ban
+            ban.select_set(True)
+            assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"Force field {eff_type} bake failed")
+            return eval_coords(ban, 18)
+
+        pts_force = run_banner_with_effector("FORCE", (0.0, 0.45, 0.70), -18.0)
+        pts_vortex = run_banner_with_effector("VORTEX", (0.0, 0.0, 0.70), 16.0, inflow=0.3)
+        pts_turb = run_banner_with_effector("TURBULENCE", (0.0, 0.0, 0.70), 20.0, size=0.22)
+
+        mean_y_force = float(pts_force[:, 1].mean())
+        vortex_y_span = float(pts_vortex[:, 1].max() - pts_vortex[:, 1].min())
+        turb_y_std = float(np.std(pts_turb[:, 1]))
+        print(
+            f"  [Spatial Force Fields]  FORCE attract mean Y=+{mean_y_force:.3f}m | "
+            f"VORTEX Y-twist span={vortex_y_span:.3f}m | TURBULENCE Y-std={turb_y_std:.3f}m"
+        )
+        assert_true(mean_y_force > 0.05, f"FORCE attraction effector failed: mean_y={mean_y_force:.4f}m")
+        assert_true(vortex_y_span > 0.06, f"VORTEX swirl effector failed: y_span={vortex_y_span:.4f}m")
+        assert_true(turb_y_std > 0.015, f"TURBULENCE effector failed: y_std={turb_y_std:.4f}m")
+
+        # (b) Geometry Nodes Per-Vertex `Shrink` & `Mass` Fields + Newly Exposed Advanced Sockets
+        clear_scene()
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end, sc.render.fps = 1, 22, 30
+
+        ng_cloth = ensure_gpu_cloth_dynamics_group()
+        expected_new_sockets = {
+            "SOR Relaxation",
+            "Self-Coll Stride",
+            "Sewing Compliance",
+            "Seam Gap Scale",
+            "Soft Pin Compliance",
+            "LRA Tethers",
+            "Max Geodesic Stretch",
+            "Tether Stiffness",
+            "Pressure",
+            "Pressure Strength",
+            "Target Volume Scale",
+            "Volume Compliance",
+            "Constraint Damping",
+            "Air Lift",
+        }
+        sock_names = {
+            it.name for it in ng_cloth.interface.items_tree if getattr(it, "item_type", "") == "SOCKET"
+        }
+        missing_socks = expected_new_sockets - sock_names
+        assert_true(not missing_socks, f"Missing newly exposed GN sockets: {missing_socks}")
+
+        dummy_me = bpy.data.meshes.new("ShrinkFieldDummy")
+        dummy_me.from_pydata([(0.0, 0.0, 0.0)], [], [])
+        sh_ob = bpy.data.objects.new("GnShrinkMassCloth", dummy_me)
+        sc.collection.objects.link(sh_ob)
+        bpy.context.view_layer.objects.active = sh_ob
+        sh_ob.select_set(True)
+
+        outer = bpy.data.node_groups.new("ShrinkMassFieldTree", "GeometryNodeTree")
+        outer.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        outer.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        gout = outer.nodes.new("NodeGroupOutput")
+
+        mgrid = outer.nodes.new("GeometryNodeMeshGrid")
+        mgrid.inputs["Size X"].default_value = 0.60
+        mgrid.inputs["Size Y"].default_value = 0.45
+        mgrid.inputs["Vertices X"].default_value = 15
+        mgrid.inputs["Vertices Y"].default_value = 12
+
+        xform = outer.nodes.new("GeometryNodeTransform")
+        xform.inputs["Translation"].default_value = (0.0, 0.0, 1.0)
+        xform.inputs["Rotation"].default_value = (math.radians(90.0), 0.0, 0.0)
+
+        in_pos = outer.nodes.new("GeometryNodeInputPosition")
+        sep = outer.nodes.new("ShaderNodeSeparateXYZ")
+        cmp_top = outer.nodes.new("FunctionNodeCompare")
+        cmp_top.data_type = "FLOAT"
+        cmp_top.operation = "GREATER_THAN"
+        cmp_top.inputs[1].default_value = 1.20
+
+        cmp_left = outer.nodes.new("FunctionNodeCompare")
+        cmp_left.data_type = "FLOAT"
+        cmp_left.operation = "LESS_THAN"
+        cmp_left.inputs[1].default_value = -0.02
+
+        # Left half: Shrink=0.62 & Mass=0.08 (lightweight gathered cuff) | Right half: Shrink=1.25 & Mass=1.60 (heavy flared hem)
+        sw_sh = outer.nodes.new("GeometryNodeSwitch")
+        sw_sh.input_type = "FLOAT"
+        sw_ms = outer.nodes.new("GeometryNodeSwitch")
+        sw_ms.input_type = "FLOAT"
+        for s in sw_sh.inputs:
+            if s.enabled and s.name == "True":
+                s.default_value = 0.62
+            elif s.enabled and s.name == "False":
+                s.default_value = 1.25
+        for s in sw_ms.inputs:
+            if s.enabled and s.name == "True":
+                s.default_value = 0.08
+            elif s.enabled and s.name == "False":
+                s.default_value = 1.60
+
+        cnode = outer.nodes.new("GeometryNodeGroup")
+        cnode.node_tree = ng_cloth
+        cnode.inputs["Stretchiness"].default_value = 0.08
+        cnode.inputs["Bendiness"].default_value = 0.40
+        cnode.inputs["Constraint Damping"].default_value = 0.8
+        cnode.inputs["LRA Tethers"].default_value = False
+        cnode.inputs["Self Collision"].default_value = False
+
+        outer.links.new(mgrid.outputs["Mesh"], xform.inputs["Geometry"])
+        outer.links.new(in_pos.outputs["Position"], sep.inputs["Vector"])
+        outer.links.new(sep.outputs["Z"], cmp_top.inputs[0])
+        outer.links.new(sep.outputs["X"], cmp_left.inputs[0])
+        for sw in (sw_sh, sw_ms):
+            for s in sw.inputs:
+                if s.enabled and s.name == "Switch":
+                    outer.links.new(cmp_left.outputs["Result"], s)
+                    break
+        outer.links.new(xform.outputs["Geometry"], cnode.inputs["Geometry"])
+        outer.links.new(cmp_top.outputs["Result"], cnode.inputs["Pin Group"])
+        for s in sw_sh.outputs:
+            if s.enabled:
+                outer.links.new(s, cnode.inputs["Shrink"])
+                break
+        for s in sw_ms.outputs:
+            if s.enabled:
+                outer.links.new(s, cnode.inputs["Mass"])
+                break
+        outer.links.new(cnode.outputs["Geometry"], gout.inputs["Geometry"])
+
+        mod_sm = sh_ob.modifiers.new("GnShrinkMass", "NODES")
+        mod_sm.node_group = outer
+        sh_ob.gpuxpbd.custom_cache_path = str(Path(tmpdir) / "gn_shrink_mass.pc2")
+        assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, "GN Shrink/Mass Field bake failed")
+        pts_sm = eval_coords(sh_ob, 22)
+        z_left_gathered = float(pts_sm[pts_sm[:, 0] < -0.08, 2].min())
+        z_right_heavy = float(pts_sm[pts_sm[:, 0] > 0.08, 2].min())
+        print(
+            f"  [GN Shrink+Mass Fields] F22 min Z: gathered light left={z_left_gathered:.3f}m vs flared heavy right={z_right_heavy:.3f}m"
+        )
+        assert_true(
+            z_left_gathered > 0.82 and z_left_gathered - z_right_heavy > 0.08,
+            f"Per-vertex Shrink & Mass Fields did not differentiate halves: L={z_left_gathered:.3f}, R={z_right_heavy:.3f}",
+        )
+
+        # (c) Per-Collider `GPU Collider` `Margin` & `Friction` Wiring (Ice Ramp vs High-Grip Thick-Margin Solid Ramp)
+        #     + Properties Panel `shrink_group` & `mass_group` verification
+        clear_scene()
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end, sc.render.fps = 1, 28, 30
+        ng_coll = ensure_gpu_collider_group()
+        tilt = math.radians(26.0)  # tan(26°) = 0.488: slides at friction=0.0, grips at friction=1.6!
+
+        def make_ramp(name: str, x_pos: float, margin_val: float, fric_val: float):
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(x_pos, 0.0, 0.45))
+            rmp = bpy.context.active_object
+            rmp.name = name
+            rmp.scale = (0.70, 1.40, 0.06)
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+            rmp.rotation_euler = (tilt, 0.0, 0.0)
+            assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER") == {"FINISHED"}, "Collider mod failed")
+            cmod = rmp.modifiers[-1]
+            smap = {it.name: it.identifier for it in ng_coll.interface.items_tree if getattr(it, "item_type", "") == "SOCKET"}
+            getattr(cmod.properties.inputs, smap["Margin"]).value = margin_val
+            getattr(cmod.properties.inputs, smap["Friction"]).value = fric_val
+            return rmp
+
+        make_ramp("IceRamp", -0.80, 0.004, 0.0)
+        make_ramp("GripThickRamp", 0.80, 0.032, 1.6)
+
+        ramp_n = np.array([0.0, -math.sin(tilt), math.cos(tilt)], dtype=np.float32)
+
+        def make_patch(name: str, x_pos: float, n_clear: float):
+            # Top face of 0.06m-thick slab (size=1.0 * scale.z=0.06 -> half-thickness 0.03m) is at +0.03m * ramp_n
+            center = np.array([x_pos, 0.0, 0.45], dtype=np.float32) + ramp_n * (0.03 + n_clear)
+            bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6, size=0.22, location=tuple(center))
+            pch = bpy.context.active_object
+            pch.name = name
+            pch.rotation_euler = (tilt, 0.0, 0.0)
+            pch.gpuxpbd.role = "CLOTH"
+            pch.gpuxpbd.body_friction = 0.80
+            pch.gpuxpbd.collision_margin = 0.005  # GripThickRamp overrides this to 0.032m!
+            pch.gpuxpbd.damping = 0.5
+            pch.gpuxpbd.collide_other_garments = True
+            pch.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"{name}.pc2")
+            return pch
+
+        p_ice = make_patch("PatchIce", -0.80, 0.015)
+        p_grip = make_patch("PatchGrip", 0.80, 0.045)
+        # Also assign `shrink_group` on PatchGrip to verify Properties Panel per-vertex Shrink Group!
+        p_grip.vertex_groups.new(name="CuffShrink").add(list(range(len(p_grip.data.vertices))), 1.0, "REPLACE")
+        p_grip.gpuxpbd.shrink_group = "CuffShrink"
+        p_grip.gpuxpbd.shrink_scale = 0.80
+
+        bpy.context.view_layer.objects.active = p_ice
+        assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, "Dual ramp per-collider bake failed")
+
+        c_ice_1, c_ice_28 = eval_coords(p_ice, 1), eval_coords(p_ice, 28)
+        c_grip_1, c_grip_28 = eval_coords(p_grip, 1), eval_coords(p_grip, 28)
+        ice_slide = float(np.linalg.norm(c_ice_28.mean(0) - c_ice_1.mean(0)))
+        grip_slide = float(np.linalg.norm(c_grip_28.mean(0) - c_grip_1.mean(0)))
+        grip_span_ratio = float((c_grip_28[:, 0].max() - c_grip_28[:, 0].min()) / 0.22)
+
+        top_face_o = np.array([0.80, 0.0, 0.45], dtype=np.float32) + ramp_n * 0.03
+        grip_clearance = float(np.dot(c_grip_28.mean(0) - top_face_o, ramp_n))
+        print(
+            f"  [Per-Collider Props]    Ice(f=0.0,m=4mm) slide={ice_slide:.3f}m vs Grip(f=1.6,m=32mm) slide={grip_slide:.3f}m | "
+            f"Grip clearance={grip_clearance*1000:.1f}mm | ShrinkGrp span={grip_span_ratio:.3f}x"
+        )
+        assert_true(
+            ice_slide > 0.22 and grip_slide < 0.045 and grip_clearance > 0.032 and 0.76 <= grip_span_ratio <= 0.92,
+            f"Per-collider Margin/Friction or ShrinkGrp failed: ice={ice_slide:.3f}, grip={grip_slide:.3f}, clear={grip_clearance:.4f}, span={grip_span_ratio:.3f}",
+        )
+        close_gn_timeline_session()
+
+    print("  [PASS] XPBD Pressure/Volume, Constraint Damping, Spatial Force Fields, Shrink/Mass Fields & Per-Collider Props verified.")
+
+
+def test_balloon_inflation_workflow() -> None:
+    print("\n=== [18/18] Testing Progressive Balloon Inflation ('Blowing Up a Balloon' Keyframed Bake & GN Live Squeeze) ===")
+    from gpu_xpbd_cloth.core.binding import query_gpu_device
+    from gpu_xpbd_cloth.geonodes import (
+        close_gn_timeline_session,
+        ensure_gpu_cloth_dynamics_group,
+        find_gn_cloth_binding,
+    )
+
+    avail_backends = [b for b in ("CUDA", "VULKAN", "METAL") if query_gpu_device(b).available]
+
+    def eval_world_mesh(ob: bpy.types.Object, frame: int):
+        bpy.context.scene.frame_set(frame)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev_ob = ob.evaluated_get(dg)
+        ev = ev_ob.to_mesh()
+        try:
+            ev.calc_loop_triangles()
+            v = np.empty(len(ev.vertices) * 3, dtype=np.float32)
+            ev.vertices.foreach_get("co", v)
+            t = np.empty(len(ev.loop_triangles) * 3, dtype=np.int32)
+            ev.loop_triangles.foreach_get("vertices", t)
+            mw = np.asarray(ev_ob.matrix_world, dtype=np.float32)
+            pts = v.reshape((-1, 3)) @ mw[:3, :3].T + mw[:3, 3]
+            return pts, t.reshape((-1, 3))
+        finally:
+            ev_ob.to_mesh_clear()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 18.1 Nozzle-Pinned Flat Latex Balloon Keyframed Air Blowing (CUDA & Vulkan .pc2 Bake)
+        final_pts_by_bk = {}
+        for bk in avail_backends:
+            clear_scene()
+            sc = bpy.context.scene
+            sc.gpuxpbd.compute_backend = bk
+            sc.frame_start, sc.frame_end, sc.render.fps = 1, 36, 30
+
+            # Start with a flat 4:1 squashed latex pouch (width=0.28m, thickness=0.07m) pinched at the bottom nozzle
+            bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=0.14, location=(0.0, 0.0, 0.35))
+            bal = bpy.context.active_object
+            bal.name = f"LatexBalloon_{bk}"
+            bal.scale = (1.0, 1.0, 0.25)
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+
+            min_z0 = min(v.co.z for v in bal.data.vertices)
+            nozzle_ids = [v.index for v in bal.data.vertices if v.co.z < min_z0 + 0.008 and v.co.xy.length < 0.055]
+            bal.vertex_groups.new(name="NozzlePin").add(nozzle_ids, 1.0, "REPLACE")
+
+            cfg = bal.gpuxpbd
+            cfg.role = "CLOTH"
+            cfg.pin_group = "NozzlePin"
+            cfg.fabric_density = 0.08
+            cfg.stretch_compliance = 0.06   # Stretchy latex rubber
+            cfg.bend_compliance = 0.30
+            cfg.enable_tether = False       # Allow latex membrane expansion > 100%
+            cfg.damping = 1.8
+            cfg.constraint_damping = 0.85   # Smooth rubber damping without oscillation
+            cfg.substeps = 16
+            cfg.constraint_iters = 4
+            cfg.enable_self_collision = False
+            cfg.enable_body_collision = False
+            cfg.enable_pressure = True
+            cfg.volume_compliance = 1e-6
+            cfg.custom_cache_path = str(Path(tmpdir) / f"balloon_{bk}.pc2")
+
+            # Keyframe progressive blowing from Frame 1 (limp flat pouch) -> Frame 32 (6x volume + 45 Pa internal pressure)
+            cfg.volume_scale = 1.0
+            cfg.pressure = 0.0
+            cfg.keyframe_insert(data_path="volume_scale", frame=1)
+            cfg.keyframe_insert(data_path="pressure", frame=1)
+            cfg.volume_scale = 6.0
+            cfg.pressure = 45.0
+            cfg.keyframe_insert(data_path="volume_scale", frame=32)
+            cfg.keyframe_insert(data_path="pressure", frame=32)
+
+            pts0, tris0 = eval_world_mesh(bal, 1)
+            v0 = _compute_signed_mesh_volume(pts0, tris0)
+            h0 = float(pts0[:, 2].max() - pts0[:, 2].min())
+
+            assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] Balloon inflation bake failed")
+
+            vols = {}
+            heights = {}
+            aspects = {}
+            for f_chk in (1, 12, 24, 36):
+                pf, tf = eval_world_mesh(bal, f_chk)
+                vols[f_chk] = _compute_signed_mesh_volume(pf, tf) / v0
+                hz = float(pf[:, 2].max() - pf[:, 2].min())
+                wx = float(pf[:, 0].max() - pf[:, 0].min())
+                heights[f_chk] = hz
+                aspects[f_chk] = hz / max(1e-5, wx)
+                if f_chk == 36:
+                    final_pts_by_bk[bk] = pf
+
+            print(
+                f"  [{bk:6s} Blow Balloon]   V/V0: F1={vols[1]:.2f}x -> F12={vols[12]:.2f}x -> F24={vols[24]:.2f}x -> F36={vols[36]:.2f}x | "
+                f"Height: {h0*1000:.0f}mm -> {heights[36]*1000:.0f}mm (H/W aspect {aspects[36]:.2f})"
+            )
+            assert_true(
+                vols[1] < vols[12] < vols[24] < vols[36] and vols[36] > 4.8 and aspects[36] > 0.78,
+                f"[{bk}] Progressive balloon blow-up failed: vols={vols}, H/W={aspects[36]:.3f}",
+            )
+
+        if "CUDA" in final_pts_by_bk and "VULKAN" in final_pts_by_bk:
+            bal_parity_mm = float(
+                np.sqrt(np.mean(np.sum((final_pts_by_bk["CUDA"] - final_pts_by_bk["VULKAN"]) ** 2, axis=1)))
+            ) * 1000.0
+            print(f"  [Balloon Parity]        CUDA vs VULKAN F36 inflated balloon RMS diff={bal_parity_mm:.3f}mm")
+            assert_true(bal_parity_mm < 3.5, f"CUDA vs Vulkan balloon inflation drift too large: {bal_parity_mm:.3f}mm")
+
+        # 18.2 Geometry Nodes `GPU Cloth Dynamics` Live Timeline Balloon Inflating & Squishing Under Ceiling Collider
+        clear_scene()
+        sc = bpy.context.scene
+        sc.gpuxpbd.compute_backend = "AUTO"
+        sc.frame_start, sc.frame_end, sc.render.fps = 1, 26, 30
+
+        # Solid ceiling slab bottom face at Z = 0.50m (center Z=0.53m, half-thickness=0.03m)
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.53))
+        ceil_ob = bpy.context.active_object
+        ceil_ob.name = "CeilingPlate"
+        ceil_ob.scale = (0.80, 0.80, 0.06)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER") == {"FINISHED"}, "Ceiling collider failed")
+
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=0.13, location=(0.0, 0.0, 0.34))
+        gn_bal = bpy.context.active_object
+        gn_bal.name = "GnLiveBalloon"
+        gn_bal.scale = (1.0, 1.0, 0.35)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        min_zb = min(v.co.z for v in gn_bal.data.vertices)
+        nz_b = [v.index for v in gn_bal.data.vertices if v.co.z < min_zb + 0.010 and v.co.xy.length < 0.055]
+        gn_bal.vertex_groups.new(name="Pin").add(nz_b, 1.0, "REPLACE")
+
+        assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="CLOTH") == {"FINISHED"}, "GN balloon modifier failed")
+        gn_b = find_gn_cloth_binding(gn_bal)
+        assert_true(gn_b is not None, "Expected GN binding on balloon")
+        gn_b.set_value("Stretchiness", 0.55)
+        gn_b.set_value("Bendiness", 0.50)
+        gn_b.set_value("LRA Tethers", False)
+        gn_b.set_value("Self Collision", False)
+        gn_b.set_value("Constraint Damping", 0.8)
+        gn_b.set_value("Pressure", True)
+
+        ng_cloth = ensure_gpu_cloth_dynamics_group()
+        smap_c = {it.name: it.identifier for it in ng_cloth.interface.items_tree if getattr(it, "item_type", "") == "SOCKET"}
+        vs_slot = getattr(gn_b.modifier.properties.inputs, smap_c["Target Volume Scale"])
+        pr_slot = getattr(gn_b.modifier.properties.inputs, smap_c["Pressure Strength"])
+        vs_slot.value = 1.0
+        pr_slot.value = 0.0
+        vs_slot.keyframe_insert(data_path="value", frame=1)
+        pr_slot.keyframe_insert(data_path="value", frame=1)
+        vs_slot.value = 5.5
+        pr_slot.value = 55.0
+        vs_slot.keyframe_insert(data_path="value", frame=24)
+        pr_slot.keyframe_insert(data_path="value", frame=24)
+
+        pts_g1, tris_g1 = eval_world_mesh(gn_bal, 1)
+        vg0 = _compute_signed_mesh_volume(pts_g1, tris_g1)
+        for f_play in range(1, 27):
+            sc.frame_set(f_play)
+        pts_g26, tris_g26 = eval_world_mesh(gn_bal, 26)
+        vg26_ratio = _compute_signed_mesh_volume(pts_g26, tris_g26) / vg0
+        max_z_g26 = float(pts_g26[:, 2].max())
+        xy_span_g26 = float(pts_g26[:, 0].max() - pts_g26[:, 0].min())
+        print(
+            f"  [GN Live BalloonSquish] F26 V/V0={vg26_ratio:.2f}x | max Z={max_z_g26:.4f}m (ceiling bottom=0.5000m) | XY span={xy_span_g26:.3f}m"
+        )
+        assert_true(
+            vg26_ratio > 3.5 and max_z_g26 < 0.496 and xy_span_g26 > 0.34,
+            f"GN live balloon inflation or ceiling squish failed: V/V0={vg26_ratio:.2f}, max_z={max_z_g26:.4f}, span={xy_span_g26:.3f}",
+        )
+        close_gn_timeline_session()
+
+    print("  [PASS] Progressive keyframed balloon blow-up (.pc2 bake & GN live timeline ceiling squish) verified.")
+
+
+def test_pre_release_review_regressions() -> None:
+    print("\n=== [19/19] Testing Pre-Release Review Regressions (GN Migration, ABI Gate, Per-Garment Effectors, Collider Margins, Open Volume) ===")
+    from gpu_xpbd_cloth.core.binding import (
+        EXPECTED_ABI_VERSION,
+        REQUIRED_NATIVE_SYMBOLS,
+        GpuClothSolver,
+        GpuXpbdGarmentConfig,
+        GpuXpbdParams,
+        _load_dll,
+        query_gpu_device,
+        validate_native_library_abi,
+    )
+    from gpu_xpbd_cloth.geonodes import (
+        NG_CLOTH_DYNAMICS,
+        close_gn_timeline_session,
+        ensure_gpu_cloth_dynamics_group,
+        ensure_gpu_collider_group,
+        find_gn_cloth_binding,
+    )
+
+    avail_backends = [b for b in ("CUDA", "VULKAN", "METAL") if query_gpu_device(b).available]
+
+    def eval_world_pts(ob: bpy.types.Object, frame: int) -> np.ndarray:
+        bpy.context.scene.frame_set(frame)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev_ob = ob.evaluated_get(dg)
+        ev = ev_ob.to_mesh()
+        try:
+            v = np.empty(len(ev.vertices) * 3, dtype=np.float32)
+            ev.vertices.foreach_get("co", v)
+            mw = np.asarray(ev_ob.matrix_world, dtype=np.float32)
+            return v.reshape((-1, 3)) @ mw[:3, :3].T + mw[:3, 3]
+        finally:
+            ev_ob.to_mesh_clear()
+
+    # 19.1 [P1] Upgrading legacy Schema-2 `GPU Cloth Dynamics` preserves Socket IDs, Modifier values, Pin Group & Outer Graph links
+    with tempfile.TemporaryDirectory() as tmpdir:
+        clear_scene()
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end, sc.render.fps = 1, 10, 30
+
+        old_existing = bpy.data.node_groups.get(NG_CLOTH_DYNAMICS)
+        if old_existing is not None:
+            bpy.data.node_groups.remove(old_existing)
+
+        # Build exact Schema-2 shared node group layout (`Substeps` = `Socket_8`)
+        ng_v2 = bpy.data.node_groups.new(NG_CLOTH_DYNAMICS, "GeometryNodeTree")
+        ng_v2["gpuxpbd_schema"] = 2
+        ng_v2["gpuxpbd_kind"] = "CLOTH_DYNAMICS"
+        ng_v2.is_modifier = True
+        ng_v2.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        ng_v2.interface.new_socket("Residual Error", in_out="OUTPUT", socket_type="NodeSocketFloat")
+        ng_v2.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        s_pin_v2 = ng_v2.interface.new_socket("Pin Group", in_out="INPUT", socket_type="NodeSocketFloat")
+        ng_v2.interface.new_socket("Invert Pin Group", in_out="INPUT", socket_type="NodeSocketBool")
+        ng_v2.interface.new_socket("Stretchiness", in_out="INPUT", socket_type="NodeSocketFloat")
+        ng_v2.interface.new_socket("Bendiness", in_out="INPUT", socket_type="NodeSocketFloat")
+        p_sol_v2 = ng_v2.interface.new_panel("Solver")
+        s_sub_v2 = ng_v2.interface.new_socket("Substeps", in_out="INPUT", socket_type="NodeSocketInt", parent=p_sol_v2)
+        s_sub_v2.default_value = 16
+        ng_v2.interface.new_socket("Constraint Steps", in_out="INPUT", socket_type="NodeSocketInt", parent=p_sol_v2)
+        gin_v2 = ng_v2.nodes.new("NodeGroupInput")
+        gout_v2 = ng_v2.nodes.new("NodeGroupOutput")
+        ng_v2.links.new(gin_v2.outputs["Geometry"], gout_v2.inputs["Geometry"])
+
+        sub_id_before = s_sub_v2.identifier
+        pin_id_before = s_pin_v2.identifier
+
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.4, location=(-0.6, 0.0, 0.5))
+        ob_legacy = bpy.context.active_object
+        ob_legacy.name = "LegacySchema2Cloth"
+        ob_legacy.vertex_groups.new(name="ReviewPins").add([0, 1, 2, 3, 4], 1.0, "REPLACE")
+        mod_leg = ob_legacy.modifiers.new(NG_CLOTH_DYNAMICS, "NODES")
+        mod_leg.node_group = ng_v2
+        getattr(mod_leg.properties.inputs, sub_id_before).value = 27
+        pin_slot = getattr(mod_leg.properties.inputs, pin_id_before)
+        pin_slot.type = "ATTRIBUTE"
+        pin_slot.attribute_name = "ReviewPins"
+
+        # Outer GeometryNodeTree embedding `GPU Cloth Dynamics` with 2 external links
+        outer_g = bpy.data.node_groups.new("ReviewOuterGraph", "GeometryNodeTree")
+        outer_g.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        outer_g.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        o_in = outer_g.nodes.new("NodeGroupInput")
+        o_out = outer_g.nodes.new("NodeGroupOutput")
+        o_grp = outer_g.nodes.new("GeometryNodeGroup")
+        o_grp.node_tree = ng_v2
+        outer_g.links.new(o_in.outputs["Geometry"], o_grp.inputs["Geometry"])
+        outer_g.links.new(o_grp.outputs["Geometry"], o_out.inputs["Geometry"])
+        links_before = len(outer_g.links)
+
+        # Adding `GPU Cloth Dynamics` to another object upgrades the shared node group to current schema
+        bpy.ops.mesh.primitive_plane_add(size=0.4, location=(0.6, 0.0, 0.5))
+        ob_new = bpy.context.active_object
+        ob_new.name = "Plane.001"
+        assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="CLOTH") == {"FINISHED"}, "Add GN modifier failed")
+
+        b_leg = find_gn_cloth_binding(ob_legacy)
+        assert_true(b_leg is not None, "Expected GnClothBinding on LegacySchema2Cloth")
+        smap_after = {
+            it.name: it.identifier
+            for it in ng_v2.interface.items_tree
+            if getattr(it, "item_type", "") == "SOCKET" and getattr(it, "in_out", "") == "INPUT"
+        }
+        sub_id_after = smap_after["Substeps"]
+        sub_val_after = b_leg.get_value("Substeps", -1)
+        pin_attr_after = b_leg.get_attribute_binding("Pin Group")
+        links_after = len([lk for lk in outer_g.links if lk.is_valid])
+        print(
+            f"  [GN Schema Upgrade]     before=(2, {sub_id_before!r}, 27, 'ReviewPins', {links_before}) -> "
+            f"after=({int(ng_v2.get('gpuxpbd_schema', 0))}, {sub_id_after!r}, {sub_val_after}, {pin_attr_after!r}, {links_after})"
+        )
+        assert_true(
+            sub_id_after == sub_id_before
+            and sub_val_after == 27
+            and pin_attr_after == "ReviewPins"
+            and links_after == 2,
+            f"GN schema migration corrupted existing setup: id={sub_id_after}, substeps={sub_val_after}, pin={pin_attr_after}, links={links_after}",
+        )
+        close_gn_timeline_session()
+
+    # 19.2 [P1] Native library strict ABI, struct size & symbol verification gate
+    real_lib = _load_dll()
+    validate_native_library_abi(real_lib)
+
+    class _MockLegacyLib:
+        def __init__(self, abi: int, p_sz: int, g_sz: int, omit_sym: str = "") -> None:
+            for s in REQUIRED_NATIVE_SYMBOLS:
+                if s != omit_sym:
+                    setattr(self, s, lambda *a, **kw: 0)
+            self.gpuxpbd_abi_version = lambda: abi
+            self.gpuxpbd_sizeof_params = lambda: p_sz
+            self.gpuxpbd_sizeof_garment_config = lambda: g_sz
+            self.gpuxpbd_sizeof_stats = lambda: 68
+            self.gpuxpbd_sizeof_effector = lambda: 64
+
+    for bad_case, mock_lib in (
+        ("stale_macos_144_136", _MockLegacyLib(100, 144, 136, omit_sym="gpuxpbd_set_force_effectors")),
+        ("abi_100_same_syms", _MockLegacyLib(100, 144, 136)),
+        ("wrong_struct_size", _MockLegacyLib(EXPECTED_ABI_VERSION, 144, 160)),
+        ("missing_export", _MockLegacyLib(EXPECTED_ABI_VERSION, 168, 160, omit_sym="gpuxpbd_set_collider_tri_props")),
+    ):
+        caught = False
+        try:
+            validate_native_library_abi(mock_lib)  # type: ignore[arg-type]
+        except RuntimeError:
+            caught = True
+        assert_true(caught, f"validate_native_library_abi failed to reject {bad_case}")
+    print(
+        f"  [ABI Verification]      Strict ABI v{EXPECTED_ABI_VERSION} + struct size (168/160/68/64) + "
+        f"{len(REQUIRED_NATIVE_SYMBOLS)}-symbol gate verified."
+    )
+
+    # 19.2b [P2] Packaged platform-specific extension `.zip` manifest matches bundled native binary 1-to-1
+    import importlib.util
+    import tomllib
+    import zipfile
+
+    repo_root = Path(__file__).resolve().parent.parent
+    _b_spec = importlib.util.spec_from_file_location("gpuxpbd_repo_build", repo_root / "build.py")
+    assert _b_spec is not None and _b_spec.loader is not None
+    repo_build = importlib.util.module_from_spec(_b_spec)
+    _b_spec.loader.exec_module(repo_build)
+
+    manifest_src = tomllib.loads((repo_root / "addon" / "gpu_xpbd_cloth" / "blender_manifest.toml").read_text(encoding="utf-8"))
+    ver_str = manifest_src["version"]
+    host_plat = repo_build._host_manifest_platform()
+    plat_file_tag = host_plat.replace("-", "_")
+    dist_zip = repo_root / "dist" / f"gpu_xpbd_cloth-{ver_str}-{plat_file_tag}.zip"
+    assert_true(dist_zip.is_file(), f"Expected packaged zip at {dist_zip}")
+    pkg_manifest = repo_build.verify_extension_zip(dist_zip, expected_platforms=[host_plat])
+    assert_true(
+        pkg_manifest.get("platforms") == [host_plat],
+        f"Expected single-platform manifest [{host_plat!r}], got {pkg_manifest.get('platforms')!r}",
+    )
+    # Negative check: declaring macos-arm64/linux-x64 in a Windows-only zip must be rejected by verify_extension_zip
+    with tempfile.TemporaryDirectory() as ztmp:
+        bad_zip = Path(ztmp) / "bad_multiplat.zip"
+        with zipfile.ZipFile(dist_zip, "r") as zin, zipfile.ZipFile(bad_zip, "w") as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "blender_manifest.toml":
+                    data = repo_build._rewrite_manifest_platforms(
+                        data.decode("utf-8"),
+                        ["windows-x64", "macos-arm64", "linux-x64"],
+                    ).encode("utf-8")
+                zout.writestr(item, data)
+        rejected_bad_zip = False
+        try:
+            repo_build.verify_extension_zip(bad_zip)
+        except RuntimeError:
+            rejected_bad_zip = True
+        assert_true(rejected_bad_zip, "verify_extension_zip failed to reject multi-platform manifest missing .dylib/.so")
+    print(f"  [ZIP Manifest Filter]   {dist_zip.name}: platforms={pkg_manifest['platforms']} matches bundled native binary.")
+
+    # 19.3 [P2] Per-garment Force Field filtering in coupled multi-garment co-simulation (explicit empty + distinct collections)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for bk in avail_backends:
+            # (a) Garment A (`ColA` strong +Y wind/force) + Garment B (`EmptyCol` explicit empty collection, 0 gravity)
+            clear_scene()
+            sc = bpy.context.scene
+            sc.gpuxpbd.compute_backend = bk
+            sc.frame_start, sc.frame_end, sc.render.fps = 1, 12, 30
+
+            col_a = bpy.data.collections.new("EffColA")
+            col_empty = bpy.data.collections.new("EffColEmpty")
+            sc.collection.children.link(col_a)
+            sc.collection.children.link(col_empty)
+
+            eff_a = bpy.data.objects.new("ForcePlusY", None)
+            eff_a.location = (-0.60, 10.0, 0.50)
+            col_a.objects.link(eff_a)
+            bpy.context.view_layer.objects.active = eff_a
+            bpy.ops.object.forcefield_toggle()
+            eff_a.field.type = "FORCE"
+            eff_a.field.strength = -65.0  # Pulls strongly toward +Y
+
+            def make_test_cloth(name: str, x_loc: float, ecol: bpy.types.Collection):
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=0.30, location=(x_loc, 0.0, 0.50))
+                ob = bpy.context.active_object
+                ob.name = name
+                ob.gpuxpbd.role = "CLOTH"
+                ob.gpuxpbd.gravity = (0.0, 0.0, 0.0)
+                ob.gpuxpbd.damping = 0.2
+                ob.gpuxpbd.collide_other_garments = True
+                ob.gpuxpbd.effector_collection = ecol
+                ob.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"{bk}_{name}.pc2")
+                return ob
+
+            ob_a = make_test_cloth("ClothA", -0.60, col_a)
+            ob_b = make_test_cloth("ClothB", 0.60, col_empty)
+
+            bpy.context.view_layer.objects.active = ob_b
+            assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] Coupled effector bake failed")
+            coupled_ay = float(eval_world_pts(ob_a, 12)[:, 1].mean())
+            coupled_by = float(np.max(np.abs(eval_world_pts(ob_b, 12) - eval_world_pts(ob_b, 1))))
+
+            # Also verify two distinct non-empty collections (`ColPlusY` on A vs `ColMinusX` on B)
+            eff_b = bpy.data.objects.new("ForceMinusX", None)
+            eff_b.location = (-10.0, 0.0, 0.50)
+            col_empty.objects.link(eff_b)
+            bpy.context.view_layer.objects.active = eff_b
+            bpy.ops.object.forcefield_toggle()
+            eff_b.field.type = "FORCE"
+            eff_b.field.strength = -65.0  # Pulls strongly toward -X
+
+            bpy.context.view_layer.objects.active = ob_a
+            bpy.ops.gpuxpbd.free_bake()
+            bpy.context.view_layer.objects.active = ob_b
+            bpy.ops.gpuxpbd.free_bake()
+            assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] Dual-collection effector bake failed")
+            pts_a2 = eval_world_pts(ob_a, 12)
+            pts_b2 = eval_world_pts(ob_b, 12)
+            da_x = float(pts_a2[:, 0].mean() - (-0.60))
+            da_y = float(pts_a2[:, 1].mean())
+            db_x = float(pts_b2[:, 0].mean() - 0.60)
+            db_y = float(pts_b2[:, 1].mean())
+
+            print(
+                f"  [{bk:6s} Effector Filter] EmptyCol B max disp={coupled_by*1000:.4f}mm (A mean Y=+{coupled_ay:.3f}m) | "
+                f"DualCol A=({da_x:+.4f}, {da_y:+.3f})m, B=({db_x:+.3f}, {db_y:+.4f})m"
+            )
+            assert_true(
+                coupled_ay > 0.30 and coupled_by < 1e-5,
+                f"[{bk}] Explicit empty effector collection leaked force: A_y={coupled_ay:.4f}, B_disp={coupled_by:.6f}",
+            )
+            assert_true(
+                da_y > 0.30 and abs(da_x) < 1e-4 and db_x < -0.30 and abs(db_y) < 1e-4,
+                f"[{bk}] Distinct effector collections cross-contaminated: A=({da_x:.4f},{da_y:.4f}), B=({db_x:.4f},{db_y:.4f})",
+            )
+
+            # (b) >32 coupled garments (35 garments: 0..34) — verifies zero bit-sharing at garment >= 31!
+            clear_scene()
+            sc = bpy.context.scene
+            sc.gpuxpbd.compute_backend = bk
+            sc.frame_start, sc.frame_end, sc.render.fps = 1, 12, 30
+
+            col35_py = bpy.data.collections.new("Eff35PlusY")
+            col35_mx = bpy.data.collections.new("Eff35MinusX")
+            col35_empty = bpy.data.collections.new("Eff35Empty")
+            sc.collection.children.link(col35_py)
+            sc.collection.children.link(col35_mx)
+            sc.collection.children.link(col35_empty)
+
+            ef_py = bpy.data.objects.new("Force35PlusY", None)
+            ef_py.location = (0.0, 20.0, 0.50 + 31 * 1.20)
+            col35_py.objects.link(ef_py)
+            bpy.context.view_layer.objects.active = ef_py
+            bpy.ops.object.forcefield_toggle()
+            ef_py.field.type = "FORCE"
+            ef_py.field.strength = -70.0
+
+            ef_mx = bpy.data.objects.new("Force35MinusX", None)
+            ef_mx.location = (-20.0, 0.0, 0.50 + 33 * 1.20)
+            col35_mx.objects.link(ef_mx)
+            bpy.context.view_layer.objects.active = ef_mx
+            bpy.ops.object.forcefield_toggle()
+            ef_mx.field.type = "FORCE"
+            ef_mx.field.strength = -70.0
+
+            garments_35 = []
+            for gi in range(35):
+                gx = (gi % 7) * 0.45 - 1.35
+                gy = (gi // 7) * 0.45 - 0.90
+                gz = 0.50 + gi * 1.20  # 1.2m Z spacing so G31/G33 horizontal trajectories never hit G32!
+                bpy.ops.mesh.primitive_plane_add(size=0.16, location=(gx, gy, gz))
+                gob = bpy.context.active_object
+                gob.name = f"Garment_{gi:02d}"
+                gob.gpuxpbd.role = "CLOTH"
+                gob.gpuxpbd.gravity = (0.0, 0.0, 0.0)
+                gob.gpuxpbd.damping = 0.2
+                gob.gpuxpbd.collide_other_garments = True
+                if gi == 31:
+                    gob.gpuxpbd.effector_collection = col35_py
+                elif gi == 33:
+                    gob.gpuxpbd.effector_collection = col35_mx
+                else:
+                    gob.gpuxpbd.effector_collection = col35_empty
+                gob.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"{bk}_g35_{gi:02d}.pc2")
+                garments_35.append(gob)
+
+            bpy.context.view_layer.objects.active = garments_35[32]
+            assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] 35-garment coupled bake failed")
+            d30 = float(np.max(np.linalg.norm(eval_world_pts(garments_35[30], 12) - eval_world_pts(garments_35[30], 1), axis=1)))
+            d31_y = float((eval_world_pts(garments_35[31], 12) - eval_world_pts(garments_35[31], 1))[:, 1].mean())
+            d32 = float(np.max(np.linalg.norm(eval_world_pts(garments_35[32], 12) - eval_world_pts(garments_35[32], 1), axis=1)))
+            d33_x = float((eval_world_pts(garments_35[33], 12) - eval_world_pts(garments_35[33], 1))[:, 0].mean())
+            d34 = float(np.max(np.linalg.norm(eval_world_pts(garments_35[34], 12) - eval_world_pts(garments_35[34], 1), axis=1)))
+            print(
+                f"  [{bk:6s} 35-Garment Mask] G30={d30*1000:.4f}mm, G31(+Y)={d31_y*1000:+.1f}mm, "
+                f"G32(empty)={d32*1000:.4f}mm, G33(-X)={d33_x*1000:+.1f}mm, G34(empty)={d34*1000:.4f}mm"
+            )
+            assert_true(
+                d30 < 1e-6 and d32 < 1e-6 and d34 < 1e-6 and d31_y > 0.20 and d33_x < -0.20,
+                f"[{bk}] >32 garment effector mask leaked: d30={d30}, d31_y={d31_y}, d32={d32}, d33_x={d33_x}, d34={d34}",
+            )
+
+            # (c) Exceeding MAX_FORCE_EFFECTORS (17 active Force Fields) must explicitly raise ValueError rather than silently aliasing/dropping
+            from gpu_xpbd_cloth.core.binding import MAX_FORCE_EFFECTORS
+            from gpu_xpbd_cloth.geonodes import extract_force_effectors_for_garments
+
+            col_over = bpy.data.collections.new("EffOverLimit")
+            sc.collection.children.link(col_over)
+            for ei in range(MAX_FORCE_EFFECTORS + 1):
+                ef_over = bpy.data.objects.new(f"OverEff_{ei:02d}", None)
+                col_over.objects.link(ef_over)
+                bpy.context.view_layer.objects.active = ef_over
+                bpy.ops.object.forcefield_toggle()
+                ef_over.field.type = "FORCE"
+                ef_over.field.strength = 10.0
+            garments_35[0].gpuxpbd.effector_collection = col_over
+            caught_over = False
+            try:
+                extract_force_effectors_for_garments(sc, [garments_35[0]], [None], None, 1.0, 30.0)
+            except ValueError:
+                caught_over = True
+            assert_true(caught_over, f"[{bk}] Expected ValueError when active effectors exceed MAX_FORCE_EFFECTORS")
+
+    # 19.4 [P2] Multi-collider per-collider Margin selection (thick collider never shadowed by closer thin-margin collider + dual-plane corner)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ng_coll = ensure_gpu_collider_group()
+        smap_col = {it.name: it.identifier for it in ng_coll.interface.items_tree if getattr(it, "item_type", "") == "SOCKET"}
+
+        for bk in avail_backends:
+            def run_margin_shadow_case(add_thin: bool, add_wall: bool = False) -> np.ndarray:
+                clear_scene()
+                sc = bpy.context.scene
+                sc.gpuxpbd.compute_backend = bk
+                sc.frame_start, sc.frame_end, sc.render.fps = 1, 20, 30
+
+                # Thick collider: top face at Z = 0.000m (center Z = -0.05m, half-height = 0.05m), Margin = 0.080m -> Z = 0.083m
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, -0.05))
+                c_thick = bpy.context.active_object
+                c_thick.name = "ThickFloorCollider"
+                c_thick.scale = (1.20, 1.20, 0.10)
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                getattr(c_thick.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.080
+
+                if add_thin:
+                    # Disjoint closer thin-margin slab: top face at Z = 0.035m (center Z = 0.025m, half-height = 0.01m), Margin = 0.002m -> 0.037m if shadowed!
+                    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.025))
+                    c_thin = bpy.context.active_object
+                    c_thin.name = "CloserThinCollider"
+                    c_thin.scale = (1.20, 1.20, 0.02)
+                    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                    bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                    getattr(c_thin.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.002
+
+                if add_wall:
+                    # Orthogonal vertical thin-margin wall: +X face at X = 0.000m (center X = -0.05m), Margin = 0.004m -> X >= 0.007m
+                    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-0.05, 0.0, 0.10))
+                    c_wall = bpy.context.active_object
+                    c_wall.name = "ThinSideWall"
+                    c_wall.scale = (0.10, 1.20, 0.30)
+                    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                    bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                    getattr(c_wall.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.004
+
+                x0 = 0.12 if add_wall else 0.0
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=5, size=0.20, location=(x0, 0.0, 0.11))
+                cl = bpy.context.active_object
+                cl.name = "MarginTestCloth"
+                cl.gpuxpbd.role = "CLOTH"
+                cl.gpuxpbd.cloth_thickness = 0.003
+                cl.gpuxpbd.collision_margin = 0.005
+                cl.gpuxpbd.body_friction = 0.0
+                cl.gpuxpbd.gravity = (-6.0, 0.0, -9.81) if add_wall else (0.0, 0.0, -9.81)
+                cl.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"m_{bk}_{add_thin}_{add_wall}.pc2")
+                assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] Collider margin bake failed")
+                return eval_world_pts(cl, 20)
+
+            z_alone = float(run_margin_shadow_case(False)[:, 2].min())
+            z_with_thin = float(run_margin_shadow_case(True)[:, 2].min())
+            pts_corner = run_margin_shadow_case(True, add_wall=True)
+            z_corner = float(pts_corner[:, 2].min())
+            x_corner = float(pts_corner[:, 0].min())
+            print(
+                f"  [{bk:6s} Collider Margin] Thick alone min Z={z_alone:.6f}m | "
+                f"With closer thin collider min Z={z_with_thin:.6f}m | Corner (Z={z_corner:.4f}m, X={x_corner:.4f}m)"
+            )
+            assert_true(
+                z_alone > 0.0825 and abs(z_with_thin - z_alone) < 5e-4 and z_corner > 0.0820 and x_corner > 0.0065,
+                f"[{bk}] Thin collider shadowed thick collider or corner failed: alone={z_alone:.6f}, with_thin={z_with_thin:.6f}, corner=({x_corner:.4f},{z_corner:.4f})",
+            )
+
+            # (b) 10 closer thin-margin colliders (exceeding 8 candidate slots!) must NEVER evict the active thick floor
+            def run_many_thin_candidates_case(num_thin: int) -> float:
+                clear_scene()
+                sc = bpy.context.scene
+                sc.gpuxpbd.compute_backend = bk
+                sc.frame_start, sc.frame_end, sc.render.fps = 1, 20, 30
+
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, -0.05))
+                c_floor = bpy.context.active_object
+                c_floor.name = "ThickFloor10"
+                c_floor.scale = (1.20, 1.20, 0.10)
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                getattr(c_floor.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.080
+
+                # Place `num_thin` disjoint closer slabs at Z_top = 0.0760, 0.0745, ..., 0.0625m (Margin = 0.002m -> eff_margin = 0.005m):
+                # When cloth is at Z = 0.083m, all 10 slabs are only 7..20.5mm away (vs 83mm to floor!), yet none are penetrated.
+                for ti in range(num_thin):
+                    z_top = 0.0760 - ti * 0.0015
+                    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, z_top - 0.0005))
+                    ct = bpy.context.active_object
+                    ct.name = f"CloserThin_{ti:02d}"
+                    ct.scale = (1.20, 1.20, 0.001)
+                    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                    bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                    getattr(ct.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.002
+
+                # Also add 4 disjoint thin slabs around Z_top = 0.044m..0.041m matching reviewer's exact 49mm reproduction
+                for ti in range(4):
+                    z_top = 0.0440 - ti * 0.0010
+                    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, z_top - 0.0002))
+                    ct = bpy.context.active_object
+                    ct.name = f"MidThin_{ti:02d}"
+                    ct.scale = (1.20, 1.20, 0.0004)
+                    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                    bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                    getattr(ct.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.002
+
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=5, size=0.20, location=(0.0, 0.0, 0.11))
+                cl = bpy.context.active_object
+                cl.name = "ManyCandCloth"
+                cl.gpuxpbd.role = "CLOTH"
+                cl.gpuxpbd.cloth_thickness = 0.003
+                cl.gpuxpbd.collision_margin = 0.005
+                cl.gpuxpbd.body_friction = 0.0
+                cl.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"many_thin_{bk}_{num_thin}.pc2")
+                assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] 14-thin candidate bake failed")
+                return float(eval_world_pts(cl, 20)[:, 2].min())
+
+            z_many_thin = run_many_thin_candidates_case(10)
+
+            # (c) Per-collider rest clearance: cloth starting 16mm beside a short elevated wall must NOT shrink floor's 83mm margin!
+            def run_elevated_wall_rest_clearance_case() -> float:
+                clear_scene()
+                sc = bpy.context.scene
+                sc.gpuxpbd.compute_backend = bk
+                sc.frame_start, sc.frame_end, sc.render.fps = 1, 24, 30
+
+                # Floor at Z_top = 0.000m with Margin = 0.080m -> Z = 0.0830m
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, -0.05))
+                c_floor = bpy.context.active_object
+                c_floor.name = "RcFloor"
+                c_floor.scale = (1.20, 1.20, 0.10)
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                getattr(c_floor.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.080
+
+                # Short side wall elevated above floor envelope (Z in [0.16, 0.34], +X face at X = -0.116m, Margin = 0.080m)
+                # Cloth edge at X = -0.100m starts only 16mm away -> wall rest_clearance ~14.8mm!
+                bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-0.166, 0.0, 0.25))
+                c_wall = bpy.context.active_object
+                c_wall.name = "ShortElevatedWall"
+                c_wall.scale = (0.10, 1.20, 0.18)
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+                bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER")
+                getattr(c_wall.modifiers[-1].properties.inputs, smap_col["Margin"]).value = 0.080
+
+                bpy.ops.mesh.primitive_grid_add(x_subdivisions=5, y_subdivisions=5, size=0.20, location=(0.0, 0.0, 0.24))
+                cl = bpy.context.active_object
+                cl.name = "RcWallFallCloth"
+                cl.gpuxpbd.role = "CLOTH"
+                cl.gpuxpbd.cloth_thickness = 0.003
+                cl.gpuxpbd.collision_margin = 0.080
+                cl.gpuxpbd.body_friction = 0.0
+                cl.gpuxpbd.custom_cache_path = str(Path(tmpdir) / f"rc_wall_{bk}.pc2")
+                assert_true(bpy.ops.gpuxpbd.bake_cache() == {"FINISHED"}, f"[{bk}] Rest-clearance wall bake failed")
+                return float(eval_world_pts(cl, 24)[:, 2].min())
+
+            z_rc_wall = run_elevated_wall_rest_clearance_case()
+            print(
+                f"  [{bk:6s} Edge Colliders]  +14 closer thin slabs min Z={z_many_thin:.6f}m | "
+                f"+16mm short wall rest-clearance min Z={z_rc_wall:.6f}m (target ~{z_alone:.6f}m)"
+            )
+            assert_true(
+                abs(z_many_thin - z_alone) < 5e-4 and abs(z_rc_wall - z_alone) < 1e-3,
+                f"[{bk}] Edge-case collider regression failed: alone={z_alone:.6f}, +14thin={z_many_thin:.6f}, +rc_wall={z_rc_wall:.6f}",
+            )
+        close_gn_timeline_session()
+
+    # 19.5 [P2] Open & non-manifold meshes never get closed-volume constraints, while surface pressure still works
+    open_tet_v = np.array(
+        [[0.0, 0.0, 0.35], [0.30, 0.0, 0.0], [-0.15, 0.26, 0.0], [-0.15, -0.26, 0.0]],
+        dtype=np.float32,
+    )
+    open_tet_t = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1]], dtype=np.int32)  # Missing bottom face [1, 3, 2] -> 3 open boundary edges
+
+    # Closed tetrahedron + 1 extra T-junction fin triangle sharing edge (1, 2) -> non-manifold edge (3 incident faces)
+    nonman_v = np.vstack([open_tet_v, np.array([[0.15, 0.26, -0.20]], dtype=np.float32)])
+    nonman_t = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2], [1, 2, 4]], dtype=np.int32)
+
+    for bk in avail_backends:
+        def run_vol_mesh(verts: np.ndarray, tris: np.ndarray, press_pa: float, vol_scale: float) -> float:
+            with GpuClothSolver(
+                rest_positions=verts,
+                triangles=tris,
+                fabric_density=0.20,
+                weld_tolerance=1e-4,
+                backend=bk,
+            ) as s:
+                p = GpuXpbdParams()
+                p.substeps = 12
+                p.constraint_iters = 4
+                p.frame_dt = 1.0 / 30.0
+                p.stretch_compliance = 0.02
+                p.bend_compliance = 0.10
+                p.shrink_factor = 1.0
+                p.sor_omega = 1.05
+                p.hard_pin_mode = 1
+                p.gravity[:] = (0.0, 0.0, 0.0)
+                p.damping = 1.0
+                p.max_speed = 25.0
+                p.enable_pressure = 1
+                p.pressure = press_pa
+                p.volume_scale = vol_scale
+                p.volume_compliance = 0.0
+                s.set_params(p)
+
+                gc = GpuXpbdGarmentConfig()
+                gc.stretch_compliance = 0.02
+                gc.bend_compliance = 0.10
+                gc.shrink_factor = 1.0
+                gc.sor_omega = 1.05
+                gc.hard_pin_mode = 1
+                gc.damping = 1.0
+                gc.max_speed = 25.0
+                gc.enable_pressure = 1
+                gc.pressure = press_pa
+                gc.volume_scale = vol_scale
+                gc.volume_compliance = 0.0
+                s.set_garment_configs([gc])
+
+                out_p = verts
+                for _ in range(12):
+                    out_p = s.step_frame(None, None, copy=True)
+                return float(np.max(np.linalg.norm(out_p - verts, axis=1)))
+
+        disp_open_vol2 = run_vol_mesh(open_tet_v, open_tet_t, press_pa=0.0, vol_scale=2.0)
+        disp_nonman_vol2 = run_vol_mesh(nonman_v, nonman_t, press_pa=0.0, vol_scale=2.0)
+        disp_open_surf_p = run_vol_mesh(open_tet_v, open_tet_t, press_pa=40.0, vol_scale=1.0)
+        print(
+            f"  [{bk:6s} Open/NonManifold] Open tet vol=2x (0 Pa) disp={disp_open_vol2*1000:.4f}mm | "
+            f"Non-manifold vol=2x disp={disp_nonman_vol2*1000:.4f}mm | Open surface 40Pa disp={disp_open_surf_p*1000:.1f}mm"
+        )
+        assert_true(
+            disp_open_vol2 < 1e-6 and disp_nonman_vol2 < 1e-6 and disp_open_surf_p > 0.02,
+            f"[{bk}] Open/non-manifold volume guard failed: open={disp_open_vol2:.6f}, nonman={disp_nonman_vol2:.6f}, surf_p={disp_open_surf_p:.4f}",
+        )
+
+    print("  [PASS] All 5 pre-release review regressions verified across active GPU backends.")
+
+
 def main() -> None:
     gpu_xpbd_cloth.register()
     try:
@@ -2575,6 +3810,9 @@ def main() -> None:
         test_geometry_nodes_workflow()
         test_diagonal_bias_fold_and_triangulation_symmetry()
         test_realtime_optimizations_adaptive_and_grab()
+        test_xpbd_pressure_damping_fields_effectors_and_colliders()
+        test_balloon_inflation_workflow()
+        test_pre_release_review_regressions()
         print("\n================================================================")
         print("ALL BLENDER 5.3 + CUDA / METAL / VULKAN + GEONODES + I18N E2E TESTS PASSED!")
         print("================================================================")

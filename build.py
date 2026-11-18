@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -52,6 +53,9 @@ VULKAN_SHADER_KERNELS: list[tuple[str, str]] = [
     ("sh_solve_ee", "KERNEL_SH_SOLVE_EE"),
     ("sh_apply_sc", "KERNEL_SH_APPLY_SC"),
     ("solve_contacts", "KERNEL_SOLVE_CONTACTS"),
+    ("vol_accum", "KERNEL_VOL_ACCUM"),
+    ("vol_denom", "KERNEL_VOL_DENOM"),
+    ("vol_apply", "KERNEL_VOL_APPLY"),
     ("update_vel", "KERNEL_UPDATE_VEL"),
     ("reduce_stretch", "KERNEL_REDUCE_STRETCH"),
     ("scatter_render", "KERNEL_SCATTER_RENDER"),
@@ -150,6 +154,9 @@ def locate_spirv_cross_lib() -> Path | None:
         Path("/opt/homebrew/lib/libspirv-cross-c-shared.dylib"),
         Path("/usr/local/lib/libspirv-cross-c-shared.dylib"),
     ])
+    unity_hub = Path(r"C:\Programs\Unity\Hub\Editor")
+    if unity_hub.is_dir():
+        candidates.extend(sorted(unity_hub.glob("*/Editor/Data/Tools/spirv-cross-c-shared.dll"), reverse=True))
     for p in candidates:
         if p.is_file():
             return p
@@ -405,6 +412,18 @@ def compile_metal_msl_from_spirv(spv_map: dict[str, bytes]) -> dict[str, str] | 
 
     lib = ctypes.CDLL(str(spvc_path))
 
+    has_rb2 = hasattr(lib, "spvc_msl_resource_binding_init_2")
+
+    class SpvcMslResourceBinding(ctypes.Structure):
+        _fields_ = [
+            ("stage", ctypes.c_uint),
+            ("desc_set", ctypes.c_uint),
+            ("binding", ctypes.c_uint),
+            ("msl_buffer", ctypes.c_uint),
+            ("msl_texture", ctypes.c_uint),
+            ("msl_sampler", ctypes.c_uint),
+        ]
+
     class SpvcMslResourceBinding2(ctypes.Structure):
         _fields_ = [
             ("stage", ctypes.c_uint),
@@ -435,11 +454,18 @@ def compile_metal_msl_from_spirv(spv_map: dict[str, bytes]) -> dict[str, str] | 
     lib.spvc_compiler_options_set_uint.restype = ctypes.c_int
     lib.spvc_compiler_install_compiler_options.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.spvc_compiler_install_compiler_options.restype = ctypes.c_int
-    lib.spvc_msl_resource_binding_init_2.argtypes = [ctypes.POINTER(SpvcMslResourceBinding2)]
-    lib.spvc_compiler_msl_add_resource_binding_2.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(SpvcMslResourceBinding2),
-    ]
-    lib.spvc_compiler_msl_add_resource_binding_2.restype = ctypes.c_int
+    if has_rb2:
+        lib.spvc_msl_resource_binding_init_2.argtypes = [ctypes.POINTER(SpvcMslResourceBinding2)]
+        lib.spvc_compiler_msl_add_resource_binding_2.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(SpvcMslResourceBinding2),
+        ]
+        lib.spvc_compiler_msl_add_resource_binding_2.restype = ctypes.c_int
+    else:
+        lib.spvc_msl_resource_binding_init.argtypes = [ctypes.POINTER(SpvcMslResourceBinding)]
+        lib.spvc_compiler_msl_add_resource_binding.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(SpvcMslResourceBinding),
+        ]
+        lib.spvc_compiler_msl_add_resource_binding.restype = ctypes.c_int
     lib.spvc_compiler_compile.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]
     lib.spvc_compiler_compile.restype = ctypes.c_int
     lib.spvc_compiler_msl_needs_buffer_size_buffer.argtypes = [ctypes.c_void_p]
@@ -477,24 +503,28 @@ def compile_metal_msl_from_spirv(spv_map: dict[str, bytes]) -> dict[str, str] | 
             lib.spvc_compiler_install_compiler_options(comp, opts)
 
             # Map SSBO bindings 0..27 -> [[buffer(0..27)]], Push Constants -> [[buffer(30)]]
-            for b_idx in range(28):
-                rb = SpvcMslResourceBinding2()
-                lib.spvc_msl_resource_binding_init_2(ctypes.byref(rb))
-                rb.stage = SPVC_STAGE_COMPUTE
-                rb.desc_set = 0
-                rb.binding = b_idx
-                rb.count = 1
-                rb.msl_buffer = b_idx
-                lib.spvc_compiler_msl_add_resource_binding_2(comp, ctypes.byref(rb))
+            def add_msl_binding(desc_set: int, binding: int, msl_buf: int) -> None:
+                if has_rb2:
+                    rb = SpvcMslResourceBinding2()
+                    lib.spvc_msl_resource_binding_init_2(ctypes.byref(rb))
+                    rb.stage = SPVC_STAGE_COMPUTE
+                    rb.desc_set = desc_set
+                    rb.binding = binding
+                    rb.count = 1
+                    rb.msl_buffer = msl_buf
+                    lib.spvc_compiler_msl_add_resource_binding_2(comp, ctypes.byref(rb))
+                else:
+                    rb = SpvcMslResourceBinding()
+                    lib.spvc_msl_resource_binding_init(ctypes.byref(rb))
+                    rb.stage = SPVC_STAGE_COMPUTE
+                    rb.desc_set = desc_set
+                    rb.binding = binding
+                    rb.msl_buffer = msl_buf
+                    lib.spvc_compiler_msl_add_resource_binding(comp, ctypes.byref(rb))
 
-            pc_rb = SpvcMslResourceBinding2()
-            lib.spvc_msl_resource_binding_init_2(ctypes.byref(pc_rb))
-            pc_rb.stage = SPVC_STAGE_COMPUTE
-            pc_rb.desc_set = 0xFFFFFFFF  # SPVC_MSL_PUSH_CONSTANT_DESC_SET
-            pc_rb.binding = 0
-            pc_rb.count = 1
-            pc_rb.msl_buffer = 30
-            lib.spvc_compiler_msl_add_resource_binding_2(comp, ctypes.byref(pc_rb))
+            for b_idx in range(28):
+                add_msl_binding(0, b_idx, b_idx)
+            add_msl_binding(0xFFFFFFFF, 0, 30)  # SPVC_MSL_PUSH_CONSTANT_DESC_SET
 
             out_cstr = ctypes.c_char_p()
             if lib.spvc_compiler_compile(comp, ctypes.byref(out_cstr)) != 0 or not out_cstr.value:
@@ -684,10 +714,165 @@ def build_host_library() -> Path:
             raise RuntimeError(f"Linux C++ compilation failed:\n{proc.stderr}")
 
     print(f"      Built library: {out_lib} ({out_lib.stat().st_size:,} bytes)")
+    verify_host_library_abi(out_lib)
+    audit_sibling_binaries_static(exclude=out_lib)
     return out_lib
 
 
+def _extract_macho64_symbols(data: bytes) -> set[str]:
+    """Reads defined global C symbols from a 64-bit Mach-O dylib (`LC_SYMTAB`) without external tools."""
+    if len(data) < 32:
+        return set()
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != 0xFEEDFACF:
+        return set()
+    _cputype, _cpusub, _filetype, ncmds, _sizeofcmds, _flags, _res = struct.unpack_from("<7I", data, 4)
+    off = 32
+    LC_SYMTAB = 0x2
+    N_EXT = 0x01
+    N_TYPE = 0x0E
+    N_UNDF = 0x00
+    syms: set[str] = set()
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            break
+        cmd, cmdsize = struct.unpack_from("<2I", data, off)
+        if cmd == LC_SYMTAB and off + 24 <= len(data):
+            _c, _cs, symoff, nsyms, stroff, strsize = struct.unpack_from("<6I", data, off)
+            for i in range(nsyms):
+                ent_off = symoff + i * 16
+                if ent_off + 16 > len(data):
+                    break
+                n_strx, n_type, _n_sect, _n_desc, _n_val = struct.unpack_from("<IBBHQ", data, ent_off)
+                if (n_type & N_EXT) and (n_type & N_TYPE) != N_UNDF and 0 < n_strx < strsize:
+                    s_beg = stroff + n_strx
+                    s_end = data.find(b"\x00", s_beg, stroff + strsize)
+                    if s_end > s_beg:
+                        raw_name = data[s_beg:s_end].decode("utf-8", errors="ignore")
+                        syms.add(raw_name[1:] if raw_name.startswith("_") else raw_name)
+            break
+        if cmdsize < 8:
+            break
+        off += cmdsize
+    return syms
+
+
+def _load_core_binding_module():
+    """Imports `core.binding` directly without executing `addon/gpu_xpbd_cloth/__init__.py` (`import bpy`)."""
+    addon_str = str(ADDON_DIR)
+    if addon_str not in sys.path:
+        sys.path.insert(0, addon_str)
+    import core.binding as cb  # type: ignore[import-not-found]
+    return cb
+
+
+def verify_host_library_abi(lib_path: Path) -> None:
+    """Loads the host platform's native library and verifies ABI version, struct sizes, and exports."""
+    cb = _load_core_binding_module()
+    lib = ctypes.CDLL(str(lib_path))
+    cb.validate_native_library_abi(lib, lib_path)
+    print(
+        f"      Verified ABI v{cb.EXPECTED_ABI_VERSION}: "
+        f"Params={ctypes.sizeof(cb.GpuXpbdParams)}B, "
+        f"GarmentConfig={ctypes.sizeof(cb.GpuXpbdGarmentConfig)}B, "
+        f"Stats={ctypes.sizeof(cb.GpuXpbdStats)}B, "
+        f"Effector={ctypes.sizeof(cb.GpuXpbdForceEffector)}B"
+    )
+
+
+def audit_sibling_binaries_static(exclude: Path | None = None) -> None:
+    """Audits non-host binaries in `bin/` (e.g. `libgpu_xpbd.dylib` when on Windows) for stale ABI symbols."""
+    if not BIN_DIR.is_dir():
+        return
+    cb = _load_core_binding_module()
+
+    dylib = BIN_DIR / "libgpu_xpbd.dylib"
+    if dylib.is_file() and (exclude is None or dylib.resolve() != exclude.resolve()):
+        syms = _extract_macho64_symbols(dylib.read_bytes())
+        if syms:
+            missing = [s for s in cb.REQUIRED_NATIVE_SYMBOLS if s not in syms]
+            if missing:
+                print(
+                    f"      [WARN] Cross-platform binary {dylib.name} is missing ABI v{cb.EXPECTED_ABI_VERSION} "
+                    f"exports ({', '.join(missing[:4])}{'...' if len(missing) > 4 else ''}). "
+                    f"Run 'python3 build.py --package' on macOS before releasing macos_arm64."
+                )
+
+
+PLATFORM_REQUIRED_BINARIES: dict[str, str] = {
+    "windows-x64": "bin/gpu_xpbd.dll",
+    "macos-arm64": "bin/libgpu_xpbd.dylib",
+    "linux-x64": "bin/libgpu_xpbd.so",
+}
+
+
+def _host_manifest_platform() -> str:
+    if sys.platform == "win32":
+        return "windows-x64"
+    if sys.platform == "darwin":
+        return "macos-arm64"
+    return "linux-x64"
+
+
+def _expected_host_library_path() -> Path:
+    return ADDON_DIR / PLATFORM_REQUIRED_BINARIES[_host_manifest_platform()]
+
+
+def _rewrite_manifest_platforms(manifest_text: str, platforms: list[str]) -> str:
+    plat_literal = "[" + ", ".join(f'"{p}"' for p in platforms) + "]"
+    patched, count = re.subn(
+        r"(?m)^platforms\s*=\s*\[[^\]]*\]",
+        f"platforms = {plat_literal}",
+        manifest_text,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError("Failed to rewrite 'platforms = [...]' in blender_manifest.toml")
+    parsed = tomllib.loads(patched)
+    if parsed.get("platforms") != platforms:
+        raise RuntimeError(f"Manifest rewrite validation failed: got {parsed.get('platforms')!r}, expected {platforms!r}")
+    return patched
+
+
+def verify_extension_zip(out_zip: Path, expected_platforms: list[str] | None = None) -> dict:
+    """Verifies that packaged `blender_manifest.toml` platforms match bundled native libraries 1-to-1."""
+    if not out_zip.is_file():
+        raise FileNotFoundError(f"Extension zip not found: {out_zip}")
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+        if "blender_manifest.toml" not in names:
+            raise RuntimeError(f"Missing blender_manifest.toml in {out_zip}")
+        manifest = tomllib.loads(zf.read("blender_manifest.toml").decode("utf-8"))
+        declared = list(manifest.get("platforms", []))
+        if not declared:
+            raise RuntimeError(f"Empty platforms list in packaged {out_zip}/blender_manifest.toml")
+        if expected_platforms is not None and declared != expected_platforms:
+            raise RuntimeError(
+                f"Packaged manifest platforms {declared!r} != expected {expected_platforms!r} in {out_zip}"
+            )
+        for plat in declared:
+            req_bin = PLATFORM_REQUIRED_BINARIES.get(plat)
+            if req_bin is None:
+                raise RuntimeError(f"Unsupported platform tag {plat!r} in {out_zip}/blender_manifest.toml")
+            if req_bin not in names or zf.getinfo(req_bin).file_size <= 0:
+                raise RuntimeError(
+                    f"Packaged zip {out_zip} declares platform {plat!r} but is missing {req_bin}"
+                )
+        for plat, bin_rel in PLATFORM_REQUIRED_BINARIES.items():
+            if plat not in declared and bin_rel in names:
+                raise RuntimeError(
+                    f"Packaged zip {out_zip} bundles undeclared foreign library {bin_rel} for {plat!r}"
+                )
+    return manifest
+
+
 def package_extension_zip(out_zip: Path) -> Path:
+    host_plat = _host_manifest_platform()
+    host_lib = _expected_host_library_path()
+    if not host_lib.is_file():
+        raise FileNotFoundError(f"Cannot package extension: missing host native library {host_lib}")
+    verify_host_library_abi(host_lib)
+
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
         out_zip.unlink()
@@ -706,8 +891,21 @@ def package_extension_zip(out_zip: Path) -> Path:
                 continue
             if rel.parts and rel.parts[0] == "bin" and file_path.suffix.lower() in foreign_bin_exts:
                 continue
-            zf.write(file_path, arcname=str(rel).replace("\\", "/"))
-    print(f"[4/4] Packaged Blender 5.3 extension zip: {out_zip} ({out_zip.stat().st_size:,} bytes)")
+            arcname = str(rel).replace("\\", "/")
+            if arcname == "blender_manifest.toml":
+                patched_toml = _rewrite_manifest_platforms(
+                    file_path.read_text(encoding="utf-8"),
+                    [host_plat],
+                )
+                zf.writestr(arcname, patched_toml.encode("utf-8"))
+            else:
+                zf.write(file_path, arcname=arcname)
+
+    verify_extension_zip(out_zip, expected_platforms=[host_plat])
+    print(
+        f"[4/4] Packaged Blender 5.3 extension zip ({host_plat}): "
+        f"{out_zip} ({out_zip.stat().st_size:,} bytes)"
+    )
     return out_zip
 
 

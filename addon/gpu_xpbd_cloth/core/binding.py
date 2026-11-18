@@ -31,6 +31,45 @@ BACKEND_ID_TO_NAME = {
     BACKEND_METAL: "METAL",
 }
 
+EFF_NONE = 0
+EFF_WIND = 1
+EFF_FORCE = 2
+EFF_VORTEX = 3
+EFF_TURBULENCE = 4
+EFF_HARMONIC = 5
+MAX_FORCE_EFFECTORS = 16
+
+EXPECTED_ABI_VERSION = 102
+REQUIRED_NATIVE_SYMBOLS: tuple[str, ...] = (
+    "gpuxpbd_abi_version",
+    "gpuxpbd_sizeof_params",
+    "gpuxpbd_sizeof_stats",
+    "gpuxpbd_sizeof_garment_config",
+    "gpuxpbd_sizeof_effector",
+    "gpuxpbd_get_last_error",
+    "gpuxpbd_query_device",
+    "gpuxpbd_query_backend_device",
+    "gpuxpbd_create",
+    "gpuxpbd_create_multi",
+    "gpuxpbd_create_multi_ex",
+    "gpuxpbd_get_solver_backend",
+    "gpuxpbd_destroy",
+    "gpuxpbd_shutdown",
+    "gpuxpbd_set_params",
+    "gpuxpbd_set_garment_configs",
+    "gpuxpbd_set_vertex_maps",
+    "gpuxpbd_set_extra_vertex_maps",
+    "gpuxpbd_set_collider_tri_props",
+    "gpuxpbd_set_force_effectors",
+    "gpuxpbd_set_garment_effector_masks",
+    "gpuxpbd_set_pin_weights",
+    "gpuxpbd_get_stats",
+    "gpuxpbd_get_garment_max_stretch",
+    "gpuxpbd_get_vertex_stretch_ratios",
+    "gpuxpbd_reset_state",
+    "gpuxpbd_step_frame",
+)
+
 
 class GpuXpbdParams(ctypes.Structure):
     _fields_ = [
@@ -66,6 +105,12 @@ class GpuXpbdParams(ctypes.Structure):
         ("enable_ground", ctypes.c_int),
         ("ground_z", ctypes.c_float),
         ("ground_friction", ctypes.c_float),
+        ("constraint_damping", ctypes.c_float),
+        ("enable_pressure", ctypes.c_int),
+        ("pressure", ctypes.c_float),
+        ("volume_scale", ctypes.c_float),
+        ("volume_compliance", ctypes.c_float),
+        ("pad_params0", ctypes.c_int),
     ]
 
 
@@ -123,7 +168,44 @@ class GpuXpbdGarmentConfig(ctypes.Structure):
         ("enable_ground", ctypes.c_int),
         ("ground_z", ctypes.c_float),
         ("ground_friction", ctypes.c_float),
+        ("constraint_damping", ctypes.c_float),
+        ("enable_pressure", ctypes.c_int),
+        ("pressure", ctypes.c_float),
+        ("volume_scale", ctypes.c_float),
+        ("volume_compliance", ctypes.c_float),
+        ("rest_volume", ctypes.c_float),
     ]
+
+
+class GpuXpbdForceEffector(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int),
+        ("garment_mask", ctypes.c_uint32),
+        ("strength", ctypes.c_float),
+        ("flow", ctypes.c_float),
+        ("pos", ctypes.c_float * 3),
+        ("size", ctypes.c_float),
+        ("dir", ctypes.c_float * 3),
+        ("noise", ctypes.c_float),
+        ("min_dist", ctypes.c_float),
+        ("max_dist", ctypes.c_float),
+        ("falloff_exp", ctypes.c_float),
+        ("phase", ctypes.c_float),
+    ]
+
+
+class EffectorPlan(list):
+    """List of `GpuXpbdForceEffector` paired with an arbitrary-length per-garment effector bitmask array."""
+
+    def __init__(
+        self,
+        effectors: Sequence[GpuXpbdForceEffector] = (),
+        garment_masks: Optional[np.ndarray] = None,
+    ) -> None:
+        super().__init__(effectors)
+        self.garment_masks: Optional[np.ndarray] = (
+            np.ascontiguousarray(garment_masks, dtype=np.uint32) if garment_masks is not None else None
+        )
 
 
 @dataclass(frozen=True)
@@ -142,6 +224,49 @@ class GpuDeviceInfo:
 _DLL_CACHE: Optional[ctypes.CDLL] = None
 
 
+def validate_native_library_abi(lib: ctypes.CDLL, dll_path: Optional[Path] = None) -> None:
+    """Strictly validates native library exported symbols, ABI version, and C struct sizes."""
+    loc = f" ({dll_path.name})" if dll_path is not None else ""
+    missing = [sym for sym in REQUIRED_NATIVE_SYMBOLS if not hasattr(lib, sym)]
+    if missing:
+        raise RuntimeError(
+            f"Native library{loc} is missing required ABI v{EXPECTED_ABI_VERSION} symbol(s): "
+            f"{', '.join(missing[:6])}{'...' if len(missing) > 6 else ''}. "
+            f"Rebuild native binary via 'python build.py'."
+        )
+
+    lib.gpuxpbd_abi_version.argtypes = []
+    lib.gpuxpbd_abi_version.restype = ctypes.c_int
+    lib.gpuxpbd_sizeof_params.argtypes = []
+    lib.gpuxpbd_sizeof_params.restype = ctypes.c_int
+    lib.gpuxpbd_sizeof_stats.argtypes = []
+    lib.gpuxpbd_sizeof_stats.restype = ctypes.c_int
+    lib.gpuxpbd_sizeof_garment_config.argtypes = []
+    lib.gpuxpbd_sizeof_garment_config.restype = ctypes.c_int
+    lib.gpuxpbd_sizeof_effector.argtypes = []
+    lib.gpuxpbd_sizeof_effector.restype = ctypes.c_int
+
+    dll_abi = int(lib.gpuxpbd_abi_version())
+    if dll_abi != EXPECTED_ABI_VERSION:
+        raise RuntimeError(
+            f"ABI version mismatch{loc}: Python expects ABI {EXPECTED_ABI_VERSION}, "
+            f"native library reports ABI {dll_abi}. Rebuild native binary via 'python build.py'."
+        )
+
+    checks = (
+        ("GpuXpbdParams", ctypes.sizeof(GpuXpbdParams), int(lib.gpuxpbd_sizeof_params())),
+        ("GpuXpbdGarmentConfig", ctypes.sizeof(GpuXpbdGarmentConfig), int(lib.gpuxpbd_sizeof_garment_config())),
+        ("GpuXpbdStats", ctypes.sizeof(GpuXpbdStats), int(lib.gpuxpbd_sizeof_stats())),
+        ("GpuXpbdForceEffector", ctypes.sizeof(GpuXpbdForceEffector), int(lib.gpuxpbd_sizeof_effector())),
+    )
+    for sname, py_sz, c_sz in checks:
+        if py_sz != c_sz:
+            raise RuntimeError(
+                f"ABI struct size mismatch on {sname}{loc}: Python={py_sz} vs native={c_sz}. "
+                f"Rebuild native binary via 'python build.py'."
+            )
+
+
 def _load_dll() -> ctypes.CDLL:
     global _DLL_CACHE
     if _DLL_CACHE is not None:
@@ -153,29 +278,7 @@ def _load_dll() -> ctypes.CDLL:
         raise FileNotFoundError(f"Native GPU solver library not found: {dll_path}")
 
     lib = ctypes.CDLL(str(dll_path))
-
-    lib.gpuxpbd_abi_version.argtypes = []
-    lib.gpuxpbd_abi_version.restype = ctypes.c_int
-    lib.gpuxpbd_sizeof_params.argtypes = []
-    lib.gpuxpbd_sizeof_params.restype = ctypes.c_int
-    lib.gpuxpbd_sizeof_stats.argtypes = []
-    lib.gpuxpbd_sizeof_stats.restype = ctypes.c_int
-    lib.gpuxpbd_sizeof_garment_config.argtypes = []
-    lib.gpuxpbd_sizeof_garment_config.restype = ctypes.c_int
-
-    if ctypes.sizeof(GpuXpbdParams) != lib.gpuxpbd_sizeof_params():
-        raise RuntimeError(
-            f"ABI mismatch on GpuXpbdParams: Python={ctypes.sizeof(GpuXpbdParams)} vs DLL={lib.gpuxpbd_sizeof_params()}"
-        )
-    if ctypes.sizeof(GpuXpbdStats) != lib.gpuxpbd_sizeof_stats():
-        raise RuntimeError(
-            f"ABI mismatch on GpuXpbdStats: Python={ctypes.sizeof(GpuXpbdStats)} vs DLL={lib.gpuxpbd_sizeof_stats()}"
-        )
-    if ctypes.sizeof(GpuXpbdGarmentConfig) != lib.gpuxpbd_sizeof_garment_config():
-        raise RuntimeError(
-            f"ABI mismatch on GpuXpbdGarmentConfig: Python={ctypes.sizeof(GpuXpbdGarmentConfig)} "
-            f"vs DLL={lib.gpuxpbd_sizeof_garment_config()}"
-        )
+    validate_native_library_abi(lib, dll_path)
 
     lib.gpuxpbd_get_last_error.argtypes = []
     lib.gpuxpbd_get_last_error.restype = ctypes.c_char_p
@@ -263,6 +366,30 @@ def _load_dll() -> ctypes.CDLL:
 
     lib.gpuxpbd_set_vertex_maps.argtypes = [ctypes.c_void_p, f_ptr, f_ptr, f_ptr, f_ptr]
     lib.gpuxpbd_set_vertex_maps.restype = ctypes.c_int
+
+    if hasattr(lib, "gpuxpbd_set_extra_vertex_maps"):
+        lib.gpuxpbd_set_extra_vertex_maps.argtypes = [ctypes.c_void_p, f_ptr, f_ptr]
+        lib.gpuxpbd_set_extra_vertex_maps.restype = ctypes.c_int
+
+    if hasattr(lib, "gpuxpbd_set_collider_tri_props"):
+        lib.gpuxpbd_set_collider_tri_props.argtypes = [ctypes.c_void_p, ctypes.c_int, f_ptr]
+        lib.gpuxpbd_set_collider_tri_props.restype = ctypes.c_int
+
+    if hasattr(lib, "gpuxpbd_set_force_effectors"):
+        lib.gpuxpbd_set_force_effectors.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(GpuXpbdForceEffector),
+        ]
+        lib.gpuxpbd_set_force_effectors.restype = ctypes.c_int
+
+    if hasattr(lib, "gpuxpbd_set_garment_effector_masks"):
+        lib.gpuxpbd_set_garment_effector_masks.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.gpuxpbd_set_garment_effector_masks.restype = ctypes.c_int
 
     if hasattr(lib, "gpuxpbd_set_pin_weights"):
         lib.gpuxpbd_set_pin_weights.argtypes = [ctypes.c_void_p, f_ptr]
@@ -387,6 +514,9 @@ class GpuClothSolver:
         bend_compliance_mult: Optional[np.ndarray] = None,
         thickness_mult: Optional[np.ndarray] = None,
         friction_mult: Optional[np.ndarray] = None,
+        shrink_mult: Optional[np.ndarray] = None,
+        mass_mult: Optional[np.ndarray] = None,
+        collider_tri_props: Optional[np.ndarray] = None,
         garment_ids: Optional[np.ndarray] = None,
         garment_densities: Optional[Sequence[float]] = None,
         garment_weld_tols: Optional[Sequence[float]] = None,
@@ -413,6 +543,7 @@ class GpuClothSolver:
         num_cv = int(cv_c.shape[0]) if cv_c is not None else 0
         num_ct = int(ct_c.shape[0]) if ct_c is not None else 0
         self.num_collider_verts = num_cv
+        self.num_collider_tris = num_ct
 
         n_g = len(garment_densities) if garment_densities is not None else 1
         gid_c, gid_p = _as_i32_ptr(garment_ids)
@@ -470,6 +601,10 @@ class GpuClothSolver:
                 thickness_mult=thickness_mult,
                 friction_mult=friction_mult,
             )
+        if shrink_mult is not None or mass_mult is not None:
+            self.set_extra_vertex_maps(shrink_mult=shrink_mult, mass_mult=mass_mult)
+        if collider_tri_props is not None and self.num_collider_tris > 0:
+            self.set_collider_tri_props(collider_tri_props)
 
     def close(self) -> None:
         if self._handle:
@@ -533,6 +668,90 @@ class GpuClothSolver:
         fm_c, fm_p = _as_f32_ptr(friction_mult)
         if not self._lib.gpuxpbd_set_vertex_maps(self._handle, sc_p, bc_p, tm_p, fm_p):
             raise RuntimeError(f"gpuxpbd_set_vertex_maps failed: {get_last_error()}")
+
+    def set_extra_vertex_maps(
+        self,
+        shrink_mult: Optional[np.ndarray] = None,
+        mass_mult: Optional[np.ndarray] = None,
+    ) -> None:
+        """Uploads per-vertex `Shrink` rest-length multipliers and/or `Mass` multipliers onto GPU."""
+        if not self._handle:
+            raise RuntimeError("Solver is closed")
+        fn = getattr(self._lib, "gpuxpbd_set_extra_vertex_maps", None)
+        if fn is None:
+            return
+        for name, arr in (("shrink_mult", shrink_mult), ("mass_mult", mass_mult)):
+            if arr is not None and arr.size != self.num_render_verts:
+                raise ValueError(
+                    f"{name} length ({arr.size}) must equal num_render_verts ({self.num_render_verts})"
+                )
+        sh_c, sh_p = _as_f32_ptr(shrink_mult)
+        mm_c, mm_p = _as_f32_ptr(mass_mult)
+        if not fn(self._handle, sh_p, mm_p):
+            raise RuntimeError(f"gpuxpbd_set_extra_vertex_maps failed: {get_last_error()}")
+
+    def set_collider_tri_props(self, tri_props: Optional[np.ndarray] = None) -> None:
+        """Uploads per-collider-triangle `(margin, friction)` overrides (`< 0` = inherit garment default)."""
+        if not self._handle:
+            raise RuntimeError("Solver is closed")
+        fn = getattr(self._lib, "gpuxpbd_set_collider_tri_props", None)
+        if fn is None or self.num_collider_tris <= 0:
+            return
+        if tri_props is not None:
+            if tri_props.shape != (self.num_collider_tris, 2):
+                raise ValueError(
+                    f"tri_props shape {tri_props.shape} must equal ({self.num_collider_tris}, 2)"
+                )
+            tp_c, tp_p = _as_f32_ptr(tri_props)
+        else:
+            tp_c, tp_p = None, None
+        if not fn(self._handle, self.num_collider_tris, tp_p):
+            raise RuntimeError(f"gpuxpbd_set_collider_tri_props failed: {get_last_error()}")
+
+    def set_force_effectors(
+        self,
+        effectors: Sequence[GpuXpbdForceEffector] = (),
+        *,
+        garment_effector_masks: Optional[np.ndarray] = None,
+    ) -> None:
+        """Uploads up to `MAX_FORCE_EFFECTORS` spatial Force Field effectors and per-garment ownership masks."""
+        if not self._handle:
+            raise RuntimeError("Solver is closed")
+        if len(effectors) > MAX_FORCE_EFFECTORS:
+            raise ValueError(
+                f"Active Force Field effectors ({len(effectors)}) exceed MAX_FORCE_EFFECTORS ({MAX_FORCE_EFFECTORS})"
+            )
+        fn = getattr(self._lib, "gpuxpbd_set_force_effectors", None)
+        if fn is None:
+            return
+        mask_arr = (
+            garment_effector_masks
+            if garment_effector_masks is not None
+            else getattr(effectors, "garment_masks", None)
+        )
+        m_fn = getattr(self._lib, "gpuxpbd_set_garment_effector_masks", None)
+        if m_fn is not None:
+            if mask_arr is not None:
+                m_c = np.ascontiguousarray(mask_arr, dtype=np.uint32)
+                if m_c.size != self.num_garments:
+                    raise ValueError(
+                        f"garment_effector_masks length ({m_c.size}) must equal num_garments ({self.num_garments})"
+                    )
+                m_p = m_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+                if not m_fn(self._handle, self.num_garments, m_p):
+                    raise RuntimeError(f"gpuxpbd_set_garment_effector_masks failed: {get_last_error()}")
+            else:
+                if not m_fn(self._handle, 0, None):
+                    raise RuntimeError(f"gpuxpbd_set_garment_effector_masks(reset) failed: {get_last_error()}")
+
+        n = len(effectors)
+        if n <= 0:
+            if not fn(self._handle, 0, None):
+                raise RuntimeError(f"gpuxpbd_set_force_effectors(0) failed: {get_last_error()}")
+            return
+        c_arr = (GpuXpbdForceEffector * n)(*effectors)
+        if not fn(self._handle, n, c_arr):
+            raise RuntimeError(f"gpuxpbd_set_force_effectors failed: {get_last_error()}")
 
     def set_pin_weights(self, pin_weights: Optional[np.ndarray]) -> None:
         """Dynamically updates per-vertex pin weights `[0..1]` on GPU without rebuilding topology."""

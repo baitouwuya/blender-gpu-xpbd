@@ -407,6 +407,9 @@ struct GarmentConfig {
     float collision_margin, body_friction;
     int enable_ground;
     float ground_z, ground_friction;
+    float constraint_damping;
+    int enable_pressure;
+    float pressure, volume_scale, volume_compliance, rest_volume;
 };
 
 struct DistPC {
@@ -427,6 +430,7 @@ kernel void main0(
     const device float* inv_mass_eff [[buffer(5)]],
     device float* lambdas [[buffer(6)]],
     device packed_float3* pos [[buffer(7)]],
+    const device packed_float3* prev_pos [[buffer(8)]],
     constant DistPC& pc [[buffer(30)]],
     uint gid [[thread_position_in_grid]]
 ) {
@@ -466,7 +470,15 @@ kernel void main0(
     }
 
     float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
-    float dlam = fma(-eff_comp, lam, -C) / (w_sum + eff_comp);
+    float gamma = (pc.constraint_kind == 2) ? 0.0f : fmax(0.0f, gp.constraint_damping);
+    float dlam;
+    if (gamma > 0.0f) {
+        float3 dv = (p0 - float3(prev_pos[uv.x])) - (p1 - float3(prev_pos[uv.y]));
+        float damp_c = gamma * (dot(diff, dv) * inv_len);
+        dlam = (fma(-eff_comp, lam, -C) - damp_c) / ((1.0f + gamma) * w_sum + eff_comp);
+    } else {
+        dlam = fma(-eff_comp, lam, -C) / (w_sum + eff_comp);
+    }
     if (is_diag_unilateral) {
         float new_lam = fmin(0.0f, lam + dlam);
         dlam = new_lam - lam;
@@ -502,6 +514,9 @@ struct GarmentConfig {
     float collision_margin, body_friction;
     int enable_ground;
     float ground_z, ground_friction;
+    float constraint_damping;
+    int enable_pressure;
+    float pressure, volume_scale, volume_compliance, rest_volume;
 };
 
 struct BendPC {
@@ -520,6 +535,7 @@ kernel void main0(
     const device float* inv_mass_eff [[buffer(5)]],
     device packed_float3* pos [[buffer(6)]],
     device float* lambdas [[buffer(7)]],
+    const device packed_float3* prev_pos [[buffer(8)]],
     constant BendPC& pc [[buffer(30)]],
     uint gid [[thread_position_in_grid]]
 ) {
@@ -594,10 +610,23 @@ kernel void main0(
     float w_sum = w0 * length_squared(g0) + w1 * length_squared(g1) + w2 * length_squared(g2) + w3 * length_squared(g3);
     if (w_sum <= 1e-12f) return;
 
-    float base_bend = garments[garment_id[q.x]].bend_compliance * 64.0f;
+    constant GarmentConfig& gp = garments[garment_id[q.x]];
+    float base_bend = gp.bend_compliance * 64.0f;
     float eff_comp = (base_bend * pc.inv_dt2) * comp_mult[cid];
     float lam = (pc.is_first_iter != 0) ? 0.0f : lambdas[cid];
-    float dlam = fma(-eff_comp, lam, -C) / (w_sum + eff_comp);
+    float gamma = fmax(0.0f, gp.constraint_damping);
+    float dlam;
+    if (gamma > 0.0f) {
+        float damp_c = gamma * (
+            dot(g0, p0 - float3(prev_pos[q.x])) +
+            dot(g1, p1 - float3(prev_pos[q.y])) +
+            dot(g2, p2 - float3(prev_pos[q.z])) +
+            dot(g3, p3 - float3(prev_pos[q.w]))
+        );
+        dlam = (fma(-eff_comp, lam, -C) - damp_c) / ((1.0f + gamma) * w_sum + eff_comp);
+    } else {
+        dlam = fma(-eff_comp, lam, -C) / (w_sum + eff_comp);
+    }
     float step_lam = 0.30f * dlam;
     lambdas[cid] = lam + step_lam;
 

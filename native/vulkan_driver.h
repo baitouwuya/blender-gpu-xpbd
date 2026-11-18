@@ -719,6 +719,9 @@ enum VkKernelId : int {
     VKK_SH_SOLVE_EE,
     VKK_SH_APPLY_SC,
     VKK_SOLVE_CONTACTS,
+    VKK_VOL_ACCUM,
+    VKK_VOL_DENOM,
+    VKK_VOL_APPLY,
     VKK_UPDATE_VEL,
     VKK_REDUCE_STRETCH,
     VKK_SCATTER_RENDER,
@@ -883,7 +886,7 @@ struct VulkanSharedRuntime {
             VkPhysicalDeviceMemoryProperties mp{};
             api.vkGetPhysicalDeviceProperties(pd, &p);
             api.vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-            if (p.limits.maxPerStageDescriptorStorageBuffers < 27) continue;
+            if (p.limits.maxPerStageDescriptorStorageBuffers < 28) continue;
 
             uint32_t qf_cnt = 0;
             api.vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_cnt, nullptr);
@@ -991,15 +994,15 @@ struct VulkanSharedRuntime {
             SPEC_ENTRY(g_spv_build_coll_leaves, 8,  8),
             SPEC_ENTRY(g_spv_norm_coll,         2,  4),
             SPEC_ENTRY(g_spv_refit_bvh_level,   5,  8),
-            SPEC_ENTRY(g_spv_init_cloth_side,  15,  8),
-            SPEC_ENTRY(g_spv_detect_contacts,  27, 16),
+            SPEC_ENTRY(g_spv_init_cloth_side,  19, 16),
+            SPEC_ENTRY(g_spv_detect_contacts,  28, 24),
             SPEC_ENTRY(g_spv_aerodynamics,      6,  4),
-            SPEC_ENTRY(g_spv_predict,          13, 12),
-            SPEC_ENTRY(g_spv_solve_dist_gs,     8, 24),
-            SPEC_ENTRY(g_spv_solve_dist_jacobi,10, 24),
+            SPEC_ENTRY(g_spv_predict,          15, 16),
+            SPEC_ENTRY(g_spv_solve_dist_gs,     9, 24),
+            SPEC_ENTRY(g_spv_solve_dist_jacobi,11, 24),
             SPEC_ENTRY(g_spv_apply_jacobi,      3,  8),
-            SPEC_ENTRY(g_spv_solve_bend_gs,     8, 16),
-            SPEC_ENTRY(g_spv_solve_bend_jacobi,10, 16),
+            SPEC_ENTRY(g_spv_solve_bend_gs,     9, 16),
+            SPEC_ENTRY(g_spv_solve_bend_jacobi,11, 16),
             SPEC_ENTRY(g_spv_pins_tethers,     12, 16),
             SPEC_ENTRY(g_spv_sh_count,          5, 12),
             SPEC_ENTRY(g_spv_sh_scan_blocks,    3,  0),
@@ -1010,6 +1013,9 @@ struct VulkanSharedRuntime {
             SPEC_ENTRY(g_spv_sh_solve_ee,      18, 28),
             SPEC_ENTRY(g_spv_sh_apply_sc,       5,  8),
             SPEC_ENTRY(g_spv_solve_contacts,   12, 12),
+            SPEC_ENTRY(g_spv_vol_accum,         7,  4),
+            SPEC_ENTRY(g_spv_vol_denom,         6,  4),
+            SPEC_ENTRY(g_spv_vol_apply,         7,  8),
             SPEC_ENTRY(g_spv_update_vel,       15, 16),
             SPEC_ENTRY(g_spv_reduce_stretch,    6,  4),
             SPEC_ENTRY(g_spv_scatter_render,    5,  4),

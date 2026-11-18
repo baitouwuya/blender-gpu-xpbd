@@ -256,6 +256,7 @@ struct HostBvh {
 struct PreparedColliderTopology {
     int num_weld_verts = 0;
     int num_bvh_nodes = 0;
+    int num_comps = 0;
     int open_edges = 0;
     int nonmanifold_edges = 0;
     float max_edge = 0.0f;
@@ -481,8 +482,10 @@ inline bool prepare_collider_topology(
         comp_tris.reserve(num_coll_tris);
         bfs_q.reserve(num_coll_tris);
 
+        int next_comp_id = 0;
         for (int start = 0; start < num_coll_tris; ++start) {
             if (visited[start]) continue;
+            int cur_comp_id = std::min(next_comp_id++, 0x007FFFFF);
             comp_tris.clear();
             bfs_q.clear();
             visited[start] = 1;
@@ -522,12 +525,13 @@ inline bool prepare_collider_topology(
                 }
             }
 
-            if (comp_area > 1e-12 && (comp_open_perim / std::sqrt(comp_area)) > 3.3) {
-                for (int t_idx : comp_tris) {
-                    out.tri_open_mask[t_idx] |= 128;
-                }
+            bool is_thin = (comp_area > 1e-12 && (comp_open_perim / std::sqrt(comp_area)) > 3.3);
+            int comp_bits = (cur_comp_id << 8) | (is_thin ? 128 : 0);
+            for (int t_idx : comp_tris) {
+                out.tri_open_mask[t_idx] |= comp_bits;
             }
         }
+        out.num_comps = next_comp_id;
     }
 
     // 4. Build 3-axis 8-bin SAH BVH
@@ -611,7 +615,7 @@ inline bool prepare_collider_topology(
                 }
                 int cand = out.bvh.tri_idx[node];
                 if (cand >= 0) {
-                    if (cand == t) continue;
+                    if (cand == t || (out.tri_open_mask[cand] >> 8) != (out.tri_open_mask[t] >> 8)) continue;
                     int k0 = coll_tris[cand * 3 + 0];
                     int k1 = coll_tris[cand * 3 + 1];
                     int k2 = coll_tris[cand * 3 + 2];

@@ -9,7 +9,7 @@ const int GPUXPBD_SH_MAX_CELL_TRIS = 256;
 const float GPUXPBD_FP_SCALE = 1048576.0;
 const float GPUXPBD_INV_FP_SCALE = 1.0 / 1048576.0;
 
-// 34 scalar 4-byte fields (136 bytes) — 100% identical binary layout to C++ GpuXpbdGarmentConfig
+// 40 scalar 4-byte fields (160 bytes) — 100% identical binary layout to C++ GpuXpbdGarmentConfig
 struct GarmentConfig {
     float stretch_compliance;
     float bend_compliance;
@@ -49,6 +49,36 @@ struct GarmentConfig {
     int enable_ground;
     float ground_z;
     float ground_friction;
+
+    float constraint_damping;
+    int enable_pressure;
+    float pressure;
+    float volume_scale;
+    float volume_compliance;
+    float rest_volume;
+};
+
+// 16 scalar 4-byte fields (64 bytes) — 100% identical binary layout to C++ GpuXpbdForceEffector
+struct ForceEffector {
+    int kind;
+    uint garment_mask;
+    float strength;
+    float flow;
+
+    float pos_x;
+    float pos_y;
+    float pos_z;
+    float size;
+
+    float dir_x;
+    float dir_y;
+    float dir_z;
+    float noise;
+
+    float min_dist;
+    float max_dist;
+    float falloff_exp;
+    float phase;
 };
 
 vec3 v3_normalize_safe(vec3 a, vec3 fallback) {
@@ -376,7 +406,9 @@ void main() {
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     int num_verts;
+    int rc_slots;
     float cloth_avg_edge;
+    float max_coll_margin;
 } pc;
 layout(std430, binding = 0) readonly buffer B0 { float pos[]; };
 layout(std430, binding = 1) readonly buffer B_CT { int coll_tris[]; };
@@ -393,13 +425,19 @@ layout(std430, binding = 11) readonly buffer B_BR { int bvh_right[]; };
 layout(std430, binding = 12) readonly buffer B_BT { int bvh_tri[]; };
 layout(std430, binding = 13) buffer B13 { int cloth_side[]; };
 layout(std430, binding = 14) buffer B14 { float rest_clearance[]; };
+layout(std430, binding = 15) readonly buffer B15 { int garment_id[]; };
+layout(std430, binding = 16) readonly buffer B16 { GarmentConfig garments[]; };
+layout(std430, binding = 17) readonly buffer B17 { float thick_mult[]; };
+layout(std430, binding = 18) readonly buffer B18 { float coll_tri_mat[]; };
 #else
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     int num_verts;
     int has_collider_bvh;
+    int rc_slots;
     float dt;
     float cloth_avg_edge;
+    float max_coll_margin;
 } pc;
 layout(std430, binding = 0) readonly buffer B0 { int garment_id[]; };
 layout(std430, binding = 1) readonly buffer B1 { GarmentConfig garments[]; };
@@ -428,6 +466,7 @@ layout(std430, binding = 23) buffer B23 { float contact_point[]; };
 layout(std430, binding = 24) buffer B24 { float contact_normal[]; };
 layout(std430, binding = 25) buffer B25 { float contact_vel[]; };
 layout(std430, binding = 26) buffer B26 { float contact_pushed[]; };
+layout(std430, binding = 27) readonly buffer B27 { float coll_tri_mat[]; };
 #endif
 
 vec3 load_coll_pos(int idx) { int o = idx * 3; return vec3(coll_pos[o], coll_pos[o + 1], coll_pos[o + 2]); }
@@ -569,17 +608,27 @@ void main() {
     int i = int(gl_GlobalInvocationID.x);
     if (i >= pc.num_verts) return;
 
-    float avg_e = max(1e-5, pc.cloth_avg_edge);
-    float init_search = avg_e * 17.0;
-    float fall_rc = avg_e * 65.0;
+    int gid = garment_id[i];
+    GarmentConfig gp = garments[gid];
+    float tm = thick_mult[i];
+    float avg_e = max(1e-5, (gp.avg_edge_length > 1e-5) ? gp.avg_edge_length : pc.cloth_avg_edge);
+    float min_rc = 0.13 * avg_e;
+    float rc_pad = 0.033 * avg_e;
+    float max_base_m = max(gp.collision_margin, pc.max_coll_margin);
+    float max_raw_m = max(1e-6, max_base_m + gp.cloth_thickness * tm);
+    float init_search = max(avg_e * 17.0, max_raw_m + avg_e);
 
     vec3 p = vec3(pos[i * 3 + 0], pos[i * 3 + 1], pos[i * 3 + 2]);
     vec3 q;
     float u, v, w, d2;
     int tri = find_closest_collider_point_bvh(p, init_search, q, u, v, w, d2);
+    float fall_rc = max(avg_e * 65.0, max_raw_m * 4.0);
+    int n_rc = (pc.rc_slots > 1) ? pc.rc_slots : 1;
+    for (int s = 0; s < n_rc; ++s) {
+        rest_clearance[s * pc.num_verts + i] = fall_rc;
+    }
     if (tri < 0) {
         cloth_side[i] = 1;
-        rest_clearance[i] = fall_rc;
         return;
     }
 
@@ -588,19 +637,136 @@ void main() {
     bool is_open;
     eval_surface_feature_normal(tri, u, v, w, face_n, pseudo_n, smooth_n, adj_tri, is_open);
 
-    float d0 = sqrt(d2);
-    float min_rc = 0.13 * avg_e;
-    float rc_pad = 0.033 * avg_e;
     bool is_thin_shell = ((coll_tri_open_mask[tri] & 128) != 0);
     if (is_open || is_thin_shell) {
         cloth_side[i] = 1;
-        rest_clearance[i] = (d0 > 0.10 * avg_e) ? max(min_rc, d0 - rc_pad) : fall_rc;
-        return;
+    } else {
+        float s = dot(p - q, pseudo_n);
+        cloth_side[i] = (s >= -0.20 * avg_e) ? 1 : 0;
     }
 
-    float s = dot(p - q, pseudo_n);
-    cloth_side[i] = (s >= -0.20 * avg_e) ? 1 : 0;
-    rest_clearance[i] = (s > 0.065 * avg_e) ? max(min_rc, d0 - rc_pad) : fall_rc;
+    if (n_rc == 1 && pc.max_coll_margin <= 0.0) {
+        float best_rc = fall_rc;
+        float d0 = sqrt(d2);
+        if (is_open || is_thin_shell) {
+            if (d0 > 0.10 * avg_e) {
+                best_rc = max(min_rc, d0 - rc_pad);
+            }
+        } else {
+            float s0 = dot(p - q, pseudo_n);
+            if (s0 > 0.065 * avg_e) {
+                best_rc = max(min_rc, d0 - rc_pad);
+            }
+        }
+        rest_clearance[i] = best_rc;
+    } else {
+        float r_check = max_raw_m + rc_pad;
+        float r_check2 = r_check * r_check;
+        int rc_cids[8] = int[8](-1, -1, -1, -1, -1, -1, -1, -1);
+        int rc_mqs[8] = int[8](-2, -2, -2, -2, -2, -2, -2, -2);
+        int rc_tris[8] = int[8](-1, -1, -1, -1, -1, -1, -1, -1);
+        float rc_d2[8] = float[8](1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30);
+        float rc_gaps[8] = float[8](1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30);
+        vec3 rc_q[8];
+        float rc_u[8];
+        float rc_v[8];
+        float rc_w[8];
+        int rc_n = 0;
+
+        int stack[64];
+        int sp = 0;
+        if (point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) <= r_check2) {
+            stack[sp++] = 0;
+        }
+        while (sp > 0) {
+            int node = stack[--sp];
+            if (point_aabb_dist_sq(p, load_bvh_min(node), load_bvh_max(node)) > r_check2) {
+                continue;
+            }
+            int ltri = bvh_tri[node];
+            if (ltri >= 0) {
+                float tri_m = coll_tri_mat[ltri * 2 + 0];
+                float base_m = (tri_m >= 0.0) ? tri_m : gp.collision_margin;
+                float raw_m = max(1e-6, base_m + gp.cloth_thickness * tm);
+                float lim_d = raw_m + rc_pad;
+                vec3 la = load_coll_pos(coll_tris[ltri * 3 + 0]);
+                vec3 lb = load_coll_pos(coll_tris[ltri * 3 + 1]);
+                vec3 lc_v = load_coll_pos(coll_tris[ltri * 3 + 2]);
+                float lu, lv, lw;
+                vec3 lq = closest_point_on_triangle(p, la, lb, lc_v, lu, lv, lw);
+                vec3 ldv = p - lq;
+                float ld2 = dot(ldv, ldv);
+                if (ld2 >= lim_d * lim_d) continue;
+
+                float lgap = sqrt(ld2) - raw_m;
+                int cid = (coll_tri_open_mask[ltri] >> 8);
+                int mq = (tri_m >= 0.0) ? int(tri_m * 10000.0 + 0.5) : -1;
+                int slot = -1;
+                for (int s = 0; s < rc_n; ++s) {
+                    if (rc_cids[s] == cid && rc_mqs[s] == mq) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    if (ld2 < rc_d2[slot]) {
+                        rc_tris[slot] = ltri; rc_d2[slot] = ld2; rc_gaps[slot] = lgap; rc_q[slot] = lq;
+                        rc_u[slot] = lu; rc_v[slot] = lv; rc_w[slot] = lw;
+                    }
+                } else if (rc_n < 8) {
+                    slot = rc_n++;
+                    rc_cids[slot] = cid; rc_mqs[slot] = mq; rc_tris[slot] = ltri;
+                    rc_d2[slot] = ld2; rc_gaps[slot] = lgap; rc_q[slot] = lq;
+                    rc_u[slot] = lu; rc_v[slot] = lv; rc_w[slot] = lw;
+                } else {
+                    int worst = 0;
+                    for (int s = 1; s < 8; ++s) {
+                        if (rc_gaps[s] > rc_gaps[worst]) worst = s;
+                    }
+                    if (lgap < rc_gaps[worst]) {
+                        rc_cids[worst] = cid; rc_mqs[worst] = mq; rc_tris[worst] = ltri;
+                        rc_d2[worst] = ld2; rc_gaps[worst] = lgap; rc_q[worst] = lq;
+                        rc_u[worst] = lu; rc_v[worst] = lv; rc_w[worst] = lw;
+                    }
+                }
+            } else {
+                int lc = bvh_left[node];
+                int rc = bvh_right[node];
+                if (point_aabb_dist_sq(p, load_bvh_min(lc), load_bvh_max(lc)) <= r_check2 && sp < 63) stack[sp++] = lc;
+                if (point_aabb_dist_sq(p, load_bvh_min(rc), load_bvh_max(rc)) <= r_check2 && sp < 63) stack[sp++] = rc;
+            }
+        }
+
+        for (int k = 0; k < rc_n; ++k) {
+            int cid = rc_cids[k];
+            int dst_slot = (n_rc > 1) ? cid : 0;
+            if (dst_slot < 0 || dst_slot >= n_rc) continue;
+
+            int ltri = rc_tris[k];
+            float ld0 = sqrt(rc_d2[k]);
+            vec3 lq = rc_q[k];
+            vec3 lfn, lpn, lsn;
+            int ladj;
+            bool lopen;
+            eval_surface_feature_normal(ltri, rc_u[k], rc_v[k], rc_w[k], lfn, lpn, lsn, ladj, lopen);
+            bool lthin = ((coll_tri_open_mask[ltri] & 128) != 0);
+            float cand_rc = fall_rc;
+            if (lopen || lthin) {
+                if (ld0 > 0.10 * avg_e) {
+                    cand_rc = max(min_rc, ld0 - rc_pad);
+                }
+            } else {
+                float ls = dot(p - lq, lpn);
+                if (ls > 0.065 * avg_e) {
+                    cand_rc = max(min_rc, ld0 - rc_pad);
+                }
+            }
+            int rc_idx = dst_slot * pc.num_verts + i;
+            if (cand_rc < rest_clearance[rc_idx]) {
+                rest_clearance[rc_idx] = cand_rc;
+            }
+        }
+    }
 }
 #endif
 
@@ -608,12 +774,22 @@ void main() {
 // 7. Detect Body Contacts
 // ===========================================================================
 #ifdef KERNEL_DETECT_CONTACTS
-void store_contact(int i, vec3 cp, vec3 cn, vec3 cv) {
-    int o = i * 3;
-    contact_active[i] = 1;
+void store_contact(int cidx, int act_code, vec3 cp, vec3 cn, vec3 cv) {
+    int o = cidx * 3;
+    contact_active[cidx] = act_code;
     contact_point[o + 0] = cp.x; contact_point[o + 1] = cp.y; contact_point[o + 2] = cp.z;
     contact_normal[o + 0] = cn.x; contact_normal[o + 1] = cn.y; contact_normal[o + 2] = cn.z;
     contact_vel[o + 0] = cv.x; contact_vel[o + 1] = cv.y; contact_vel[o + 2] = cv.z;
+}
+
+float load_comp_rc_allow(int cid, int vert_idx, float tm, float cloth_thickness) {
+    float base_rc = 1e6;
+    if (pc.rc_slots <= 1) {
+        base_rc = rest_clearance[vert_idx];
+    } else if (cid >= 0 && cid < pc.rc_slots) {
+        base_rc = rest_clearance[cid * pc.num_verts + vert_idx];
+    }
+    return (tm > 1.001) ? (base_rc + cloth_thickness * (tm - 1.0)) : base_rc;
 }
 
 void main() {
@@ -621,10 +797,12 @@ void main() {
     if (i >= pc.num_verts) return;
 
     contact_pushed[i] = 0.0;
+    int i1 = pc.num_verts + i;
     int gid = garment_id[i];
     GarmentConfig gp = garments[gid];
     if (pc.has_collider_bvh == 0 || gp.enable_body_collision == 0 || inv_mass_eff[i] <= 0.0) {
         contact_active[i] = 0;
+        contact_active[i1] = 0;
         return;
     }
 
@@ -633,94 +811,276 @@ void main() {
     vec3 p_prev = vec3(prev_pos[po + 0], prev_pos[po + 1], prev_pos[po + 2]);
     float tm = thick_mult[i];
     float avg_e = max(1e-5, gp.avg_edge_length);
-    float margin = max(1e-6, gp.collision_margin + gp.cloth_thickness * tm);
-    float rc_allow = (tm > 1.001) ? (rest_clearance[i] + gp.cloth_thickness * (tm - 1.0)) : rest_clearance[i];
-    float eff_margin = min(margin, rc_allow);
-    float margin_shift = margin - eff_margin;
+    float solver_margin = max(1e-6, gp.collision_margin + gp.cloth_thickness * tm);
     float step_move = length(p - p_prev);
-    float max_search = eff_margin + min(avg_e * 2.7, max(avg_e * 1.0, step_move * 2.0 + avg_e * 0.8));
+    float lookahead = min(avg_e * 2.7, max(avg_e * 1.0, step_move * 2.0 + avg_e * 0.8));
 
-    vec3 q;
-    float u, v, w, d2;
-    int tri = find_closest_collider_point_bvh(p, max_search, q, u, v, w, d2);
-    if (tri < 0) {
-        contact_active[i] = 0;
-        return;
-    }
+    int comp_ids[8] = int[8](-1, -1, -1, -1, -1, -1, -1, -1);
+    int comp_mqs[8] = int[8](-2, -2, -2, -2, -2, -2, -2, -2);
+    int comp_tris[8] = int[8](-1, -1, -1, -1, -1, -1, -1, -1);
+    float comp_d2[8] = float[8](1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30);
+    float comp_gaps[8] = float[8](1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30);
+    vec3 comp_q[8];
+    float comp_u[8];
+    float comp_v[8];
+    float comp_w[8];
+    int num_comps = 0;
 
-    vec3 face_n, pseudo_n, smooth_n;
-    int adj_tri;
-    bool is_open;
-    eval_surface_feature_normal(tri, u, v, w, face_n, pseudo_n, smooth_n, adj_tri, is_open);
-
-    vec3 dvec = p - q;
-    float dist = sqrt(d2);
-
-    int c0 = coll_tris[tri * 3 + 0];
-    int c1 = coll_tris[tri * 3 + 1];
-    int c2 = coll_tris[tri * 3 + 2];
-    vec3 v_coll = vec3(coll_vel[c0 * 3 + 0], coll_vel[c0 * 3 + 1], coll_vel[c0 * 3 + 2]) * u +
-                  vec3(coll_vel[c1 * 3 + 0], coll_vel[c1 * 3 + 1], coll_vel[c1 * 3 + 2]) * v +
-                  vec3(coll_vel[c2 * 3 + 0], coll_vel[c2 * 3 + 1], coll_vel[c2 * 3 + 2]) * w;
-
-    int open_mask = coll_tri_open_mask[tri];
-    bool is_thin_shell = ((open_mask & 128) != 0);
-
-    if (is_open || is_thin_shell) {
-        float rim_margin = is_thin_shell ? min(eff_margin, max(0.26 * avg_e, eff_margin * 0.55)) : eff_margin;
-        float rim_shift = margin - rim_margin;
-        if (dist < rim_margin * 1.6) {
-            vec3 a_prev = vec3(coll_pos_prev_sub[c0 * 3 + 0], coll_pos_prev_sub[c0 * 3 + 1], coll_pos_prev_sub[c0 * 3 + 2]);
-            vec3 b_prev = vec3(coll_pos_prev_sub[c1 * 3 + 0], coll_pos_prev_sub[c1 * 3 + 1], coll_pos_prev_sub[c1 * 3 + 2]);
-            vec3 c_prev = vec3(coll_pos_prev_sub[c2 * 3 + 0], coll_pos_prev_sub[c2 * 3 + 1], coll_pos_prev_sub[c2 * 3 + 2]);
-            vec3 q_prev = a_prev * u + b_prev * v + c_prev * w;
-            vec3 dvec_prev = p_prev - q_prev;
-            float prev_len = length(dvec_prev);
-
-            vec3 n_rim = (dist > 0.005 * avg_e) ? (dvec / dist) : smooth_n;
-            if (prev_len > 0.005 * avg_e && dot(n_rim, dvec_prev) < 0.0) {
-                n_rim = dvec_prev / prev_len;
-            }
-            store_contact(i, q - n_rim * rim_shift, n_rim, v_coll);
-        } else {
-            contact_active[i] = 0;
-        }
-        return;
-    }
-
-    float signed_dist = dot(dvec, pseudo_n);
-    if (signed_dist >= 0.0) {
-        if (dist < eff_margin * 1.8) {
-            vec3 n_out = (dist > 1e-6) ? (dvec / dist) : smooth_n;
-            if (dot(n_out, pseudo_n) < 0.1) n_out = smooth_n;
-            store_contact(i, q - n_out * margin_shift, n_out, v_coll);
-        } else {
-            contact_active[i] = 0;
+    if (pc.has_collider_bvh == 1) {
+        float rc_allow0 = load_comp_rc_allow(0, i, tm, gp.cloth_thickness);
+        float tri0_m = coll_tri_mat[0];
+        float base0_m = (tri0_m >= 0.0) ? tri0_m : gp.collision_margin;
+        float raw0_m = max(1e-6, base0_m + gp.cloth_thickness * tm);
+        float eff0_m = min(raw0_m, rc_allow0);
+        float single_rad = (tri0_m >= 0.0) ? max(eff0_m * 1.8, eff0_m + lookahead) : (eff0_m + lookahead);
+        vec3 q0;
+        float u0, v0, w0, d2_0;
+        int tri0 = find_closest_collider_point_bvh(p, single_rad, q0, u0, v0, w0, d2_0);
+        if (tri0 >= 0) {
+            comp_tris[0] = tri0;
+            comp_d2[0] = d2_0;
+            comp_q[0] = q0;
+            comp_u[0] = u0; comp_v[0] = v0; comp_w[0] = w0;
+            num_comps = 1;
         }
     } else {
-        if (cloth_side[i] <= 0 || (open_mask & 64) != 0) {
-            contact_active[i] = 0;
-            return;
-        }
-        vec3 a_prev = vec3(coll_pos_prev_sub[c0 * 3 + 0], coll_pos_prev_sub[c0 * 3 + 1], coll_pos_prev_sub[c0 * 3 + 2]);
-        vec3 b_prev = vec3(coll_pos_prev_sub[c1 * 3 + 0], coll_pos_prev_sub[c1 * 3 + 1], coll_pos_prev_sub[c1 * 3 + 2]);
-        vec3 c_prev = vec3(coll_pos_prev_sub[c2 * 3 + 0], coll_pos_prev_sub[c2 * 3 + 1], coll_pos_prev_sub[c2 * 3 + 2]);
-        vec3 q_prev = a_prev * u + b_prev * v + c_prev * w;
-        float s_prev = dot(p_prev - q_prev, pseudo_n);
+        float search_base_m = max(gp.collision_margin, pc.max_coll_margin);
+        float max_raw_m = max(1e-6, search_base_m + gp.cloth_thickness * tm);
+        float global_max_rad = max(max_raw_m * 1.8, max_raw_m + lookahead);
+        float global_max_rad2 = global_max_rad * global_max_rad;
 
-        if (s_prev >= -0.40 * avg_e) {
-            store_contact(i, q - smooth_n * margin_shift, smooth_n, v_coll);
-        } else {
-            vec3 p_safe = p_prev + v_coll * pc.dt;
-            vec3 back_dir = p_safe - p;
-            float b_len = length(back_dir);
-            if (b_len > 1e-6) {
-                vec3 n_retreat = back_dir / b_len;
-                store_contact(i, p_safe - n_retreat * margin, n_retreat, v_coll);
+        int stack[64];
+        int sp = 0;
+        if (point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) <= global_max_rad2) {
+            stack[sp++] = 0;
+        }
+
+        while (sp > 0) {
+            int node = stack[--sp];
+            if (point_aabb_dist_sq(p, load_bvh_min(node), load_bvh_max(node)) > global_max_rad2) {
+                continue;
+            }
+
+            int tri = bvh_tri[node];
+            if (tri >= 0) {
+                int cid = (coll_tri_open_mask[tri] >> 8);
+                float rc_allow_c = load_comp_rc_allow(cid, i, tm, gp.cloth_thickness);
+                float tri_m = coll_tri_mat[tri * 2 + 0];
+                float true_base_m = (tri_m >= 0.0) ? tri_m : gp.collision_margin;
+                float raw_m = max(1e-6, true_base_m + gp.cloth_thickness * tm);
+                float eff_margin = min(raw_m, rc_allow_c);
+                float tri_rad = max(eff_margin * 1.8, eff_margin + lookahead);
+
+                int c0 = coll_tris[tri * 3 + 0];
+                int c1 = coll_tris[tri * 3 + 1];
+                int c2 = coll_tris[tri * 3 + 2];
+                float u, v, w;
+                vec3 q = closest_point_on_triangle(
+                    p, load_coll_pos(c0), load_coll_pos(c1), load_coll_pos(c2), u, v, w
+                );
+                vec3 dvec_l = p - q;
+                float d2 = dot(dvec_l, dvec_l);
+                if (d2 >= tri_rad * tri_rad) continue;
+
+                float eff_gap = sqrt(d2) - eff_margin;
+                int mq = (tri_m >= 0.0) ? int(tri_m * 10000.0 + 0.5) : -1;
+                int slot = -1;
+                for (int s = 0; s < num_comps; ++s) {
+                    if (comp_ids[s] == cid && comp_mqs[s] == mq) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    if (d2 < comp_d2[slot]) {
+                        comp_tris[slot] = tri;
+                        comp_d2[slot] = d2;
+                        comp_gaps[slot] = eff_gap;
+                        comp_q[slot] = q;
+                        comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
+                    }
+                } else if (num_comps < 8) {
+                    slot = num_comps++;
+                    comp_ids[slot] = cid;
+                    comp_mqs[slot] = mq;
+                    comp_tris[slot] = tri;
+                    comp_d2[slot] = d2;
+                    comp_gaps[slot] = eff_gap;
+                    comp_q[slot] = q;
+                    comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
+                } else {
+                    int worst = 0;
+                    for (int s = 1; s < 8; ++s) {
+                        if (comp_gaps[s] > comp_gaps[worst]) worst = s;
+                    }
+                    if (eff_gap < comp_gaps[worst]) {
+                        comp_ids[worst] = cid;
+                        comp_mqs[worst] = mq;
+                        comp_tris[worst] = tri;
+                        comp_d2[worst] = d2;
+                        comp_gaps[worst] = eff_gap;
+                        comp_q[worst] = q;
+                        comp_u[worst] = u; comp_v[worst] = v; comp_w[worst] = w;
+                    }
+                }
             } else {
-                contact_active[i] = 0;
+                int lc = bvh_left[node];
+                int rc = bvh_right[node];
+                float dl = point_aabb_dist_sq(p, load_bvh_min(lc), load_bvh_max(lc));
+                float dr = point_aabb_dist_sq(p, load_bvh_min(rc), load_bvh_max(rc));
+                if (dl < dr) {
+                    if (dr <= global_max_rad2 && sp < 63) stack[sp++] = rc;
+                    if (dl <= global_max_rad2 && sp < 63) stack[sp++] = lc;
+                } else {
+                    if (dl <= global_max_rad2 && sp < 63) stack[sp++] = lc;
+                    if (dr <= global_max_rad2 && sp < 63) stack[sp++] = rc;
+                }
             }
         }
+    }
+
+    int best0_act = 0, best0_tri = 2147483647;
+    float best0_gap = 1e30;
+    vec3 best0_pt = p, best0_n = vec3(0.0, 0.0, 1.0), best0_vel = vec3(0.0);
+
+    int best1_act = 0, best1_tri = 2147483647;
+    float best1_gap = 1e30;
+    vec3 best1_pt = p, best1_n = vec3(0.0, 0.0, 1.0), best1_vel = vec3(0.0);
+
+    for (int k = 0; k < num_comps; ++k) {
+        int tri = comp_tris[k];
+        vec3 q = comp_q[k];
+        float u = comp_u[k], v = comp_v[k], w = comp_w[k];
+        float d2 = comp_d2[k];
+        float dist = sqrt(d2);
+        vec3 dvec = p - q;
+
+        int cid = (coll_tri_open_mask[tri] >> 8);
+        float rc_allow_k = load_comp_rc_allow(cid, i, tm, gp.cloth_thickness);
+        float tri_m = coll_tri_mat[tri * 2 + 0];
+        float true_base_m = (tri_m >= 0.0) ? tri_m : gp.collision_margin;
+        float raw_m = max(1e-6, true_base_m + gp.cloth_thickness * tm);
+        float eff_margin = min(raw_m, rc_allow_k);
+
+        vec3 face_n, pseudo_n, smooth_n;
+        int adj_tri;
+        bool is_open;
+        eval_surface_feature_normal(tri, u, v, w, face_n, pseudo_n, smooth_n, adj_tri, is_open);
+
+        int c0 = coll_tris[tri * 3 + 0];
+        int c1 = coll_tris[tri * 3 + 1];
+        int c2 = coll_tris[tri * 3 + 2];
+        vec3 v_coll = vec3(coll_vel[c0 * 3 + 0], coll_vel[c0 * 3 + 1], coll_vel[c0 * 3 + 2]) * u +
+                      vec3(coll_vel[c1 * 3 + 0], coll_vel[c1 * 3 + 1], coll_vel[c1 * 3 + 2]) * v +
+                      vec3(coll_vel[c2 * 3 + 0], coll_vel[c2 * 3 + 1], coll_vel[c2 * 3 + 2]) * w;
+
+        int open_mask = coll_tri_open_mask[tri];
+        bool is_thin_shell = ((open_mask & 128) != 0);
+
+        bool cand_ok = false;
+        float cand_gap = 1e30;
+        vec3 cand_pt = q;
+        vec3 cand_n = smooth_n;
+
+        if (is_open || is_thin_shell) {
+            float rim_margin = (is_thin_shell && tri_m < 0.0) ? min(eff_margin, max(0.26 * avg_e, eff_margin * 0.55)) : eff_margin;
+            if (dist < rim_margin * 1.6) {
+                float rim_shift = solver_margin - rim_margin;
+                vec3 a_prev = vec3(coll_pos_prev_sub[c0 * 3 + 0], coll_pos_prev_sub[c0 * 3 + 1], coll_pos_prev_sub[c0 * 3 + 2]);
+                vec3 b_prev = vec3(coll_pos_prev_sub[c1 * 3 + 0], coll_pos_prev_sub[c1 * 3 + 1], coll_pos_prev_sub[c1 * 3 + 2]);
+                vec3 c_prev = vec3(coll_pos_prev_sub[c2 * 3 + 0], coll_pos_prev_sub[c2 * 3 + 1], coll_pos_prev_sub[c2 * 3 + 2]);
+                vec3 q_prev = a_prev * u + b_prev * v + c_prev * w;
+                vec3 dvec_prev = p_prev - q_prev;
+                float prev_len = length(dvec_prev);
+
+                vec3 n_rim = (dist > 0.005 * avg_e) ? (dvec / dist) : smooth_n;
+                if (prev_len > 0.005 * avg_e && dot(n_rim, dvec_prev) < 0.0) {
+                    n_rim = dvec_prev / prev_len;
+                }
+                cand_ok = true;
+                cand_gap = dist - rim_margin;
+                cand_pt = q - n_rim * rim_shift;
+                cand_n = n_rim;
+            }
+        } else {
+            float signed_dist = dot(dvec, pseudo_n);
+            float margin_shift = solver_margin - eff_margin;
+            if (signed_dist >= 0.0) {
+                if (dist < eff_margin * 1.8) {
+                    vec3 n_out = (dist > 1e-6) ? (dvec / dist) : smooth_n;
+                    if (dot(n_out, pseudo_n) < 0.1) n_out = smooth_n;
+                    cand_ok = true;
+                    cand_gap = dist - eff_margin;
+                    cand_pt = q - n_out * margin_shift;
+                    cand_n = n_out;
+                }
+            } else if (cloth_side[i] > 0 && (open_mask & 64) == 0) {
+                vec3 a_prev = vec3(coll_pos_prev_sub[c0 * 3 + 0], coll_pos_prev_sub[c0 * 3 + 1], coll_pos_prev_sub[c0 * 3 + 2]);
+                vec3 b_prev = vec3(coll_pos_prev_sub[c1 * 3 + 0], coll_pos_prev_sub[c1 * 3 + 1], coll_pos_prev_sub[c1 * 3 + 2]);
+                vec3 c_prev = vec3(coll_pos_prev_sub[c2 * 3 + 0], coll_pos_prev_sub[c2 * 3 + 1], coll_pos_prev_sub[c2 * 3 + 2]);
+                vec3 q_prev = a_prev * u + b_prev * v + c_prev * w;
+                float s_prev = dot(p_prev - q_prev, pseudo_n);
+
+                if (s_prev >= -0.40 * avg_e) {
+                    cand_ok = true;
+                    cand_gap = -eff_margin + 0.10 * dist;
+                    cand_pt = q - smooth_n * margin_shift;
+                    cand_n = smooth_n;
+                } else {
+                    vec3 p_safe = p_prev + v_coll * pc.dt;
+                    vec3 back_dir = p_safe - p;
+                    float b_len = length(back_dir);
+                    if (b_len > 1e-6) {
+                        vec3 n_retreat = back_dir / b_len;
+                        cand_ok = true;
+                        cand_gap = 0.50 * eff_margin + dist;
+                        cand_pt = p_safe - n_retreat * solver_margin;
+                        cand_n = n_retreat;
+                    }
+                }
+            }
+        }
+
+        if (!cand_ok) continue;
+
+        float tri_f = coll_tri_mat[tri * 2 + 1];
+        float eff_base_fric = (tri_f < 0.0)
+            ? gp.body_friction
+            : ((gp.body_friction <= 0.0 || tri_f <= 0.0) ? 0.0 : sqrt(gp.body_friction * tri_f));
+        int act_code = (tri_f < 0.0) ? 1 : (2 + int(roundEven(clamp(eff_base_fric, 0.0, 10.0) * 65536.0)));
+
+        bool beats0 = (best0_act == 0) ||
+                      (cand_gap < best0_gap - 1e-7) ||
+                      (abs(cand_gap - best0_gap) <= 1e-7 && tri < best0_tri);
+        if (beats0) {
+            if (best0_act > 0 && dot(cand_n, best0_n) < 0.70) {
+                best1_act = best0_act; best1_tri = best0_tri; best1_gap = best0_gap;
+                best1_pt = best0_pt; best1_n = best0_n; best1_vel = best0_vel;
+            } else if (best1_act > 0 && dot(cand_n, best1_n) >= 0.70) {
+                best1_act = 0; best1_tri = 2147483647; best1_gap = 1e30;
+            }
+            best0_act = act_code; best0_tri = tri; best0_gap = cand_gap;
+            best0_pt = cand_pt; best0_n = cand_n; best0_vel = v_coll;
+        } else if (dot(cand_n, best0_n) < 0.70) {
+            bool beats1 = (best1_act == 0) ||
+                          (cand_gap < best1_gap - 1e-7) ||
+                          (abs(cand_gap - best1_gap) <= 1e-7 && tri < best1_tri);
+            if (beats1) {
+                best1_act = act_code; best1_tri = tri; best1_gap = cand_gap;
+                best1_pt = cand_pt; best1_n = cand_n; best1_vel = v_coll;
+            }
+        }
+    }
+
+    if (best0_act > 0) {
+        store_contact(i, best0_act, best0_pt, best0_n, best0_vel);
+    } else {
+        contact_active[i] = 0;
+    }
+    if (best1_act > 0) {
+        store_contact(i1, best1_act, best1_pt, best1_n, best1_vel);
+    } else {
+        contact_active[i1] = 0;
     }
 }
 #endif
@@ -752,7 +1112,9 @@ void main() {
     int i0 = sim_tris[t * 3 + 0];
     int gid = garment_id[i0];
     GarmentConfig gp = garments[gid];
-    if (gp.enable_wind == 0) return;
+    bool do_wind = (gp.enable_wind != 0);
+    bool do_press = (gp.enable_pressure != 0 && abs(gp.pressure) > 1e-6);
+    if (!do_wind && !do_press) return;
 
     int i1 = sim_tris[t * 3 + 1];
     int i2 = sim_tris[t * 3 + 2];
@@ -765,24 +1127,28 @@ void main() {
     float double_area = length(cross_e);
     if (double_area < 1e-10) return;
 
-    vec3 n = cross_e / double_area;
-    float area = 0.5 * double_area;
+    vec3 f_tot = do_press ? (cross_e * (0.5 * gp.pressure)) : vec3(0.0);
 
-    vec3 v0 = vec3(vel[i0 * 3 + 0], vel[i0 * 3 + 1], vel[i0 * 3 + 2]);
-    vec3 v1 = vec3(vel[i1 * 3 + 0], vel[i1 * 3 + 1], vel[i1 * 3 + 2]);
-    vec3 v2 = vec3(vel[i2 * 3 + 0], vel[i2 * 3 + 1], vel[i2 * 3 + 2]);
-    vec3 v_tri = (v0 + v1 + v2) * (1.0 / 3.0);
-    vec3 v_wind = vec3(gp.wind_vel_x, gp.wind_vel_y, gp.wind_vel_z);
-    vec3 v_rel = v_wind - v_tri;
-    float v_speed = length(v_rel);
-    if (v_speed < 1e-5) return;
+    if (do_wind) {
+        vec3 n = cross_e / double_area;
+        float area = 0.5 * double_area;
+        vec3 v0 = vec3(vel[i0 * 3 + 0], vel[i0 * 3 + 1], vel[i0 * 3 + 2]);
+        vec3 v1 = vec3(vel[i1 * 3 + 0], vel[i1 * 3 + 1], vel[i1 * 3 + 2]);
+        vec3 v2 = vec3(vel[i2 * 3 + 0], vel[i2 * 3 + 1], vel[i2 * 3 + 2]);
+        vec3 v_tri = (v0 + v1 + v2) * (1.0 / 3.0);
+        vec3 v_wind = vec3(gp.wind_vel_x, gp.wind_vel_y, gp.wind_vel_z);
+        vec3 v_rel = v_wind - v_tri;
+        float v_speed = length(v_rel);
+        if (v_speed >= 1e-5) {
+            float vn = dot(v_rel, n);
+            vec3 f_normal = n * (gp.air_drag * area * v_speed * vn);
+            vec3 v_tan = v_rel - n * vn;
+            vec3 f_lift = v_tan * (gp.air_lift * area * v_speed * abs(vn));
+            f_tot += f_normal + f_lift;
+        }
+    }
 
-    float vn = dot(v_rel, n);
-    vec3 f_normal = n * (gp.air_drag * area * v_speed * vn);
-    vec3 v_tan = v_rel - n * vn;
-    vec3 f_lift = v_tan * (gp.air_lift * area * v_speed * abs(vn));
-
-    vec3 f_third = (f_normal + f_lift) * (1.0 / 3.0);
+    vec3 f_third = f_tot * (1.0 / 3.0);
     add_force_fp(i0, f_third);
     add_force_fp(i1, f_third);
     add_force_fp(i2, f_third);
@@ -790,7 +1156,7 @@ void main() {
 #endif
 
 // ===========================================================================
-// 9. Semi-Implicit Prediction
+// 9. Semi-Implicit Prediction & Spatial Force Fields
 // ===========================================================================
 #ifdef KERNEL_PREDICT
 layout(local_size_x = 256) in;
@@ -798,6 +1164,7 @@ layout(push_constant) uniform PC {
     int num_verts;
     float dt;
     float alpha;
+    int num_effectors;
 } pc;
 layout(std430, binding = 0) readonly buffer B0 { int garment_id[]; };
 layout(std430, binding = 1) readonly buffer B1 { GarmentConfig garments[]; };
@@ -812,6 +1179,105 @@ layout(std430, binding = 9) buffer B9 { float vel[]; };
 layout(std430, binding = 10) buffer B10 { float vel_pred[]; };
 layout(std430, binding = 11) buffer B11 { float inv_mass_eff[]; };
 layout(std430, binding = 12) buffer B12 { float sc_pushed[]; };
+layout(std430, binding = 13) readonly buffer B13 { ForceEffector effectors[]; };
+layout(std430, binding = 14) readonly buffer B14 { uint garment_eff_mask[]; };
+
+float hash3_f32(int ix, int iy, int iz, uint seed) {
+    uint h = uint(ix) * 374761393u + uint(iy) * 668265263u + uint(iz) * 2147483647u + seed;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return float(h & 0x00FFFFFFu) * (2.0 / 16777215.0) - 1.0;
+}
+
+float smooth_value_noise3d(vec3 p, uint seed) {
+    ivec3 ip = ivec3(floor(p));
+    vec3 f = p - vec3(ip);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float c000 = hash3_f32(ip.x, ip.y, ip.z, seed);
+    float c100 = hash3_f32(ip.x + 1, ip.y, ip.z, seed);
+    float c010 = hash3_f32(ip.x, ip.y + 1, ip.z, seed);
+    float c110 = hash3_f32(ip.x + 1, ip.y + 1, ip.z, seed);
+    float c001 = hash3_f32(ip.x, ip.y, ip.z + 1, seed);
+    float c101 = hash3_f32(ip.x + 1, ip.y, ip.z + 1, seed);
+    float c011 = hash3_f32(ip.x, ip.y + 1, ip.z + 1, seed);
+    float c111 = hash3_f32(ip.x + 1, ip.y + 1, ip.z + 1, seed);
+    float x00 = mix(c000, c100, u.x);
+    float x10 = mix(c010, c110, u.x);
+    float x01 = mix(c001, c101, u.x);
+    float x11 = mix(c011, c111, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+vec3 eval_turbulence_vec3(vec3 q) {
+    vec3 q2 = q * 2.03;
+    return vec3(
+        smooth_value_noise3d(q, 0u) + 0.5 * smooth_value_noise3d(q2, 17u),
+        smooth_value_noise3d(q, 1013904223u) + 0.5 * smooth_value_noise3d(q2, 1013904241u),
+        smooth_value_noise3d(q, 2246822519u) + 0.5 * smooth_value_noise3d(q2, 2246822533u)
+    );
+}
+
+vec3 eval_spatial_effectors_acc(vec3 x, vec3 v, int gid, uint g_eff_mask, int num_eff) {
+    vec3 acc = vec3(0.0);
+    bool use_explicit_mask = ((g_eff_mask & 0x80000000u) != 0u);
+    if (use_explicit_mask && (g_eff_mask & 0x7FFFFFFFu) == 0u) {
+        return acc;
+    }
+    uint legacy_g_bit = (gid < 31) ? (1u << uint(gid)) : 0x80000000u;
+
+    for (int e = 0; e < num_eff; ++e) {
+        ForceEffector ef = effectors[e];
+        if (ef.kind <= 0) continue;
+        if (use_explicit_mask) {
+            if (e >= 31 || (g_eff_mask & (1u << uint(e))) == 0u) continue;
+        } else if (ef.garment_mask != 0u && (ef.garment_mask & legacy_g_bit) == 0u) {
+            continue;
+        }
+        vec3 epos = vec3(ef.pos_x, ef.pos_y, ef.pos_z);
+        vec3 edir = vec3(ef.dir_x, ef.dir_y, ef.dir_z);
+        vec3 r_vec = x - epos;
+        float r_len = length(r_vec);
+        if (ef.max_dist > 0.0 && r_len > ef.max_dist) continue;
+
+        float atten = 1.0;
+        if (ef.falloff_exp > 0.0) {
+            float d_eff = max(0.0, r_len - max(0.0, ef.min_dist));
+            atten = pow(1.0 + d_eff, -ef.falloff_exp);
+        }
+        if (atten <= 1e-6) continue;
+
+        if (ef.kind == 1) {
+            vec3 w_vel = edir * (ef.strength * atten);
+            if (ef.noise > 0.0) {
+                float inv_sz = 1.0 / max(0.05, ef.size);
+                vec3 q = x * inv_sz + vec3(ef.phase * 1.3, ef.phase * 0.9, ef.phase * 1.7);
+                w_vel += eval_turbulence_vec3(q) * (ef.noise * abs(ef.strength) * 0.35 * atten);
+            }
+            vec3 v_rel = w_vel - v;
+            acc += v_rel * (0.45 * length(v_rel));
+        } else if (ef.kind == 2) {
+            vec3 r_hat = (r_len > 1e-4) ? (r_vec / r_len) : vec3(0.0, 0.0, 1.0);
+            float core = r_len / (r_len + 0.02);
+            acc += (r_hat * (ef.strength * core) - v * ef.flow) * atten;
+        } else if (ef.kind == 3) {
+            float ax_proj = dot(r_vec, edir);
+            vec3 r_perp = r_vec - edir * ax_proj;
+            float rp_len = length(r_perp);
+            float r_core = max(0.04, ef.size * 0.20);
+            vec3 swirl = cross(edir, r_perp) / max(rp_len, r_core);
+            vec3 in_dir = (rp_len > 1e-4) ? (-r_perp / rp_len) : vec3(0.0);
+            acc += (swirl * ef.strength + in_dir * (ef.flow * abs(ef.strength))) * atten;
+        } else if (ef.kind == 4) {
+            float inv_sz = 1.0 / max(0.02, ef.size);
+            vec3 q = x * inv_sz + vec3(ef.phase * 1.7, ef.phase * 1.3, ef.phase * 2.1);
+            vec3 turb = eval_turbulence_vec3(q);
+            acc += (turb * ef.strength - v * ef.flow) * atten;
+        } else if (ef.kind == 5) {
+            acc += (-r_vec * ef.strength - v * ef.flow) * atten;
+        }
+    }
+    return acc;
+}
 
 void main() {
     int i = int(gl_GlobalInvocationID.x);
@@ -822,7 +1288,8 @@ void main() {
     vec3 x = vec3(pos[o + 0], pos[o + 1], pos[o + 2]);
     prev_pos[o + 0] = x.x; prev_pos[o + 1] = x.y; prev_pos[o + 2] = x.z;
 
-    GarmentConfig gp = garments[garment_id[i]];
+    int gid = garment_id[i];
+    GarmentConfig gp = garments[gid];
     float pw = pin_weight[i];
     float w = inv_mass[i];
 
@@ -849,7 +1316,11 @@ void main() {
     vec3 v = vec3(vel[o + 0], vel[o + 1], vel[o + 2]);
     v *= max(0.0, 1.0 - gp.damping * pc.dt);
     vec3 g = vec3(gp.gravity_x, gp.gravity_y, gp.gravity_z);
-    v += (g + f_ext * w) * pc.dt;
+    vec3 acc = g + f_ext * w;
+    if (pc.num_effectors > 0) {
+        acc += eval_spatial_effectors_acc(x, v, gid, garment_eff_mask[gid], pc.num_effectors);
+    }
+    v += acc * pc.dt;
 
     float sp2 = dot(v, v);
     if (gp.max_speed > 0.0 && sp2 > gp.max_speed * gp.max_speed) {
@@ -884,6 +1355,7 @@ layout(std430, binding = 4) readonly buffer B4 { GarmentConfig garments[]; };
 layout(std430, binding = 5) readonly buffer B5 { float inv_mass_eff[]; };
 layout(std430, binding = 6) buffer B6 { float lambdas[]; };
 layout(std430, binding = 7) buffer B7 { float pos[]; };
+layout(std430, binding = 8) readonly buffer B8 { float prev_pos[]; };
 
 void main() {
     int k = int(gl_GlobalInvocationID.x);
@@ -924,7 +1396,16 @@ void main() {
     }
 
     float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
-    float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    float gamma = (pc.constraint_kind == 2) ? 0.0 : max(0.0, gp.constraint_damping);
+    float dlam;
+    if (gamma > 0.0) {
+        vec3 pp0 = vec3(prev_pos[i0 * 3 + 0], prev_pos[i0 * 3 + 1], prev_pos[i0 * 3 + 2]);
+        vec3 pp1 = vec3(prev_pos[i1 * 3 + 0], prev_pos[i1 * 3 + 1], prev_pos[i1 * 3 + 2]);
+        float damp_c = gamma * (dot(diff, (p0 - pp0) - (p1 - pp1)) / len);
+        dlam = (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
+    } else {
+        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    }
     if (is_diag_unilateral) {
         float new_lam = min(0.0, lam + dlam);
         dlam = new_lam - lam;
@@ -969,6 +1450,7 @@ layout(std430, binding = 6) buffer B6 { float lambdas[]; };
 layout(std430, binding = 7) readonly buffer B7 { float pos[]; };
 layout(std430, binding = 8) buffer B8 { int jacobi_delta_fp[]; };
 layout(std430, binding = 9) buffer B9 { int jacobi_counts[]; };
+layout(std430, binding = 10) readonly buffer B10 { float prev_pos[]; };
 
 void accum_j(int vid, vec3 d) {
     int o = vid * 3;
@@ -1016,7 +1498,16 @@ void main() {
     }
 
     float eff_comp = (base_comp * pc.inv_dt2) * comp_mult[cid];
-    float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    float gamma = (pc.constraint_kind == 2) ? 0.0 : max(0.0, gp.constraint_damping);
+    float dlam;
+    if (gamma > 0.0) {
+        vec3 pp0 = vec3(prev_pos[i0 * 3 + 0], prev_pos[i0 * 3 + 1], prev_pos[i0 * 3 + 2]);
+        vec3 pp1 = vec3(prev_pos[i1 * 3 + 0], prev_pos[i1 * 3 + 1], prev_pos[i1 * 3 + 2]);
+        float damp_c = gamma * (dot(diff, (p0 - pp0) - (p1 - pp1)) / len);
+        dlam = (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
+    } else {
+        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    }
     if (is_diag_unilateral) {
         float new_lam = min(0.0, lam + dlam);
         dlam = new_lam - lam;
@@ -1082,6 +1573,7 @@ layout(std430, binding = 4) readonly buffer B4 { GarmentConfig garments[]; };
 layout(std430, binding = 5) readonly buffer B5 { float inv_mass_eff[]; };
 layout(std430, binding = 6) buffer B6 { float pos[]; };
 layout(std430, binding = 7) buffer B7 { float lambdas[]; };
+layout(std430, binding = 8) readonly buffer B8 { float prev_pos[]; };
 
 void add_pos(int vid, vec3 d) {
     int o = vid * 3;
@@ -1119,10 +1611,22 @@ void main() {
     float w_sum = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2) + w3 * dot(g3, g3);
     if (w_sum <= 1e-12) return;
 
-    float base_bend = garments[garment_id[i0]].bend_compliance * 64.0;
+    GarmentConfig gp = garments[garment_id[i0]];
+    float base_bend = gp.bend_compliance * 64.0;
     float eff_comp = (base_bend * pc.inv_dt2) * comp_mult[cid];
     float lam = (pc.is_first_iter != 0) ? 0.0 : lambdas[cid];
-    float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    float gamma = max(0.0, gp.constraint_damping);
+    float dlam;
+    if (gamma > 0.0) {
+        vec3 pp0 = vec3(prev_pos[i0 * 3 + 0], prev_pos[i0 * 3 + 1], prev_pos[i0 * 3 + 2]);
+        vec3 pp1 = vec3(prev_pos[i1 * 3 + 0], prev_pos[i1 * 3 + 1], prev_pos[i1 * 3 + 2]);
+        vec3 pp2 = vec3(prev_pos[i2 * 3 + 0], prev_pos[i2 * 3 + 1], prev_pos[i2 * 3 + 2]);
+        vec3 pp3 = vec3(prev_pos[i3 * 3 + 0], prev_pos[i3 * 3 + 1], prev_pos[i3 * 3 + 2]);
+        float damp_c = gamma * (dot(g0, p0 - pp0) + dot(g1, p1 - pp1) + dot(g2, p2 - pp2) + dot(g3, p3 - pp3));
+        dlam = (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
+    } else {
+        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    }
     float step_lam = 0.30 * dlam;
     lambdas[cid] = lam + step_lam;
 
@@ -1154,6 +1658,7 @@ layout(std430, binding = 6) readonly buffer B6 { float pos[]; };
 layout(std430, binding = 7) buffer B7 { float lambdas[]; };
 layout(std430, binding = 8) buffer B8 { int bend_accum_xyz[]; };
 layout(std430, binding = 9) buffer B9 { int bend_accum_cnt[]; };
+layout(std430, binding = 10) readonly buffer B10 { float prev_pos[]; };
 
 void accum_b(int vid, vec3 d) {
     int o = vid * 3;
@@ -1191,10 +1696,22 @@ void main() {
     float w_sum = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2) + w3 * dot(g3, g3);
     if (w_sum <= 1e-12) return;
 
-    float base_bend = garments[garment_id[i0]].bend_compliance * 64.0;
+    GarmentConfig gp = garments[garment_id[i0]];
+    float base_bend = gp.bend_compliance * 64.0;
     float eff_comp = (base_bend * pc.inv_dt2) * comp_mult[cid];
     float lam = (pc.is_first_iter != 0) ? 0.0 : lambdas[cid];
-    float dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    float gamma = max(0.0, gp.constraint_damping);
+    float dlam;
+    if (gamma > 0.0) {
+        vec3 pp0 = vec3(prev_pos[i0 * 3 + 0], prev_pos[i0 * 3 + 1], prev_pos[i0 * 3 + 2]);
+        vec3 pp1 = vec3(prev_pos[i1 * 3 + 0], prev_pos[i1 * 3 + 1], prev_pos[i1 * 3 + 2]);
+        vec3 pp2 = vec3(prev_pos[i2 * 3 + 0], prev_pos[i2 * 3 + 1], prev_pos[i2 * 3 + 2]);
+        vec3 pp3 = vec3(prev_pos[i3 * 3 + 0], prev_pos[i3 * 3 + 1], prev_pos[i3 * 3 + 2]);
+        float damp_c = gamma * (dot(g0, p0 - pp0) + dot(g1, p1 - pp1) + dot(g2, p2 - pp2) + dot(g3, p3 - pp3));
+        dlam = (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
+    } else {
+        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    }
     lambdas[cid] = lam + 0.15 * dlam;
 
     if (w0 > 0.0) accum_b(i0, g0 * (w0 * dlam));
@@ -1968,23 +2485,31 @@ void main() {
     float margin = max(1e-6, gp.collision_margin + gp.cloth_thickness * thick_mult[i]);
     float fm = fric_mult[i];
 
-    if (gp.enable_body_collision != 0 && contact_active[i] != 0) {
-        vec3 qc = vec3(contact_point[o + 0], contact_point[o + 1], contact_point[o + 2]);
-        vec3 nc = vec3(contact_normal[o + 0], contact_normal[o + 1], contact_normal[o + 2]);
-        float dist_n = dot(p - qc, nc);
-        if (dist_n < margin) {
-            float pen = min(pc.max_push_iter, margin - dist_n);
-            p += nc * pen;
-            contact_pushed[i] += pen;
+    if (gp.enable_body_collision != 0) {
+        for (int slot = 0; slot < 2; ++slot) {
+            int cidx = i + slot * pc.num_verts;
+            int act_code = contact_active[cidx];
+            if (act_code <= 0) break;
 
-            float v_bfric = gp.body_friction * fm;
-            if (v_bfric > 0.0) {
-                vec3 vc = vec3(contact_vel[o + 0], contact_vel[o + 1], contact_vel[o + 2]);
-                vec3 dx_rel = (p - p_prev) - vc * pc.dt;
-                vec3 dx_tan = dx_rel - nc * dot(dx_rel, nc);
-                float tan_len = length(dx_tan);
-                if (tan_len > 1e-8) {
-                    p -= dx_tan * min(1.0, (v_bfric * pen) / tan_len);
+            int co = cidx * 3;
+            vec3 qc = vec3(contact_point[co + 0], contact_point[co + 1], contact_point[co + 2]);
+            vec3 nc = vec3(contact_normal[co + 0], contact_normal[co + 1], contact_normal[co + 2]);
+            float dist_n = dot(p - qc, nc);
+            if (dist_n < margin) {
+                float pen = min(pc.max_push_iter, margin - dist_n);
+                p += nc * pen;
+                contact_pushed[i] += pen;
+
+                float base_bfric = (act_code == 1) ? gp.body_friction : (float(act_code - 2) * (1.0 / 65536.0));
+                float v_bfric = base_bfric * fm;
+                if (v_bfric > 0.0) {
+                    vec3 vc = vec3(contact_vel[co + 0], contact_vel[co + 1], contact_vel[co + 2]);
+                    vec3 dx_rel = (p - p_prev) - vc * pc.dt;
+                    vec3 dx_tan = dx_rel - nc * dot(dx_rel, nc);
+                    float tan_len = length(dx_tan);
+                    if (tan_len > 1e-8) {
+                        p -= dx_tan * min(1.0, (v_bfric * pen) / tan_len);
+                    }
                 }
             }
         }
@@ -2012,6 +2537,161 @@ void main() {
     }
 
     pos[o + 0] = p.x; pos[o + 1] = p.y; pos[o + 2] = p.z;
+}
+#endif
+
+// ===========================================================================
+// 24b. Closed-Garment Global Volume Preservation / Inflation XPBD Constraint
+// ===========================================================================
+#ifdef KERNEL_VOL_ACCUM
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int num_tris; } pc;
+layout(std430, binding = 0) readonly buffer B0 { int sim_tris[]; };
+layout(std430, binding = 1) readonly buffer B1 { int garment_id[]; };
+layout(std430, binding = 2) readonly buffer B2 { GarmentConfig garments[]; };
+layout(std430, binding = 3) readonly buffer B3 { int garment_ref_vert[]; };
+layout(std430, binding = 4) readonly buffer B4 { float pos[]; };
+layout(std430, binding = 5) buffer B5 { int vol_grad_fp[]; };
+layout(std430, binding = 6) buffer B6 { int vol_accum_fp[]; };
+
+void accum_vg(int vid, vec3 cvec, float g_scale) {
+    int o = vid * 3;
+    atomicAdd(vol_grad_fp[o + 0], int(roundEven(cvec.x * g_scale)));
+    atomicAdd(vol_grad_fp[o + 1], int(roundEven(cvec.y * g_scale)));
+    atomicAdd(vol_grad_fp[o + 2], int(roundEven(cvec.z * g_scale)));
+}
+
+void main() {
+    int t = int(gl_GlobalInvocationID.x);
+    if (t >= pc.num_tris) return;
+
+    int i0 = sim_tris[t * 3 + 0];
+    int gid = garment_id[i0];
+    GarmentConfig gp = garments[gid];
+    float abs_v0 = abs(gp.rest_volume);
+    if (gp.enable_pressure == 0 || abs_v0 <= 1e-7 || gp.volume_compliance < 0.0) return;
+
+    int i1 = sim_tris[t * 3 + 1];
+    int i2 = sim_tris[t * 3 + 2];
+    int ro = garment_ref_vert[gid] * 3;
+    vec3 r = vec3(pos[ro + 0], pos[ro + 1], pos[ro + 2]);
+    vec3 pa = vec3(pos[i0 * 3 + 0], pos[i0 * 3 + 1], pos[i0 * 3 + 2]) - r;
+    vec3 pb = vec3(pos[i1 * 3 + 0], pos[i1 * 3 + 1], pos[i1 * 3 + 2]) - r;
+    vec3 pc_v = vec3(pos[i2 * 3 + 0], pos[i2 * 3 + 1], pos[i2 * 3 + 2]) - r;
+
+    vec3 bc = cross(pb, pc_v);
+    vec3 ca = cross(pc_v, pa);
+    vec3 ab = cross(pa, pb);
+
+    float v_tri = dot(pa, bc) * (1.0 / 6.0);
+    int v_fp = int(roundEven((v_tri / abs_v0) * GPUXPBD_FP_SCALE));
+    if (v_fp != 0) {
+        atomicAdd(vol_accum_fp[gid * 2 + 0], v_fp);
+    }
+
+    float area_ref = max(1e-8, gp.avg_edge_length * gp.avg_edge_length);
+    float g_scale = (GPUXPBD_FP_SCALE / area_ref) * (1.0 / 6.0);
+    accum_vg(i0, bc, g_scale);
+    accum_vg(i1, ca, g_scale);
+    accum_vg(i2, ab, g_scale);
+}
+#endif
+
+#ifdef KERNEL_VOL_DENOM
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { int num_verts; } pc;
+layout(std430, binding = 0) readonly buffer B0 { int garment_id[]; };
+layout(std430, binding = 1) readonly buffer B1 { GarmentConfig garments[]; };
+layout(std430, binding = 2) readonly buffer B2 { float inv_mass_eff[]; };
+layout(std430, binding = 3) readonly buffer B3 { float garment_denom_ref[]; };
+layout(std430, binding = 4) readonly buffer B4 { int vol_grad_fp[]; };
+layout(std430, binding = 5) buffer B5 { int vol_accum_fp[]; };
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.num_verts) return;
+
+    int gid = garment_id[i];
+    GarmentConfig gp = garments[gid];
+    if (gp.enable_pressure == 0 || abs(gp.rest_volume) <= 1e-7 || gp.volume_compliance < 0.0) return;
+
+    float wi = inv_mass_eff[i];
+    if (wi <= 0.0) return;
+
+    float area_ref = max(1e-8, gp.avg_edge_length * gp.avg_edge_length);
+    float fp_to_g = area_ref * GPUXPBD_INV_FP_SCALE;
+    int o = i * 3;
+    vec3 gi = vec3(
+        float(vol_grad_fp[o + 0]) * fp_to_g,
+        float(vol_grad_fp[o + 1]) * fp_to_g,
+        float(vol_grad_fp[o + 2]) * fp_to_g
+    );
+    float term = wi * dot(gi, gi);
+    float d_ref = max(1e-14, garment_denom_ref[gid]);
+    int d_fp = int(roundEven((term / d_ref) * 65536.0));
+    if (d_fp > 0) {
+        atomicAdd(vol_accum_fp[gid * 2 + 1], d_fp);
+    }
+}
+#endif
+
+#ifdef KERNEL_VOL_APPLY
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    int num_verts;
+    float inv_dt2;
+} pc;
+layout(std430, binding = 0) readonly buffer B0 { int garment_id[]; };
+layout(std430, binding = 1) readonly buffer B1 { GarmentConfig garments[]; };
+layout(std430, binding = 2) readonly buffer B2 { float inv_mass_eff[]; };
+layout(std430, binding = 3) readonly buffer B3 { float garment_denom_ref[]; };
+layout(std430, binding = 4) readonly buffer B4 { int vol_accum_fp[]; };
+layout(std430, binding = 5) buffer B5 { int vol_grad_fp[]; };
+layout(std430, binding = 6) buffer B6 { float pos[]; };
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.num_verts) return;
+
+    int gid = garment_id[i];
+    GarmentConfig gp = garments[gid];
+    float abs_v0 = abs(gp.rest_volume);
+    if (gp.enable_pressure == 0 || abs_v0 <= 1e-7 || gp.volume_compliance < 0.0) return;
+
+    int o = i * 3;
+    int gx = vol_grad_fp[o + 0];
+    int gy = vol_grad_fp[o + 1];
+    int gz = vol_grad_fp[o + 2];
+    vol_grad_fp[o + 0] = 0;
+    vol_grad_fp[o + 1] = 0;
+    vol_grad_fp[o + 2] = 0;
+
+    float wi = inv_mass_eff[i];
+    if (wi <= 0.0) return;
+
+    float area_ref = max(1e-8, gp.avg_edge_length * gp.avg_edge_length);
+    float fp_to_g = area_ref * GPUXPBD_INV_FP_SCALE;
+    vec3 gi = vec3(float(gx) * fp_to_g, float(gy) * fp_to_g, float(gz) * fp_to_g);
+
+    float cur_vol = float(vol_accum_fp[gid * 2 + 0]) * GPUXPBD_INV_FP_SCALE * abs_v0;
+    float target_vol = gp.rest_volume * max(0.05, gp.volume_scale);
+    float C = cur_vol - target_vol;
+
+    float w_sum = float(vol_accum_fp[gid * 2 + 1]) * (1.0 / 65536.0) * max(1e-14, garment_denom_ref[gid]);
+    if (w_sum <= 1e-18) return;
+
+    float vol_scale_m4 = pow(abs_v0, 1.33333333);
+    float eff_comp = gp.volume_compliance * vol_scale_m4 * pc.inv_dt2;
+    float dlam = -C / (w_sum + eff_comp);
+    vec3 dp = gi * (wi * dlam);
+    float dlen = length(dp);
+    float max_step = 0.35 * max(1e-4, gp.avg_edge_length);
+    if (dlen > max_step) {
+        dp *= max_step / dlen;
+    }
+    pos[o + 0] += dp.x;
+    pos[o + 1] += dp.y;
+    pos[o + 2] += dp.z;
 }
 #endif
 
@@ -2081,30 +2761,39 @@ void main() {
             }
         }
 
-        if (pushed > 0.0 && gp.enable_body_collision != 0 && contact_active[i] != 0) {
-            vec3 nc = vec3(contact_normal[o + 0], contact_normal[o + 1], contact_normal[o + 2]);
-            vec3 vc = vec3(contact_vel[o + 0], contact_vel[o + 1], contact_vel[o + 2]);
-            vec3 v_rel = v - vc;
-            vec3 vp_rel = vp - vc;
+        int act0 = contact_active[i];
+        if (pushed > 0.0 && gp.enable_body_collision != 0 && act0 > 0) {
+            for (int slot = 0; slot < 2; ++slot) {
+                int cidx = i + slot * pc.num_verts;
+                int act_code = contact_active[cidx];
+                if (act_code <= 0) break;
 
-            float vn = dot(v_rel, nc);
-            float vn_allowed = max(0.0, dot(vp_rel, nc));
-            if (vn > vn_allowed) {
-                v_rel -= nc * (vn - vn_allowed);
-            } else if (vn < 0.0) {
-                v_rel -= nc * vn;
-            }
+                int co = cidx * 3;
+                vec3 nc = vec3(contact_normal[co + 0], contact_normal[co + 1], contact_normal[co + 2]);
+                vec3 vc = vec3(contact_vel[co + 0], contact_vel[co + 1], contact_vel[co + 2]);
+                vec3 v_rel = v - vc;
+                vec3 vp_rel = vp - vc;
 
-            float eff_bfric = gp.body_friction * fm;
-            if (eff_bfric > 1e-5 && vn_allowed <= 1e-4) {
-                vec3 v_tan = v_rel - nc * dot(v_rel, nc);
-                float v_tan_len = length(v_tan);
-                float v_stick = eff_bfric * g_mag * pc.dt * 3.0 + 0.40 * avg_e;
-                if (v_tan_len < v_stick) {
-                    v_rel -= v_tan;
+                float vn = dot(v_rel, nc);
+                float vn_allowed = max(0.0, dot(vp_rel, nc));
+                if (vn > vn_allowed) {
+                    v_rel -= nc * (vn - vn_allowed);
+                } else if (vn < 0.0) {
+                    v_rel -= nc * vn;
                 }
+
+                float base_bfric = (act_code == 1) ? gp.body_friction : (float(act_code - 2) * (1.0 / 65536.0));
+                float eff_bfric = base_bfric * fm;
+                if (eff_bfric > 1e-5 && vn_allowed <= 1e-4) {
+                    vec3 v_tan = v_rel - nc * dot(v_rel, nc);
+                    float v_tan_len = length(v_tan);
+                    float v_stick = eff_bfric * g_mag * pc.dt * 3.0 + 0.40 * avg_e;
+                    if (v_tan_len < v_stick) {
+                        v_rel -= v_tan;
+                    }
+                }
+                v = vc + v_rel;
             }
-            v = vc + v_rel;
         } else if (pushed > 0.0 && gp.enable_ground != 0 && x.z <= gp.ground_z + margin + 0.01 * avg_e) {
             float vn_allowed = max(0.0, vp.z);
             if (v.z > vn_allowed) v.z = vn_allowed;

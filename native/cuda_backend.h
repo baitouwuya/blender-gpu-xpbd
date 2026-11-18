@@ -25,6 +25,7 @@ struct CudaClothStateBuffers {
     DevBuffer inv_mass, inv_mass_eff, pin_weight, pin_prev, pin_curr, pin_lambdas;
     DevBuffer sim_tris, tether_anchor, tether_dist;
     DevBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits, sim_vert_stretch_bits;
+    DevBuffer force_effectors, garment_eff_mask, garment_ref_vert, garment_denom_ref, vol_accum_fp;
 
     void free_all() {
         render_to_sim.free(); sim_to_render_rep.free(); garment_id.free(); garment_configs.free();
@@ -33,6 +34,7 @@ struct CudaClothStateBuffers {
         inv_mass.free(); inv_mass_eff.free(); pin_weight.free(); pin_prev.free(); pin_curr.free(); pin_lambdas.free();
         sim_tris.free(); tether_anchor.free(); tether_dist.free();
         stretch_vert_mult.free(); thick_mult.free(); fric_mult.free(); garment_max_stretch_bits.free(); sim_vert_stretch_bits.free();
+        force_effectors.free(); garment_eff_mask.free(); garment_ref_vert.free(); garment_denom_ref.free(); vol_accum_fp.free();
     }
 };
 
@@ -71,12 +73,14 @@ struct CudaColliderBvhBuffers {
     DevBuffer coll_raw_to_weld, coll_tri_adj, coll_tri_open_mask, coll_tri_normals, coll_weld_normals, coll_tris;
     DevBuffer bvh_left, bvh_right, bvh_parent, bvh_tri, tri_to_leaf, bvh_min, bvh_max, bvh_visit;
     DevBuffer cloth_side, rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
+    DevBuffer coll_tri_mat;
 
     void free_all() {
         coll_prev.free(); coll_curr.free(); coll_pos_prev_sub.free(); coll_pos.free(); coll_vel.free();
         coll_raw_to_weld.free(); coll_tri_adj.free(); coll_tri_open_mask.free(); coll_tri_normals.free(); coll_weld_normals.free(); coll_tris.free();
         bvh_left.free(); bvh_right.free(); bvh_parent.free(); bvh_tri.free(); tri_to_leaf.free(); bvh_min.free(); bvh_max.free(); bvh_visit.free();
         cloth_side.free(); rest_clearance.free(); contact_active.free(); contact_point.free(); contact_normal.free(); contact_vel.free(); contact_pushed.free();
+        coll_tri_mat.free();
     }
 };
 
@@ -97,6 +101,7 @@ public:
     CUfunction fn_sh_count = nullptr, fn_sh_scan_blocks = nullptr, fn_sh_scan_top = nullptr, fn_sh_scan_add = nullptr;
     CUfunction fn_sh_scatter = nullptr, fn_sh_solve_sc = nullptr, fn_sh_solve_ee = nullptr, fn_sh_apply_sc = nullptr;
     CUfunction fn_init_cloth_side = nullptr, fn_detect_contacts = nullptr, fn_solve_contacts = nullptr;
+    CUfunction fn_vol_accum = nullptr, fn_vol_denom = nullptr, fn_vol_apply = nullptr;
     CUfunction fn_update_vel = nullptr, fn_reduce_stretch = nullptr, fn_scatter_render = nullptr;
 
     CudaClothStateBuffers state;
@@ -107,9 +112,12 @@ public:
     PinnedBuffer h_pin_pinned, h_coll_pinned, h_out_pinned, h_stretch_pinned, h_vert_stretch_pinned;
     CUgraphExec graph_exec = nullptr;
     bool graph_dirty = true;
+    bool cloth_side_dirty = false;
+    bool has_stepped = false;
     bool recorded_pin_moved = false;
     bool recorded_coll_moved = false;
     bool recorded_has_any_pins = false;
+    int recorded_num_effectors = 0;
     int stable_param_steps = 0;
 
     ~CudaSolverBackend() override {
@@ -192,24 +200,55 @@ public:
             };
             launch_1d(fn_refit_bvh, nct, rf_args);
 
+            int rcs = c.collider_rc_slots();
+            float mcm = c.max_coll_tri_margin;
             void* side_args[] = {
-                &nv, &cae, &state.pos.ptr,
+                &nv, &rcs, &cae, &mcm, &state.pos.ptr,
                 &coll.coll_tris.ptr, &coll.coll_raw_to_weld.ptr, &coll.coll_tri_adj.ptr, &coll.coll_tri_open_mask.ptr,
                 &coll.coll_pos.ptr, &coll.coll_tri_normals.ptr, &coll.coll_weld_normals.ptr,
                 &coll.bvh_min.ptr, &coll.bvh_max.ptr, &coll.bvh_left.ptr, &coll.bvh_right.ptr, &coll.bvh_tri.ptr,
-                &coll.cloth_side.ptr, &coll.rest_clearance.ptr
+                &coll.cloth_side.ptr, &coll.rest_clearance.ptr,
+                &state.garment_id.ptr, &state.garment_configs.ptr, &state.thick_mult.ptr, &coll.coll_tri_mat.ptr
             };
             launch_1d(fn_init_cloth_side, nv, side_args);
+            cloth_side_dirty = false;
         } else if (nv > 0) {
             if (coll.cloth_side.ptr) {
                 g_cuda.cuMemsetD32Async(coll.cloth_side.ptr, 1u, static_cast<size_t>(nv), stream);
             }
             if (coll.rest_clearance.ptr) {
-                float fall_rc = std::max(1e-3f, cae * 65.0f);
-                unsigned int rc_bits = std::bit_cast<unsigned int>(fall_rc);
-                g_cuda.cuMemsetD32Async(coll.rest_clearance.ptr, rc_bits, static_cast<size_t>(nv), stream);
+                unsigned int rc_bits = std::bit_cast<unsigned int>(1e6f);
+                g_cuda.cuMemsetD32Async(
+                    coll.rest_clearance.ptr,
+                    rc_bits,
+                    static_cast<size_t>(nv) * static_cast<size_t>(c.collider_rc_slots()),
+                    stream
+                );
             }
+            cloth_side_dirty = false;
         }
+    }
+
+    void refresh_cloth_side_only(const SolverCommon& c) {
+        int nv = c.num_sim_verts;
+        int ncv = c.num_coll_verts;
+        int nct = c.num_coll_tris;
+        int nwv = c.num_weld_coll_verts;
+        if (nv > 0 && ncv > 0 && nct > 0 && nwv > 0) {
+            int rcs = c.collider_rc_slots();
+            float cae = c.cloth_avg_edge;
+            float mcm = c.max_coll_tri_margin;
+            void* side_args[] = {
+                &nv, &rcs, &cae, &mcm, &state.pos.ptr,
+                &coll.coll_tris.ptr, &coll.coll_raw_to_weld.ptr, &coll.coll_tri_adj.ptr, &coll.coll_tri_open_mask.ptr,
+                &coll.coll_pos.ptr, &coll.coll_tri_normals.ptr, &coll.coll_weld_normals.ptr,
+                &coll.bvh_min.ptr, &coll.bvh_max.ptr, &coll.bvh_left.ptr, &coll.bvh_right.ptr, &coll.bvh_tri.ptr,
+                &coll.cloth_side.ptr, &coll.rest_clearance.ptr,
+                &state.garment_id.ptr, &state.garment_configs.ptr, &state.thick_mult.ptr, &coll.coll_tri_mat.ptr
+            };
+            launch_1d(fn_init_cloth_side, nv, side_args);
+        }
+        cloth_side_dirty = false;
     }
 
     bool init(
@@ -289,6 +328,9 @@ public:
             !load_fn(fn_init_cloth_side, "init_cloth_collider_side_kernel") ||
             !load_fn(fn_detect_contacts, "detect_body_contacts_kernel") ||
             !load_fn(fn_solve_contacts, "solve_body_contact_planes_kernel") ||
+            !load_fn(fn_vol_accum, "vol_accum_tris_kernel") ||
+            !load_fn(fn_vol_denom, "vol_sum_denom_kernel") ||
+            !load_fn(fn_vol_apply, "vol_apply_kernel") ||
             !load_fn(fn_update_vel, "update_velocities_kernel") ||
             !load_fn(fn_reduce_stretch, "reduce_garment_stretch_kernel") ||
             !load_fn(fn_scatter_render, "scatter_render_positions_kernel")) {
@@ -326,11 +368,11 @@ public:
         ok &= state.pin_lambdas.alloc(sf1); state.pin_lambdas.zero_d32(stream);
 
         ok &= coll.cloth_side.alloc(si1);
-        ok &= coll.rest_clearance.alloc(sf1);
-        ok &= coll.contact_active.alloc(si1); coll.contact_active.zero_d32(stream);
-        ok &= coll.contact_point.alloc(sv3); coll.contact_point.zero_d32(stream);
-        ok &= coll.contact_normal.alloc(sv3); coll.contact_normal.zero_d32(stream);
-        ok &= coll.contact_vel.alloc(sv3); coll.contact_vel.zero_d32(stream);
+        ok &= coll.rest_clearance.alloc(sf1 * static_cast<size_t>(c.collider_rc_slots()));
+        ok &= coll.contact_active.alloc(si1 * 2); coll.contact_active.zero_d32(stream);
+        ok &= coll.contact_point.alloc(sv3 * 2); coll.contact_point.zero_d32(stream);
+        ok &= coll.contact_normal.alloc(sv3 * 2); coll.contact_normal.zero_d32(stream);
+        ok &= coll.contact_vel.alloc(sv3 * 2); coll.contact_vel.zero_d32(stream);
         ok &= coll.contact_pushed.alloc(sf1); coll.contact_pushed.zero_d32(stream);
 
         if (!topo.sim_tris.empty()) {
@@ -349,6 +391,19 @@ public:
         state.garment_max_stretch_bits.zero_d32(stream);
         ok &= state.sim_vert_stretch_bits.alloc(si1);
         state.sim_vert_stretch_bits.zero_d32(stream);
+        ok &= state.force_effectors.alloc(static_cast<size_t>(GPUXPBD_MAX_EFFECTORS) * sizeof(GpuXpbdForceEffector));
+        state.force_effectors.zero_d32(stream);
+        ok &= state.garment_eff_mask.alloc(static_cast<size_t>(std::max(1, c.num_garments)) * sizeof(uint32_t));
+        state.garment_eff_mask.zero_d32(stream);
+        ok &= state.garment_ref_vert.upload(c.garment_ref_vert.data(), gi_bytes, stream);
+        ok &= state.garment_denom_ref.upload(c.garment_vol_denom_ref.data(), static_cast<size_t>(c.num_garments) * sizeof(float), stream);
+        ok &= state.vol_accum_fp.alloc(static_cast<size_t>(c.num_garments) * 2 * sizeof(int));
+        state.vol_accum_fp.zero_d32(stream);
+        {
+            size_t ctm_count = static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2;
+            std::vector<float> def_ctm(ctm_count, -1.0f);
+            ok &= coll.coll_tri_mat.upload(def_ctm.data(), ctm_count * sizeof(float), stream);
+        }
         {
             unsigned int one_bits = std::bit_cast<unsigned int>(1.0f);
             if (state.render_stretch_out.ptr && c.num_render_verts > 0) {
@@ -463,6 +518,9 @@ public:
             return false;
         }
         invalidate_schedule();
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
         if (clear_contacts) {
             coll.contact_active.zero_d32(stream);
             coll.contact_pushed.zero_d32(stream);
@@ -492,9 +550,85 @@ public:
         ok &= state.stretch_vert_mult.upload(sim_stretch.data(), vf_bytes, stream);
         ok &= state.thick_mult.upload(sim_thick.data(), vf_bytes, stream);
         ok &= state.fric_mult.upload(sim_fric.data(), vf_bytes, stream);
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
         invalidate_schedule();
         g_cuda.cuStreamSynchronize(stream);
         return ok;
+    }
+
+    bool upload_extra_vertex_maps(
+        const SolverCommon& c,
+        const std::vector<float>& stretch_rest_lens,
+        const std::vector<float>& tether_dists,
+        const std::vector<float>& sim_inv_mass
+    ) override {
+        ContextGuard guard(context);
+        if (!guard.active) return false;
+        bool ok = true;
+        if (!stretch_rest_lens.empty()) {
+            ok &= cons.stretch_lengths.upload(stretch_rest_lens.data(), stretch_rest_lens.size() * sizeof(float), stream);
+        }
+        if (!tether_dists.empty()) {
+            ok &= state.tether_dist.upload(tether_dists.data(), tether_dists.size() * sizeof(float), stream);
+        }
+        if (!sim_inv_mass.empty()) {
+            size_t vf = static_cast<size_t>(c.num_sim_verts) * sizeof(float);
+            ok &= state.inv_mass.upload(sim_inv_mass.data(), vf, stream);
+            ok &= state.inv_mass_eff.upload(sim_inv_mass.data(), vf, stream);
+        }
+        invalidate_schedule();
+        g_cuda.cuStreamSynchronize(stream);
+        return ok;
+    }
+
+    bool upload_collider_tri_props(
+        const SolverCommon& c,
+        const std::vector<float>& tri_margin_fric
+    ) override {
+        ContextGuard guard(context);
+        if (!guard.active) return false;
+        size_t ctm_count = static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2;
+        bool ok = true;
+        if (tri_margin_fric.size() >= ctm_count) {
+            ok &= coll.coll_tri_mat.upload(tri_margin_fric.data(), ctm_count * sizeof(float), stream);
+        } else {
+            std::vector<float> def_ctm(ctm_count, -1.0f);
+            ok &= coll.coll_tri_mat.upload(def_ctm.data(), ctm_count * sizeof(float), stream);
+        }
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
+        invalidate_schedule();
+        g_cuda.cuStreamSynchronize(stream);
+        return ok;
+    }
+
+    bool upload_force_effectors(const SolverCommon& c) override {
+        ContextGuard guard(context);
+        if (!guard.active) return false;
+        int n_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
+        if (n_eff > 0) {
+            if (!state.force_effectors.upload(c.host_effectors.data(), static_cast<size_t>(n_eff) * sizeof(GpuXpbdForceEffector), stream)) {
+                return false;
+            }
+        }
+        if (n_eff != recorded_num_effectors) {
+            invalidate_schedule();
+        }
+        return true;
+    }
+
+    bool upload_garment_effector_masks(const SolverCommon& c) override {
+        ContextGuard guard(context);
+        if (!guard.active) return false;
+        size_t n = std::max<size_t>(1, c.host_garment_eff_masks.size());
+        if (c.host_garment_eff_masks.empty()) {
+            state.garment_eff_mask.zero_d32(stream);
+            return true;
+        }
+        return state.garment_eff_mask.upload(c.host_garment_eff_masks.data(), n * sizeof(uint32_t), stream);
     }
 
     bool upload_pin_weights(const SolverCommon& c, const std::vector<float>& sim_pin) override {
@@ -596,6 +730,7 @@ public:
         dargs.garment_id = state.garment_id.ptr;
         dargs.garments = state.garment_configs.ptr;
         dargs.inv_mass_eff = state.inv_mass_eff.ptr;
+        dargs.prev_pos = state.prev_pos.ptr;
         dargs.lambdas = d_lambdas.ptr;
         dargs.pos = state.pos.ptr;
         dargs.jacobi_delta = cons.jacobi_delta.ptr;
@@ -637,6 +772,7 @@ public:
         bargs.garment_id = state.garment_id.ptr;
         bargs.garments = state.garment_configs.ptr;
         bargs.inv_mass_eff = state.inv_mass_eff.ptr;
+        bargs.prev_pos = state.prev_pos.ptr;
         bargs.pos = state.pos.ptr;
         bargs.lambdas = cons.bend_lambdas.ptr;
         bargs.bend_accum_xyz = cons.bend_accum_xyz.ptr;
@@ -683,25 +819,27 @@ public:
         float inv_dt2 = 1.0f / (sub_dt * sub_dt + 1e-16f);
         float inv_frame_dt = 1.0f / frame_dt;
 
-        bool any_wind = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
+        bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
         int inter_sc_garments = 0;
         float max_base_thick = 0.0f, max_margin_ref = 1e-4f;
 
         for (const auto& gc : c.host_garments) {
-            if (gc.enable_wind) any_wind = true;
+            if (gc.enable_wind || (gc.enable_pressure && std::abs(gc.pressure) > 1e-6f)) any_aero = true;
+            if (gc.enable_pressure && std::abs(gc.rest_volume) > 1e-7f && gc.volume_compliance >= 0.0f) any_vol_constraint = true;
             if (gc.enable_body_collision) any_body_cfg = true;
             if (gc.enable_ground) any_ground = true;
             if (gc.enable_self_collision && gc.cloth_thickness > 1e-6f) any_intra_sc = true;
             if (gc.collide_other_garments && gc.cloth_thickness > 1e-6f) inter_sc_garments += 1;
             max_base_thick = std::max(max_base_thick, std::max(0.0f, gc.cloth_thickness));
-            float mref = std::max(0.0f, gc.collision_margin) +
+            float mref = std::max(std::max(0.0f, gc.collision_margin), c.max_coll_tri_margin) +
                          std::max(0.0f, gc.cloth_thickness) * std::max(1.0f, c.max_thick_mult);
             max_margin_ref = std::max(max_margin_ref, mref);
         }
+        int num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
 
         bool any_inter_sc = (c.num_garments > 1 && inter_sc_garments >= 2);
         bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
-        int hc = has_coll ? 1 : 0;
+        int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
 
         float avg_e = std::max(1e-5f, c.cloth_avg_edge);
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
@@ -828,7 +966,7 @@ public:
                 launch_1d(fn_refit_bvh, nct, rf_args);
             }
 
-            if (any_wind && nt > 0) {
+            if (any_aero && nt > 0) {
                 AeroKernelArgs aargs{};
                 aargs.sim_tris = state.sim_tris.ptr;
                 aargs.garment_id = state.garment_id.ptr;
@@ -848,6 +986,8 @@ public:
                 pargs.pin_weight = state.pin_weight.ptr;
                 pargs.pin_prev = state.pin_prev.ptr;
                 pargs.pin_curr = state.pin_curr.ptr;
+                pargs.effectors = state.force_effectors.ptr;
+                pargs.garment_eff_mask = state.garment_eff_mask.ptr;
                 pargs.ext_force = state.ext_force.ptr;
                 pargs.pos = state.pos.ptr;
                 pargs.prev_pos = state.prev_pos.ptr;
@@ -858,6 +998,7 @@ public:
                 pargs.num_verts = nv;
                 pargs.dt = sub_dt;
                 pargs.alpha = alpha;
+                pargs.num_effectors = num_eff;
                 launch_typed_1d(fn_predict, nv, pargs);
             }
 
@@ -885,6 +1026,7 @@ public:
                 det.bvh_left = coll.bvh_left.ptr;
                 det.bvh_right = coll.bvh_right.ptr;
                 det.bvh_tri = coll.bvh_tri.ptr;
+                det.coll_tri_mat = coll.coll_tri_mat.ptr;
                 det.contact_active = coll.contact_active.ptr;
                 det.contact_point = coll.contact_point.ptr;
                 det.contact_normal = coll.contact_normal.ptr;
@@ -892,8 +1034,10 @@ public:
                 det.contact_pushed = coll.contact_pushed.ptr;
                 det.num_verts = nv;
                 det.has_collider_bvh = hc;
+                det.rc_slots = c.collider_rc_slots();
                 det.dt = sub_dt;
                 det.cloth_avg_edge = avg_e;
+                det.max_coll_margin = c.max_coll_tri_margin;
                 launch_typed_1d(fn_detect_contacts, nv, det);
             }
 
@@ -957,6 +1101,46 @@ public:
                 run_cloth_sc_pass(true, 1, true);
                 solve_distance_group(c, c.stretch_set, cons.stretch_pairs, cons.stretch_lengths, cons.stretch_comp_mult, cons.stretch_lambdas, 0, 2, inv_dt2);
                 run_cloth_sc_pass(false, 1, true);
+                if (has_coll || any_ground) {
+                    launch_typed_1d(fn_solve_contacts, nv, cp_args);
+                }
+            }
+
+            if (any_vol_constraint && nt > 0 && nv > 0) {
+                state.vol_accum_fp.zero_d32(stream);
+                VolAccumArgs va_args{};
+                va_args.sim_tris = state.sim_tris.ptr;
+                va_args.garment_id = state.garment_id.ptr;
+                va_args.garments = state.garment_configs.ptr;
+                va_args.garment_ref_vert = state.garment_ref_vert.ptr;
+                va_args.pos = state.pos.ptr;
+                va_args.vol_grad_fp = cons.bend_accum_xyz.ptr;
+                va_args.vol_accum_fp = state.vol_accum_fp.ptr;
+                va_args.num_tris = nt;
+                launch_typed_1d(fn_vol_accum, nt, va_args);
+
+                VolDenomArgs vd_args{};
+                vd_args.garment_id = state.garment_id.ptr;
+                vd_args.garments = state.garment_configs.ptr;
+                vd_args.inv_mass_eff = state.inv_mass_eff.ptr;
+                vd_args.garment_denom_ref = state.garment_denom_ref.ptr;
+                vd_args.vol_grad_fp = cons.bend_accum_xyz.ptr;
+                vd_args.vol_accum_fp = state.vol_accum_fp.ptr;
+                vd_args.num_verts = nv;
+                launch_typed_1d(fn_vol_denom, nv, vd_args);
+
+                VolApplyArgs vp_args{};
+                vp_args.garment_id = state.garment_id.ptr;
+                vp_args.garments = state.garment_configs.ptr;
+                vp_args.inv_mass_eff = state.inv_mass_eff.ptr;
+                vp_args.garment_denom_ref = state.garment_denom_ref.ptr;
+                vp_args.vol_accum_fp = state.vol_accum_fp.ptr;
+                vp_args.vol_grad_fp = cons.bend_accum_xyz.ptr;
+                vp_args.pos = state.pos.ptr;
+                vp_args.num_verts = nv;
+                vp_args.inv_dt2 = inv_dt2;
+                launch_typed_1d(fn_vol_apply, nv, vp_args);
+
                 if (has_coll || any_ground) {
                     launch_typed_1d(fn_solve_contacts, nv, cp_args);
                 }
@@ -1026,6 +1210,10 @@ public:
         if (!guard.active) return false;
 
         auto t_start = std::chrono::high_resolution_clock::now();
+        has_stepped = true;
+        if (cloth_side_dirty) {
+            refresh_cloth_side_only(c);
+        }
         size_t rv3 = static_cast<size_t>(c.num_render_verts) * 3 * sizeof(float);
         size_t gi_bytes = static_cast<size_t>(c.num_garments) * sizeof(int);
         int nv = c.num_sim_verts;
@@ -1065,14 +1253,17 @@ public:
             c.coll_stationary_ready = true;
         }
 
+        int cur_num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
         if (pin_moved != recorded_pin_moved ||
             coll_moved != recorded_coll_moved ||
-            c.has_any_pins != recorded_has_any_pins) {
+            c.has_any_pins != recorded_has_any_pins ||
+            cur_num_eff != recorded_num_effectors) {
             graph_dirty = true;
             stable_param_steps = 1;
             recorded_pin_moved = pin_moved;
             recorded_coll_moved = coll_moved;
             recorded_has_any_pins = c.has_any_pins;
+            recorded_num_effectors = cur_num_eff;
         } else {
             stable_param_steps += 1;
         }

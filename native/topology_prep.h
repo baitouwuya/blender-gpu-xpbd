@@ -269,6 +269,9 @@ struct PreparedClothTopology {
     std::vector<int> sim_garment_id;
     std::vector<int> comp_id;
     std::vector<float> garment_avg_edge;
+    std::vector<int> garment_ref_vert;
+    std::vector<float> garment_rest_vol;
+    std::vector<float> garment_vol_denom_ref;
 
     std::vector<float> sim_pos;
     std::vector<float> sim_pin;
@@ -441,6 +444,7 @@ inline bool prepare_cloth_topology(
         int lo;
         int hi;
         int opp;
+        int dir;
     };
     std::vector<HalfEdgeEntry> raw_half_edges;
     raw_half_edges.reserve(static_cast<size_t>(num_tris) * 3);
@@ -499,7 +503,7 @@ inline bool prepare_cloth_topology(
             int u = tv[e];
             int v = tv[(e + 1) % 3];
             int opp = tv[(e + 2) % 3];
-            raw_half_edges.push_back(HalfEdgeEntry{std::min(u, v), std::max(u, v), opp});
+            raw_half_edges.push_back(HalfEdgeEntry{std::min(u, v), std::max(u, v), opp, (u < v) ? 1 : -1});
         }
     }
     out.num_sim_tris = static_cast<int>(out.sim_tris.size() / 3);
@@ -515,12 +519,14 @@ inline bool prepare_cloth_topology(
     struct HalfEdgeTarget {
         int hi;
         int opp;
+        int dir;
     };
     struct UniqueMeshEdge {
         int u;
         int v;
         int opp0;
         int opp1;
+        uint8_t is_manifold_interior;
     };
     std::vector<int> he_offsets(static_cast<size_t>(V) + 1, 0);
     for (const auto& he : raw_half_edges) {
@@ -532,7 +538,7 @@ inline bool prepare_cloth_topology(
     std::vector<int> he_write = he_offsets;
     std::vector<HalfEdgeTarget> he_csr(raw_half_edges.size());
     for (const auto& he : raw_half_edges) {
-        he_csr[he_write[he.lo]++] = HalfEdgeTarget{he.hi, he.opp};
+        he_csr[he_write[he.lo]++] = HalfEdgeTarget{he.hi, he.opp, he.dir};
     }
     {
         std::vector<HalfEdgeEntry>().swap(raw_half_edges);
@@ -570,14 +576,19 @@ inline bool prepare_cloth_topology(
             int v = he_csr[idx].hi;
             int opp0 = he_csr[idx].opp;
             int opp1 = -1;
+            int inc_cnt = 1;
+            int dir_sum = he_csr[idx].dir;
             ++idx;
             while (idx < end && he_csr[idx].hi == v) {
+                ++inc_cnt;
+                dir_sum += he_csr[idx].dir;
                 if (opp1 < 0 && he_csr[idx].opp != opp0) {
                     opp1 = he_csr[idx].opp;
                 }
                 ++idx;
             }
-            unique_edges.push_back(UniqueMeshEdge{u, v, opp0, opp1});
+            uint8_t manifold_int = (inc_cnt == 2 && opp1 >= 0 && dir_sum == 0) ? 1 : 0;
+            unique_edges.push_back(UniqueMeshEdge{u, v, opp0, opp1, manifold_int});
         }
     }
     edge_u_offsets[V] = static_cast<int>(unique_edges.size());
@@ -696,7 +707,7 @@ inline bool prepare_cloth_topology(
     gpuxpbd_parallel_for_range(num_mesh_edges, 16384, [&](size_t e_beg, size_t e_end) {
         for (size_t e_idx = e_beg; e_idx < e_end; ++e_idx) {
             const auto& ue = unique_edges[e_idx];
-            if (ue.opp0 < 0 || ue.opp1 < 0) continue;
+            if (!ue.is_manifold_interior || ue.opp0 < 0 || ue.opp1 < 0) continue;
             float len = dist3(ue.u, ue.v);
             if (len <= 1e-6f) continue;
             int s_lo = std::min(ue.opp0, ue.opp1);
@@ -976,6 +987,80 @@ inline bool prepare_cloth_topology(
                     sew_head[s_lo] = new_id;
                     sew_edges.emplace_back(s_lo, s_hi);
                     sew_lengths.push_back(dist3(s_lo, s_hi));
+                }
+            }
+        }
+    }
+    out.garment_ref_vert.assign(num_garments, 0);
+    {
+        std::vector<uint8_t> g_has_ref(num_garments, 0);
+        for (int i = 0; i < V; ++i) {
+            int gid = out.sim_garment_id[i];
+            if (!g_has_ref[gid]) {
+                out.garment_ref_vert[gid] = i;
+                g_has_ref[gid] = 1;
+            }
+        }
+    }
+    out.garment_rest_vol.assign(num_garments, 0.0f);
+    out.garment_vol_denom_ref.assign(num_garments, 1.0f);
+    {
+        // Only enable enclosed-volume XPBD constraints on genuinely watertight, oriented 2-manifold garments
+        // (zero boundary edges, zero non-manifold edges, and consistent half-edge winding across every edge).
+        std::vector<int> g_bad_edge_cnt(num_garments, 0);
+        std::vector<int> g_edge_total(num_garments, 0);
+        for (const auto& ue : unique_edges) {
+            int gid = out.sim_garment_id[ue.u];
+            g_edge_total[gid] += 1;
+            if (!ue.is_manifold_interior) {
+                g_bad_edge_cnt[gid] += 1;
+            }
+        }
+        bool any_closed_cand = false;
+        std::vector<uint8_t> g_closed(num_garments, 0);
+        for (int g = 0; g < num_garments; ++g) {
+            if (g_edge_total[g] >= 6 && g_bad_edge_cnt[g] == 0) {
+                g_closed[g] = 1;
+                any_closed_cand = true;
+            }
+        }
+        if (any_closed_cand) {
+            std::vector<double> g_vol6(num_garments, 0.0);
+            std::vector<float> v_grad(static_cast<size_t>(V) * 3, 0.0f);
+            for (int t = 0; t < out.num_sim_tris; ++t) {
+                int a = out.sim_tris[t * 3 + 0];
+                int gid = out.sim_garment_id[a];
+                if (!g_closed[gid]) continue;
+                int b = out.sim_tris[t * 3 + 1];
+                int c = out.sim_tris[t * 3 + 2];
+                int rv = out.garment_ref_vert[gid];
+                float rx = out.sim_pos[rv * 3 + 0], ry = out.sim_pos[rv * 3 + 1], rz = out.sim_pos[rv * 3 + 2];
+                float ax = out.sim_pos[a * 3 + 0] - rx, ay = out.sim_pos[a * 3 + 1] - ry, az = out.sim_pos[a * 3 + 2] - rz;
+                float bx = out.sim_pos[b * 3 + 0] - rx, by = out.sim_pos[b * 3 + 1] - ry, bz = out.sim_pos[b * 3 + 2] - rz;
+                float cx = out.sim_pos[c * 3 + 0] - rx, cy = out.sim_pos[c * 3 + 1] - ry, cz = out.sim_pos[c * 3 + 2] - rz;
+
+                float bcx = by * cz - bz * cy, bcy = bz * cx - bx * cz, bcz = bx * cy - by * cx;
+                float cax = cy * az - cz * ay, cay = cz * ax - cx * az, caz = cx * ay - cy * ax;
+                float abx = ay * bz - az * by, aby = az * bx - ax * bz, abz = ax * by - ay * bx;
+
+                g_vol6[gid] += static_cast<double>(ax) * bcx + static_cast<double>(ay) * bcy + static_cast<double>(az) * bcz;
+                constexpr float kInv6 = 1.0f / 6.0f;
+                v_grad[a * 3 + 0] += bcx * kInv6; v_grad[a * 3 + 1] += bcy * kInv6; v_grad[a * 3 + 2] += bcz * kInv6;
+                v_grad[b * 3 + 0] += cax * kInv6; v_grad[b * 3 + 1] += cay * kInv6; v_grad[b * 3 + 2] += caz * kInv6;
+                v_grad[c * 3 + 0] += abx * kInv6; v_grad[c * 3 + 1] += aby * kInv6; v_grad[c * 3 + 2] += abz * kInv6;
+            }
+            std::vector<double> g_denom(num_garments, 0.0);
+            for (int i = 0; i < V; ++i) {
+                int gid = out.sim_garment_id[i];
+                if (!g_closed[gid]) continue;
+                double gx = v_grad[i * 3 + 0], gy = v_grad[i * 3 + 1], gz = v_grad[i * 3 + 2];
+                g_denom[gid] += static_cast<double>(out.inv_mass[i]) * (gx * gx + gy * gy + gz * gz);
+            }
+            for (int g = 0; g < num_garments; ++g) {
+                double vol = g_vol6[g] / 6.0;
+                if (g_closed[g] && std::abs(vol) > 1e-7 && g_denom[g] > 1e-14) {
+                    out.garment_rest_vol[g] = static_cast<float>(vol);
+                    out.garment_vol_denom_ref[g] = static_cast<float>(g_denom[g]);
                 }
             }
         }

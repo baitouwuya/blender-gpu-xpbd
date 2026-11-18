@@ -230,6 +230,11 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
         if cfg.role == "COLLIDER" and gn_b is None:
             cbox = layout.box()
             _prop(cbox, cfg, "collider_enabled", text="Active Scene Collider Obstacle")
+            _prop(cbox, cfg, "use_collider_override")
+            if cfg.use_collider_override:
+                ccol = cbox.column(align=True)
+                _prop(ccol, cfg, "collider_margin")
+                _prop(ccol, cfg, "collider_friction")
             _label(cbox, "Deforming Armature & modifiers supported.", icon="MOD_ARMATURE")
             return
 
@@ -352,6 +357,14 @@ class GPUXPBD_PT_material(GPUXPBD_PanelBase, bpy.types.Panel):
 
         layout.separator()
         col = layout.column(align=True)
+        _prop(col, cfg, "enable_pressure")
+        if cfg.enable_pressure:
+            _prop(col, cfg, "pressure")
+            _prop(col, cfg, "volume_scale")
+            _prop(col, cfg, "volume_compliance")
+
+        layout.separator()
+        col = layout.column(align=True)
         _prop(col, cfg, "weld_uv_seams")
         if cfg.weld_uv_seams:
             _prop(col, cfg, "weld_distance")
@@ -417,6 +430,8 @@ class GPUXPBD_PT_vertex_maps(GPUXPBD_PanelBase, bpy.types.Panel):
             ("Bend Stiffness", "bend_stiffness_group", "bend_stiffness_scale", "invert_bend_stiffness"),
             ("Thickness", "thickness_group", "thickness_scale", "invert_thickness"),
             ("Friction", "friction_group", "friction_scale", "invert_friction"),
+            ("Shrink / Swell", "shrink_group", "shrink_scale", "invert_shrink"),
+            ("Mass Density", "mass_group", "mass_scale", "invert_mass"),
         ]):
             if idx > 0:
                 layout.separator()
@@ -491,6 +506,7 @@ class GPUXPBD_PT_forces(GPUXPBD_PanelBase, bpy.types.Panel):
         col = layout.column(align=True)
         _prop(col, cfg, "gravity")
         _prop(col, cfg, "damping")
+        _prop(col, cfg, "constraint_damping")
         _prop(col, cfg, "max_speed")
         _prop(col, cfg, "sleep_threshold")
 
@@ -501,6 +517,7 @@ class GPUXPBD_PT_forces(GPUXPBD_PanelBase, bpy.types.Panel):
 
         layout.separator()
         col = layout.column(align=True)
+        _prop(col, cfg, "effector_collection")
         _prop(col, cfg, "enable_wind")
         if cfg.enable_wind:
             _prop(col, cfg, "wind_velocity")

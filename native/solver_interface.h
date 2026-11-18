@@ -13,7 +13,7 @@
 #include <cstring>
 #include <vector>
 
-inline GpuXpbdGarmentConfig params_to_garment_config(const GpuXpbdParams& p, float avg_edge) {
+inline GpuXpbdGarmentConfig params_to_garment_config(const GpuXpbdParams& p, float avg_edge, float rest_vol = 0.0f) {
     GpuXpbdGarmentConfig gc{};
     gc.stretch_compliance = p.stretch_compliance;
     gc.bend_compliance = p.bend_compliance;
@@ -49,6 +49,12 @@ inline GpuXpbdGarmentConfig params_to_garment_config(const GpuXpbdParams& p, flo
     gc.enable_ground = p.enable_ground;
     gc.ground_z = p.ground_z;
     gc.ground_friction = p.ground_friction;
+    gc.constraint_damping = p.constraint_damping;
+    gc.enable_pressure = p.enable_pressure;
+    gc.pressure = p.pressure;
+    gc.volume_scale = (p.volume_scale > 0.01f) ? p.volume_scale : 1.0f;
+    gc.volume_compliance = p.volume_compliance;
+    gc.rest_volume = rest_vol;
     return gc;
 }
 
@@ -62,6 +68,7 @@ struct SolverCommon {
     int num_weld_coll_verts = 0;
     int num_coll_tris = 0;
     int num_bvh_nodes = 0;
+    int num_coll_comps = 0;
     int collider_open_edges = 0;
     int collider_nonmanifold_edges = 0;
     float collider_max_edge = 0.0f;
@@ -69,6 +76,8 @@ struct SolverCommon {
     float cloth_avg_edge = 0.015f;
     float cloth_max_tri_radius = 0.015f;
     float max_thick_mult = 1.0f;
+    float max_coll_tri_margin = 0.0f;
+    bool has_varied_coll_tri_margin = false;
     float last_step_ms = 0.0f;
 
     ColoredEdgeSet stretch_set;
@@ -78,18 +87,32 @@ struct SolverCommon {
 
     std::vector<int> host_render_to_sim;
     std::vector<int> host_sim_to_render_rep;
+    std::vector<int> host_sim_garment_id;
     std::vector<float> host_base_inv_mass;
+    std::vector<float> host_stretch_base_lengths;
+    std::vector<float> host_base_tether_dist;
     std::vector<int> pinned_render_reps;
     std::vector<float> host_last_compact_pins;
     std::vector<float> host_last_coll_verts;
     std::vector<float> garment_avg_edge;
+    std::vector<int> garment_ref_vert;
+    std::vector<float> garment_rest_vol;
+    std::vector<float> garment_vol_denom_ref;
     std::vector<GpuXpbdGarmentConfig> host_garments;
+    std::vector<GpuXpbdForceEffector> host_effectors;
+    std::vector<uint32_t> host_garment_eff_masks;
     std::vector<float> host_last_max_stretch;
     bool using_explicit_garments = false;
     bool has_any_pins = false;
     bool pin_tracking_valid = false;
     bool coll_stationary_ready = true;
     GpuXpbdParams params{};
+
+    int collider_rc_slots() const {
+        if (num_coll_comps <= 1 || num_sim_verts <= 0) return 1;
+        int max_by_mem = std::max(1, 16777216 / std::max(1, num_sim_verts));
+        return std::clamp(num_coll_comps, 1, std::min(64, max_by_mem));
+    }
 
     void rebuild_pin_tracking(const std::vector<float>& sim_pin, const float* cur_render_pos) {
         pinned_render_reps.clear();
@@ -124,7 +147,9 @@ struct SolverCommon {
         const float* coll_verts_init
     ) {
         host_sim_to_render_rep = topo.sim_to_render_rep;
+        host_sim_garment_id = topo.sim_garment_id;
         host_base_inv_mass = topo.inv_mass;
+        host_base_tether_dist = topo.tether_dist;
         rebuild_pin_tracking(topo.sim_pin, rest_render_pos);
         if (num_coll_verts > 0 && coll_verts_init) {
             size_t nf = static_cast<size_t>(num_coll_verts) * 3;
@@ -213,6 +238,7 @@ struct SolverCommon {
 
     // Frees duplicate CPU topology buffers once they have been uploaded to device VRAM
     void release_uploaded_rest_data() {
+        host_stretch_base_lengths = std::move(stretch_set.rest_lengths);
         stretch_set.rest_lengths.clear();
         stretch_set.rest_lengths.shrink_to_fit();
         sew_set.pairs.clear();
@@ -257,6 +283,12 @@ struct SolverCommon {
         params.enable_ground = 0;
         params.ground_z = 0.0f;
         params.ground_friction = 0.5f;
+        params.constraint_damping = 0.0f;
+        params.enable_pressure = 0;
+        params.pressure = 0.0f;
+        params.volume_scale = 1.0f;
+        params.volume_compliance = 1e-4f;
+        params.pad_params0 = 0;
     }
 
     void reduce_vertex_maps(
@@ -324,6 +356,79 @@ struct SolverCommon {
             out_bend_hinges[k] = base_cm * 0.25f * (sim_bend[i0] + sim_bend[i1] + sim_bend[i2] + sim_bend[i3]);
         }
     }
+
+    void reduce_extra_vertex_maps(
+        const float* shrink_mult,
+        const float* mass_mult,
+        std::vector<float>& out_stretch_lengths,
+        std::vector<float>& out_tether_dist,
+        std::vector<float>& out_sim_inv_mass
+    ) const {
+        const int R = num_render_verts;
+        const int V = num_sim_verts;
+        std::vector<int> counts(V, 0);
+        for (int r = 0; r < R; ++r) {
+            counts[host_render_to_sim[r]] += 1;
+        }
+
+        auto reduce_one = [&](const float* src, float lo, float hi, std::vector<float>& out_sim) {
+            out_sim.assign(V, 0.0f);
+            if (!src) {
+                std::fill(out_sim.begin(), out_sim.end(), 1.0f);
+                return;
+            }
+            for (int r = 0; r < R; ++r) {
+                int sid = host_render_to_sim[r];
+                float val = std::isfinite(src[r]) ? std::clamp(src[r], lo, hi) : 1.0f;
+                out_sim[sid] += val;
+            }
+            for (int i = 0; i < V; ++i) {
+                out_sim[i] = (counts[i] > 0) ? (out_sim[i] / static_cast<float>(counts[i])) : 1.0f;
+            }
+        };
+
+        const std::vector<float>& base_lens = !host_stretch_base_lengths.empty()
+            ? host_stretch_base_lengths
+            : stretch_set.rest_lengths;
+        const int ne = static_cast<int>(base_lens.size());
+        if (shrink_mult) {
+            std::vector<float> sim_shrink;
+            reduce_one(shrink_mult, 0.1f, 5.0f, sim_shrink);
+            out_stretch_lengths.resize(ne);
+            for (int k = 0; k < ne; ++k) {
+                int u = stretch_set.pairs[k * 2 + 0];
+                int v = stretch_set.pairs[k * 2 + 1];
+                float s_edge = 0.5f * (sim_shrink[u] + sim_shrink[v]);
+                out_stretch_lengths[k] = base_lens[k] * s_edge;
+            }
+            std::vector<float> max_g_shrink(std::max(1, num_garments), 1.0f);
+            for (int i = 0; i < V; ++i) {
+                int gid = (i < static_cast<int>(host_sim_garment_id.size())) ? host_sim_garment_id[i] : 0;
+                max_g_shrink[gid] = std::max(max_g_shrink[gid], sim_shrink[i]);
+            }
+            out_tether_dist.resize(V);
+            for (int i = 0; i < V; ++i) {
+                float d0 = (i < static_cast<int>(host_base_tether_dist.size())) ? host_base_tether_dist[i] : 1e30f;
+                int gid = (i < static_cast<int>(host_sim_garment_id.size())) ? host_sim_garment_id[i] : 0;
+                out_tether_dist[i] = (d0 < 1e20f) ? (d0 * max_g_shrink[gid]) : d0;
+            }
+        } else {
+            out_stretch_lengths = base_lens;
+            out_tether_dist = host_base_tether_dist;
+        }
+
+        if (mass_mult) {
+            std::vector<float> sim_mass;
+            reduce_one(mass_mult, 0.02f, 50.0f, sim_mass);
+            out_sim_inv_mass.resize(V);
+            for (int i = 0; i < V; ++i) {
+                float w0 = (i < static_cast<int>(host_base_inv_mass.size())) ? host_base_inv_mass[i] : 1.0f;
+                out_sim_inv_mass[i] = (w0 > 0.0f) ? (w0 / sim_mass[i]) : 0.0f;
+            }
+        } else {
+            out_sim_inv_mass = host_base_inv_mass;
+        }
+    }
 };
 
 struct IGpuSolverBackend {
@@ -350,6 +455,22 @@ struct IGpuSolverBackend {
         const std::vector<float>& sim_thick,
         const std::vector<float>& sim_fric
     ) = 0;
+
+    virtual bool upload_extra_vertex_maps(
+        const SolverCommon& common,
+        const std::vector<float>& stretch_rest_lens,
+        const std::vector<float>& tether_dists,
+        const std::vector<float>& sim_inv_mass
+    ) = 0;
+
+    virtual bool upload_collider_tri_props(
+        const SolverCommon& common,
+        const std::vector<float>& tri_margin_fric
+    ) = 0;
+
+    virtual bool upload_force_effectors(const SolverCommon& common) = 0;
+
+    virtual bool upload_garment_effector_masks(const SolverCommon& common) = 0;
 
     virtual bool upload_pin_weights(
         const SolverCommon& common,

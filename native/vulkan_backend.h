@@ -36,6 +36,7 @@ public:
     VkDeviceSize off_stretch_out = 0;
     VkDeviceSize off_vert_stretch_out = 0;
     VkDeviceSize off_cfg_in = 0;
+    VkDeviceSize off_eff_in = 0;
     VkDeviceSize io_stage_total = 0;
 
     // Cloth State Buffers
@@ -45,6 +46,7 @@ public:
     VkManagedBuffer inv_mass, inv_mass_eff, pin_weight, pin_prev, pin_curr, pin_lambdas;
     VkManagedBuffer sim_tris, tether_anchor, tether_dist;
     VkManagedBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits, sim_vert_stretch_bits;
+    VkManagedBuffer force_effectors, garment_eff_mask, garment_ref_vert, garment_denom_ref, vol_accum_fp;
 
     // Constraint Buffers
     VkManagedBuffer stretch_pairs, stretch_lengths, stretch_comp_mult, stretch_lambdas;
@@ -65,6 +67,7 @@ public:
     VkManagedBuffer coll_weld_norm_accum, coll_weld_normals, coll_tris;
     VkManagedBuffer bvh_left, bvh_right, bvh_tri, tri_to_leaf, bvh_internal_nodes, bvh_min, bvh_max;
     VkManagedBuffer cloth_side, rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
+    VkManagedBuffer coll_tri_mat;
 
     // Command Pools, Reusable Frame CommandBuffer & Descriptor Pool
     VkCommandPool cmd_pool = VK_NULL_H;
@@ -102,14 +105,20 @@ public:
     VkDescriptorSet ds_sh_solve_ee = VK_NULL_H;
     VkDescriptorSet ds_sh_apply_sc = VK_NULL_H;
     VkDescriptorSet ds_solve_contacts = VK_NULL_H;
+    VkDescriptorSet ds_vol_accum = VK_NULL_H;
+    VkDescriptorSet ds_vol_denom = VK_NULL_H;
+    VkDescriptorSet ds_vol_apply = VK_NULL_H;
     VkDescriptorSet ds_update_vel = VK_NULL_H;
     VkDescriptorSet ds_reduce_stretch = VK_NULL_H;
     VkDescriptorSet ds_scatter_render = VK_NULL_H;
 
     bool cmd_dirty = true;
+    bool cloth_side_dirty = false;
+    bool has_stepped = false;
     bool recorded_has_pin = false;
     bool recorded_has_coll = false;
     bool recorded_has_any_pins = false;
+    int recorded_num_effectors = 0;
 
     ~VulkanSolverBackend() override {
         free_all();
@@ -329,16 +338,33 @@ public:
             cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                         VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
             record_collider_refit_commands(cmd, c, 0.0f, 1.0f, 0.0f);
-            struct { int nv; float cae; } pc_side{c.num_sim_verts, c.cloth_avg_edge};
+            struct { int nv, rcs; float cae, mcm; } pc_side{c.num_sim_verts, c.collider_rc_slots(), c.cloth_avg_edge, c.max_coll_tri_margin};
             cmd_dispatch_1d(cmd, VKK_INIT_CLOTH_SIDE, ds_init_side, c.num_sim_verts, &pc_side);
             cmd_compute_barrier(cmd);
         } else if (c.num_sim_verts > 0) {
             g_vk.api.vkCmdFillBuffer(cmd, cloth_side.handle, 0, cloth_side.alloc_bytes, 1U);
-            float fall_rc = std::max(1e-3f, c.cloth_avg_edge * 65.0f);
-            g_vk.api.vkCmdFillBuffer(cmd, rest_clearance.handle, 0, rest_clearance.alloc_bytes, std::bit_cast<uint32_t>(fall_rc));
+            g_vk.api.vkCmdFillBuffer(cmd, rest_clearance.handle, 0, rest_clearance.alloc_bytes, std::bit_cast<uint32_t>(1e6f));
             cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                         VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
         }
+        cloth_side_dirty = false;
+    }
+
+    bool refresh_cloth_side_only(const SolverCommon& c) {
+        cloth_side_dirty = false;
+        if (c.num_sim_verts <= 0 || c.num_coll_verts <= 0 || c.num_coll_tris <= 0 || c.num_weld_coll_verts <= 0) {
+            return true;
+        }
+        g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
+        g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
+        struct { int nv, rcs; float cae, mcm; } pc_side{c.num_sim_verts, c.collider_rc_slots(), c.cloth_avg_edge, c.max_coll_tri_margin};
+        cmd_dispatch_1d(util_cmd_buf, VKK_INIT_CLOTH_SIDE, ds_init_side, c.num_sim_verts, &pc_side);
+        cmd_compute_barrier(util_cmd_buf);
+        g_vk.api.vkEndCommandBuffer(util_cmd_buf);
+        return submit_and_wait(util_cmd_buf);
     }
 
     bool init(
@@ -387,6 +413,11 @@ public:
         reg_buf(fric_mult, sf1);
         reg_buf(garment_max_stretch_bits, gi_bytes);
         reg_buf(sim_vert_stretch_bits, si1);
+        reg_buf(force_effectors, static_cast<size_t>(GPUXPBD_MAX_EFFECTORS) * sizeof(GpuXpbdForceEffector));
+        reg_buf(garment_eff_mask, static_cast<size_t>(std::max(1, c.num_garments)) * sizeof(uint32_t));
+        reg_buf(garment_ref_vert, gi_bytes);
+        reg_buf(garment_denom_ref, static_cast<size_t>(c.num_garments) * sizeof(float));
+        reg_buf(vol_accum_fp, static_cast<size_t>(c.num_garments) * 2 * sizeof(int));
 
         size_t ne = static_cast<size_t>(c.stretch_set.total_count());
         reg_buf(stretch_pairs, ne * 2 * sizeof(int));
@@ -458,12 +489,13 @@ public:
         reg_buf(bvh_max, n_v3_bytes);
 
         reg_buf(cloth_side, si1);
-        reg_buf(rest_clearance, sf1);
-        reg_buf(contact_active, si1);
-        reg_buf(contact_point, sv3);
-        reg_buf(contact_normal, sv3);
-        reg_buf(contact_vel, sv3);
+        reg_buf(rest_clearance, sf1 * static_cast<size_t>(c.collider_rc_slots()));
+        reg_buf(contact_active, si1 * 2);
+        reg_buf(contact_point, sv3 * 2);
+        reg_buf(contact_normal, sv3 * 2);
+        reg_buf(contact_vel, sv3 * 2);
         reg_buf(contact_pushed, sf1);
+        reg_buf(coll_tri_mat, static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2 * sizeof(float));
 
         // 1. Create all logical VkBuffers & sub-allocate from a SINGLE Device-Local VkDeviceMemory Arena!
         VkFlags buf_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT_V | VK_BUFFER_USAGE_TRANSFER_SRC_BIT_V | VK_BUFFER_USAGE_TRANSFER_DST_BIT_V;
@@ -519,8 +551,10 @@ public:
         off_pos_out = align_up(off_coll_in + std::max<VkDeviceSize>(16, cv_bytes), 64);
         off_stretch_out = align_up(off_pos_out + std::max<VkDeviceSize>(16, rv3), 64);
         off_vert_stretch_out = align_up(off_stretch_out + std::max<VkDeviceSize>(16, gi_bytes), 64);
+        size_t eff_max_bytes = static_cast<size_t>(GPUXPBD_MAX_EFFECTORS) * sizeof(GpuXpbdForceEffector);
         off_cfg_in = align_up(off_vert_stretch_out + std::max<VkDeviceSize>(16, rf1), 64);
-        io_stage_total = align_up(off_cfg_in + std::max<VkDeviceSize>(16, cfg_bytes), 64);
+        off_eff_in = align_up(off_cfg_in + std::max<VkDeviceSize>(16, cfg_bytes), 64);
+        io_stage_total = align_up(off_eff_in + std::max<VkDeviceSize>(16, eff_max_bytes), 64);
 
         VkBufferCreateInfo sbci{};
         sbci.sType = VK_STYPE_BUFFER_CREATE_INFO;
@@ -609,6 +643,8 @@ public:
             {&comp_id, topo.comp_id.data(), si1},
             {&sc_nbr_offsets, topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int)},
             {&sc_nbr_ids, topo.sc_nbr_ids.data(), topo.sc_nbr_ids.size() * sizeof(int)},
+            {&garment_ref_vert, c.garment_ref_vert.data(), gi_bytes},
+            {&garment_denom_ref, c.garment_vol_denom_ref.data(), static_cast<size_t>(c.num_garments) * sizeof(float)},
         };
 
         if (has_coll_init) {
@@ -628,6 +664,7 @@ public:
 
         std::vector<VkManagedBuffer*> zeros = {
             &vel, &vel_pred, &ext_force_fp, &pin_lambdas, &garment_max_stretch_bits, &sim_vert_stretch_bits,
+            &force_effectors, &garment_eff_mask, &vol_accum_fp,
             &stretch_lambdas, &sew_lambdas, &bend_lambdas,
             &jacobi_delta_fp, &jacobi_counts, &bend_accum_xyz, &bend_accum_cnt,
             &sc_accum_xyz, &sc_accum_cnt, &sc_normal, &sc_pushed,
@@ -635,13 +672,14 @@ public:
         };
         if (!batch_upload_and_zero(uploads, zeros)) return false;
 
-        // Initial BVH refit, render_stretch_out default (1.0f) & cloth_side initialization
+        // Initial BVH refit, render_stretch_out default (1.0f), coll_tri_mat default (-1.0f) & cloth_side initialization
         g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
         g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
         g_vk.api.vkCmdFillBuffer(util_cmd_buf, render_stretch_out.handle, 0, render_stretch_out.alloc_bytes, std::bit_cast<uint32_t>(1.0f));
+        g_vk.api.vkCmdFillBuffer(util_cmd_buf, coll_tri_mat.handle, 0, coll_tri_mat.alloc_bytes, std::bit_cast<uint32_t>(-1.0f));
         record_refresh_collider_and_cloth_side(util_cmd_buf, c);
         g_vk.api.vkEndCommandBuffer(util_cmd_buf);
         if (!submit_and_wait(util_cmd_buf)) return false;
@@ -667,28 +705,30 @@ public:
             {&ds_init_side, VKK_INIT_CLOTH_SIDE, {
                 &pos, &coll_tris, &coll_raw_to_weld, &coll_tri_adj, &coll_tri_open_mask,
                 &coll_pos, &coll_tri_normals, &coll_weld_normals, &bvh_min, &bvh_max,
-                &bvh_left, &bvh_right, &bvh_tri, &cloth_side, &rest_clearance
+                &bvh_left, &bvh_right, &bvh_tri, &cloth_side, &rest_clearance,
+                &garment_id, &garment_configs, &thick_mult, &coll_tri_mat
             }},
             {&ds_detect_contacts, VKK_DETECT_CONTACTS, {
                 &garment_id, &garment_configs, &inv_mass_eff, &thick_mult, &pos, &prev_pos,
                 &cloth_side, &rest_clearance, &coll_tris, &coll_raw_to_weld, &coll_tri_adj,
                 &coll_tri_open_mask, &coll_pos_prev_sub, &coll_pos, &coll_vel, &coll_tri_normals,
                 &coll_weld_normals, &bvh_min, &bvh_max, &bvh_left, &bvh_right, &bvh_tri,
-                &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed
+                &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed, &coll_tri_mat
             }},
             {&ds_aerodynamics, VKK_AERODYNAMICS, {&sim_tris, &garment_id, &garment_configs, &pos, &vel, &ext_force_fp}},
             {&ds_predict, VKK_PREDICT, {
                 &garment_id, &garment_configs, &inv_mass, &pin_weight, &pin_prev, &pin_curr,
-                &ext_force_fp, &pos, &prev_pos, &vel, &vel_pred, &inv_mass_eff, &sc_pushed
+                &ext_force_fp, &pos, &prev_pos, &vel, &vel_pred, &inv_mass_eff, &sc_pushed, &force_effectors,
+                &garment_eff_mask
             }},
-            {&ds_stretch_gs, VKK_SOLVE_DIST_GS, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos}},
-            {&ds_sew_gs, VKK_SOLVE_DIST_GS, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos}},
-            {&ds_stretch_jacobi, VKK_SOLVE_DIST_JACOBI, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts}},
-            {&ds_sew_jacobi, VKK_SOLVE_DIST_JACOBI, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts}},
+            {&ds_stretch_gs, VKK_SOLVE_DIST_GS, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos, &prev_pos}},
+            {&ds_sew_gs, VKK_SOLVE_DIST_GS, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos, &prev_pos}},
+            {&ds_stretch_jacobi, VKK_SOLVE_DIST_JACOBI, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts, &prev_pos}},
+            {&ds_sew_jacobi, VKK_SOLVE_DIST_JACOBI, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts, &prev_pos}},
             {&ds_apply_dist_jacobi, VKK_APPLY_JACOBI, {&jacobi_delta_fp, &jacobi_counts, &pos}},
             {&ds_apply_bend_jacobi, VKK_APPLY_JACOBI, {&bend_accum_xyz, &bend_accum_cnt, &pos}},
-            {&ds_bend_gs, VKK_SOLVE_BEND_GS, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas}},
-            {&ds_bend_jacobi, VKK_SOLVE_BEND_JACOBI, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas, &bend_accum_xyz, &bend_accum_cnt}},
+            {&ds_bend_gs, VKK_SOLVE_BEND_GS, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas, &prev_pos}},
+            {&ds_bend_jacobi, VKK_SOLVE_BEND_JACOBI, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas, &bend_accum_xyz, &bend_accum_cnt, &prev_pos}},
             {&ds_pins_tethers, VKK_PINS_TETHERS, {
                 &garment_id, &garment_configs, &inv_mass, &inv_mass_eff, &stretch_vert_mult,
                 &pin_weight, &pin_prev, &pin_curr, &tether_anchor, &tether_dist, &pin_lambdas, &pos
@@ -712,6 +752,15 @@ public:
             {&ds_solve_contacts, VKK_SOLVE_CONTACTS, {
                 &garment_id, &garment_configs, &inv_mass_eff, &thick_mult, &fric_mult, &prev_pos,
                 &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed, &pos
+            }},
+            {&ds_vol_accum, VKK_VOL_ACCUM, {
+                &sim_tris, &garment_id, &garment_configs, &garment_ref_vert, &pos, &bend_accum_xyz, &vol_accum_fp
+            }},
+            {&ds_vol_denom, VKK_VOL_DENOM, {
+                &garment_id, &garment_configs, &inv_mass_eff, &garment_denom_ref, &bend_accum_xyz, &vol_accum_fp
+            }},
+            {&ds_vol_apply, VKK_VOL_APPLY, {
+                &garment_id, &garment_configs, &inv_mass_eff, &garment_denom_ref, &vol_accum_fp, &bend_accum_xyz, &pos
             }},
             {&ds_update_vel, VKK_UPDATE_VEL, {
                 &garment_id, &garment_configs, &thick_mult, &fric_mult, &pos, &prev_pos, &vel_pred,
@@ -778,6 +827,9 @@ public:
 
     bool upload_garment_configs(const SolverCommon& c, bool clear_contacts) override {
         size_t cfg_bytes = c.host_garments.size() * sizeof(GpuXpbdGarmentConfig);
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
         invalidate_schedule();
 
         // Fast zero-allocation path via persistent mapped io_stage_buf
@@ -837,8 +889,86 @@ public:
         if (!bend_hinge_mult.empty()) {
             ups.push_back({&bend_comp_mult, bend_hinge_mult.data(), bend_hinge_mult.size() * sizeof(float)});
         }
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
         invalidate_schedule();
         return batch_upload_and_zero(ups, {});
+    }
+
+    bool upload_extra_vertex_maps(
+        const SolverCommon& c,
+        const std::vector<float>& stretch_rest_lens,
+        const std::vector<float>& tether_dists,
+        const std::vector<float>& sim_inv_mass
+    ) override {
+        std::vector<UploadItem> ups;
+        if (!stretch_rest_lens.empty()) {
+            ups.push_back({&stretch_lengths, stretch_rest_lens.data(), stretch_rest_lens.size() * sizeof(float)});
+        }
+        if (!tether_dists.empty()) {
+            ups.push_back({&tether_dist, tether_dists.data(), tether_dists.size() * sizeof(float)});
+        }
+        if (!sim_inv_mass.empty()) {
+            size_t vf = static_cast<size_t>(c.num_sim_verts) * sizeof(float);
+            ups.push_back({&inv_mass, sim_inv_mass.data(), vf});
+            ups.push_back({&inv_mass_eff, sim_inv_mass.data(), vf});
+        }
+        invalidate_schedule();
+        return batch_upload_and_zero(ups, {});
+    }
+
+    bool upload_collider_tri_props(
+        const SolverCommon& c,
+        const std::vector<float>& tri_margin_fric
+    ) override {
+        size_t ctm_count = static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2;
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
+        invalidate_schedule();
+        if (tri_margin_fric.size() >= ctm_count) {
+            return batch_upload_and_zero({{&coll_tri_mat, tri_margin_fric.data(), ctm_count * sizeof(float)}}, {});
+        }
+        std::vector<float> def_ctm(ctm_count, -1.0f);
+        return batch_upload_and_zero({{&coll_tri_mat, def_ctm.data(), ctm_count * sizeof(float)}}, {});
+    }
+
+    bool upload_force_effectors(const SolverCommon& c) override {
+        int n_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
+        if (n_eff != recorded_num_effectors) {
+            invalidate_schedule();
+        }
+        if (n_eff <= 0) return true;
+        size_t eff_bytes = static_cast<size_t>(n_eff) * sizeof(GpuXpbdForceEffector);
+        if (io_stage_mapped && off_eff_in + eff_bytes <= io_stage_total) {
+            std::memcpy(io_stage_mapped + off_eff_in, c.host_effectors.data(), eff_bytes);
+            g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
+            g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
+            VkBufferCopy region{off_eff_in, 0, static_cast<VkDeviceSize>(eff_bytes)};
+            g_vk.api.vkCmdCopyBuffer(util_cmd_buf, io_stage_buf, force_effectors.handle, 1, &region);
+            cmd_barrier(
+                util_cmd_buf,
+                VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
+                VK_ACCESS_TRANSFER_WRITE_BIT_V,
+                VK_ACCESS_SHADER_READ_BIT_V
+            );
+            g_vk.api.vkEndCommandBuffer(util_cmd_buf);
+            return submit_and_wait(util_cmd_buf);
+        }
+        return batch_upload_and_zero({{&force_effectors, c.host_effectors.data(), eff_bytes}}, {});
+    }
+
+    bool upload_garment_effector_masks(const SolverCommon& c) override {
+        if (c.host_garment_eff_masks.empty()) {
+            return batch_upload_and_zero({}, {&garment_eff_mask});
+        }
+        size_t bytes = c.host_garment_eff_masks.size() * sizeof(uint32_t);
+        return batch_upload_and_zero({{&garment_eff_mask, c.host_garment_eff_masks.data(), bytes}}, {});
     }
 
     bool upload_pin_weights(const SolverCommon& c, const std::vector<float>& sim_pin) override {
@@ -1078,25 +1208,27 @@ public:
         float inv_dt2 = 1.0f / (sub_dt * sub_dt + 1e-16f);
         float inv_frame_dt = 1.0f / frame_dt;
 
-        bool any_wind = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
+        bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
         int inter_sc_garments = 0;
         float max_base_thick = 0.0f, max_margin_ref = 1e-4f;
 
         for (const auto& gc : c.host_garments) {
-            if (gc.enable_wind) any_wind = true;
+            if (gc.enable_wind || (gc.enable_pressure && std::abs(gc.pressure) > 1e-6f)) any_aero = true;
+            if (gc.enable_pressure && std::abs(gc.rest_volume) > 1e-7f && gc.volume_compliance >= 0.0f) any_vol_constraint = true;
             if (gc.enable_body_collision) any_body_cfg = true;
             if (gc.enable_ground) any_ground = true;
             if (gc.enable_self_collision && gc.cloth_thickness > 1e-6f) any_intra_sc = true;
             if (gc.collide_other_garments && gc.cloth_thickness > 1e-6f) inter_sc_garments += 1;
             max_base_thick = std::max(max_base_thick, std::max(0.0f, gc.cloth_thickness));
-            float mref = std::max(0.0f, gc.collision_margin) +
+            float mref = std::max(std::max(0.0f, gc.collision_margin), c.max_coll_tri_margin) +
                          std::max(0.0f, gc.cloth_thickness) * std::max(1.0f, c.max_thick_mult);
             max_margin_ref = std::max(max_margin_ref, mref);
         }
+        int num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
 
         bool any_inter_sc = (c.num_garments > 1 && inter_sc_garments >= 2);
         bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
-        int hc = has_coll ? 1 : 0;
+        int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
 
         float avg_e = std::max(1e-5f, c.cloth_avg_edge);
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
@@ -1178,19 +1310,19 @@ public:
                 record_collider_refit_commands(sim_cmd_buf, c, alpha_prev, alpha, inv_frame_dt);
             }
 
-            if (any_wind && nt > 0) {
+            if (any_aero && nt > 0) {
                 cmd_dispatch_1d(sim_cmd_buf, VKK_AERODYNAMICS, ds_aerodynamics, nt, &nt);
                 cmd_compute_barrier(sim_cmd_buf);
             }
 
             {
-                struct { int nv; float dt, alpha; } pc_pr{nv, sub_dt, alpha};
+                struct { int nv; float dt, alpha; int neff; } pc_pr{nv, sub_dt, alpha, num_eff};
                 cmd_dispatch_1d(sim_cmd_buf, VKK_PREDICT, ds_predict, nv, &pc_pr);
                 cmd_compute_barrier(sim_cmd_buf);
             }
 
             if (has_coll || any_ground) {
-                struct { int nv, hc; float dt, cae; } pc_det{nv, hc, sub_dt, avg_e};
+                struct { int nv, hc, rcs; float dt, cae, mcm; } pc_det{nv, hc, c.collider_rc_slots(), sub_dt, avg_e, c.max_coll_tri_margin};
                 cmd_dispatch_1d(sim_cmd_buf, VKK_DETECT_CONTACTS, ds_detect_contacts, nv, &pc_det);
                 cmd_compute_barrier(sim_cmd_buf);
             }
@@ -1228,6 +1360,39 @@ public:
                 record_sc_pass(true, 1, true);
                 record_distance_group(sim_cmd_buf, c, c.stretch_set, ds_stretch_gs, ds_stretch_jacobi, 0, 2, inv_dt2);
                 record_sc_pass(false, 1, true);
+                if (has_coll || any_ground) {
+                    cmd_dispatch_1d(sim_cmd_buf, VKK_SOLVE_CONTACTS, ds_solve_contacts, nv, &pc_cp);
+                    cmd_compute_barrier(sim_cmd_buf);
+                }
+            }
+
+            if (any_vol_constraint && nt > 0 && nv > 0) {
+                cmd_barrier(
+                    sim_cmd_buf,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+                    VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V,
+                    VK_ACCESS_TRANSFER_WRITE_BIT_V
+                );
+                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, vol_accum_fp.handle, 0, vol_accum_fp.alloc_bytes, 0U);
+                cmd_barrier(
+                    sim_cmd_buf,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT_V,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
+                    VK_ACCESS_TRANSFER_WRITE_BIT_V,
+                    VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V
+                );
+
+                cmd_dispatch_1d(sim_cmd_buf, VKK_VOL_ACCUM, ds_vol_accum, nt, &nt);
+                cmd_compute_barrier(sim_cmd_buf);
+
+                cmd_dispatch_1d(sim_cmd_buf, VKK_VOL_DENOM, ds_vol_denom, nv, &nv);
+                cmd_compute_barrier(sim_cmd_buf);
+
+                struct { int nv; float idt2; } pc_va{nv, inv_dt2};
+                cmd_dispatch_1d(sim_cmd_buf, VKK_VOL_APPLY, ds_vol_apply, nv, &pc_va);
+                cmd_compute_barrier(sim_cmd_buf);
+
                 if (has_coll || any_ground) {
                     cmd_dispatch_1d(sim_cmd_buf, VKK_SOLVE_CONTACTS, ds_solve_contacts, nv, &pc_cp);
                     cmd_compute_barrier(sim_cmd_buf);
@@ -1285,6 +1450,7 @@ public:
         recorded_has_pin = has_pin_in;
         recorded_has_coll = has_coll_in;
         recorded_has_any_pins = c.has_any_pins;
+        recorded_num_effectors = num_eff;
         cmd_dirty = false;
         return true;
     }
@@ -1296,6 +1462,10 @@ public:
         float* out_render_positions
     ) override {
         auto t_start = std::chrono::high_resolution_clock::now();
+        has_stepped = true;
+        if (cloth_side_dirty) {
+            if (!refresh_cloth_side_only(c)) return false;
+        }
 
         size_t rv3 = static_cast<size_t>(c.num_render_verts) * 3 * sizeof(float);
 
@@ -1334,10 +1504,12 @@ public:
             c.coll_stationary_ready = true;
         }
 
+        int cur_num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
         if (cmd_dirty ||
             has_pin_in != recorded_has_pin ||
             has_coll_in != recorded_has_coll ||
-            c.has_any_pins != recorded_has_any_pins) {
+            c.has_any_pins != recorded_has_any_pins ||
+            cur_num_eff != recorded_num_effectors) {
             if (!record_frame_command_buffer(c, has_pin_in, has_coll_in)) {
                 g_last_error = "Failed to record Vulkan simulation command buffer";
                 return false;

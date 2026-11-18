@@ -17,14 +17,26 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import time
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import EnumProperty
 import numpy as np
 
-from .core.binding import GpuClothSolver, GpuXpbdGarmentConfig, GpuXpbdParams
+from .core.binding import (
+    EFF_FORCE,
+    EFF_HARMONIC,
+    EFF_TURBULENCE,
+    EFF_VORTEX,
+    EFF_WIND,
+    MAX_FORCE_EFFECTORS,
+    EffectorPlan,
+    GpuClothSolver,
+    GpuXpbdForceEffector,
+    GpuXpbdGarmentConfig,
+    GpuXpbdParams,
+)
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES, remove_mesh_cache_modifier
 from .core.realtime import AdaptiveStepController
 from .i18n import get_ui_language, tr_iface, tr_rpt
@@ -35,13 +47,15 @@ NG_PIN_POSITIONS = "GPU Pin Positions"
 NATIVE_BLENDER_CLOTH_GROUP_NAMES = {"Cloth Dynamics", "Cloth Dynamics (Experimental)"}
 NATIVE_BLENDER_COLLIDER_GROUP_NAMES = {"Collider"}
 
-GN_SCHEMA_VERSION = 2
+GN_SCHEMA_VERSION = 4
 
 ATTR_PIN = "_gpuxpbd_pin"
 ATTR_STRETCH = "_gpuxpbd_stretch"
 ATTR_BEND = "_gpuxpbd_bend"
 ATTR_FRICTION = "_gpuxpbd_friction"
 ATTR_RADIUS = "_gpuxpbd_radius"
+ATTR_MASS = "_gpuxpbd_mass"
+ATTR_SHRINK = "_gpuxpbd_shrink"
 ATTR_STRETCH_RATIO = "_gpuxpbd_stretch_ratio"
 ATTR_IS_COLLIDER = "_gpuxpbd_is_collider"
 
@@ -123,12 +137,109 @@ def _out_socket_id_map(ng: bpy.types.NodeTree) -> Dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Node Group Builders
+# Node Group Builders (Identifier-Preserving Schema Migration)
 # ---------------------------------------------------------------------------
+
+_UNSET = object()
+
+
+class _NodeInterfaceMigrator:
+    """
+    Upgrades a shared `GeometryNodeTree` interface in place without calling `ng.interface.clear()`,
+    preserving all existing `Socket_N` identifiers, modifier input values, vertex-group / attribute
+    bindings, and outer `GeometryNodeTree` links across schema upgrades.
+    """
+
+    def __init__(self, ng: bpy.types.NodeTree) -> None:
+        self.ng = ng
+        self.iface = ng.interface
+        self._panels: Dict[str, object] = {}
+        self._sockets: Dict[Tuple[str, str], object] = {}
+        self._child_counts: Dict[int, int] = {}
+
+        for item in list(self.iface.items_tree):
+            itype = getattr(item, "item_type", "")
+            if itype == "PANEL":
+                self._panels.setdefault(item.name, item)
+            elif itype == "SOCKET":
+                self._sockets.setdefault((str(getattr(item, "in_out", "")), item.name), item)
+
+    def _next_index(self, parent) -> int:
+        key = 0 if parent is None else int(parent.as_pointer())
+        idx = self._child_counts.get(key, 0)
+        self._child_counts[key] = idx + 1
+        return idx
+
+    def ensure_panel(self, name: str, *, description: str = "", default_closed: bool = False):
+        panel = self._panels.get(name)
+        if panel is None:
+            panel = self.iface.new_panel(name, description=description, default_closed=default_closed)
+            self._panels[name] = panel
+        else:
+            panel.description = description
+            panel.default_closed = default_closed
+        self.iface.move_to_parent(panel, None, self._next_index(None))
+        return panel
+
+    def ensure_socket(
+        self,
+        name: str,
+        *,
+        in_out: str,
+        socket_type: str,
+        description: str = "",
+        parent=None,
+        subtype: Optional[str] = None,
+        default_value=_UNSET,
+        min_value=_UNSET,
+        max_value=_UNSET,
+        attribute_domain: Optional[str] = None,
+        force_non_field: bool = False,
+        hide_in_modifier: bool = False,
+        is_panel_toggle: bool = False,
+    ):
+        key = (in_out, name)
+        sock = self._sockets.get(key)
+        created = False
+        if sock is None or getattr(sock, "socket_type", "") != socket_type:
+            sock = self.iface.new_socket(
+                name,
+                in_out=in_out,
+                socket_type=socket_type,
+                description=description,
+                parent=parent,
+            )
+            self._sockets[key] = sock
+            created = True
+        else:
+            sock.description = description
+
+        if subtype is not None and hasattr(sock, "subtype") and getattr(sock, "subtype", None) != subtype:
+            try:
+                sock.subtype = subtype
+            except Exception:
+                pass
+        if min_value is not _UNSET and hasattr(sock, "min_value"):
+            sock.min_value = min_value
+        if max_value is not _UNSET and hasattr(sock, "max_value"):
+            sock.max_value = max_value
+        if created and default_value is not _UNSET and hasattr(sock, "default_value"):
+            sock.default_value = default_value
+        if attribute_domain is not None and hasattr(sock, "attribute_domain"):
+            sock.attribute_domain = attribute_domain
+        if hasattr(sock, "force_non_field"):
+            sock.force_non_field = bool(force_non_field)
+        if hasattr(sock, "hide_in_modifier"):
+            sock.hide_in_modifier = bool(hide_in_modifier)
+        if hasattr(sock, "is_panel_toggle"):
+            sock.is_panel_toggle = bool(is_panel_toggle)
+
+        self.iface.move_to_parent(sock, parent, self._next_index(parent))
+        return sock
 
 
 def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
-    """Creates or returns the shared `GPU Cloth Dynamics` GeometryNodeTree."""
+    """Creates or migrates the shared `GPU Cloth Dynamics` GeometryNodeTree while preserving socket IDs."""
     existing = bpy.data.node_groups.get(NG_CLOTH_DYNAMICS)
     if (
         existing is not None
@@ -139,383 +250,534 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
 
     ng = existing if existing is not None else bpy.data.node_groups.new(NG_CLOTH_DYNAMICS, "GeometryNodeTree")
     ng.nodes.clear()
-    ng.interface.clear()
+    mig = _NodeInterfaceMigrator(ng)
     ng["gpuxpbd_schema"] = GN_SCHEMA_VERSION
     ng["gpuxpbd_kind"] = "CLOTH_DYNAMICS"
+    _SOCKET_ID_CACHE.clear()
+    _OUT_SOCKET_ID_CACHE.clear()
     ng.is_modifier = True
     if hasattr(ng, "is_type_mesh"):
         ng.is_type_mesh = True
     ng.description = "Simulate dynamic cloth & garments on GPU (CUDA / Metal / Vulkan) via XPBD"
 
     # Outputs (matching Blender 5.3 native Cloth Dynamics)
-    ng.interface.new_socket(
+    mig.ensure_socket(
         "Geometry",
         in_out="OUTPUT",
         socket_type="NodeSocketGeometry",
         description="The simulated cloth mesh",
     )
-    s_out_err = ng.interface.new_socket(
+    mig.ensure_socket(
         "Residual Error",
         in_out="OUTPUT",
         socket_type="NodeSocketFloat",
         description="Per-vertex maximum edge stretch ratio (1.0 = rest length, > 1.0 = stretched)",
+        default_value=1.0,
+        attribute_domain="POINT",
     )
-    s_out_err.default_value = 1.0
-    s_out_err.attribute_domain = "POINT"
 
     # Top-level Inputs
-    ng.interface.new_socket(
+    mig.ensure_socket(
         "Geometry",
         in_out="INPUT",
         socket_type="NodeSocketGeometry",
         description="Static or procedurally generated input cloth mesh",
     )
-    s_pin = ng.interface.new_socket(
+    mig.ensure_socket(
         "Pin Group",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="How strongly each vertex is pinned to its input/skinned position (0 = free, 1 = locked)",
+        subtype="FACTOR",
+        default_value=0.0,
+        min_value=0.0,
+        max_value=1.0,
+        attribute_domain="POINT",
     )
-    s_pin.subtype = "FACTOR"
-    s_pin.default_value = 0.0
-    s_pin.min_value = 0.0
-    s_pin.max_value = 1.0
-    s_pin.attribute_domain = "POINT"
-
-    s_inv_pin = ng.interface.new_socket(
+    mig.ensure_socket(
         "Invert Pin Group",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Invert which vertices are pinned and which are free",
+        default_value=False,
+        force_non_field=True,
     )
-    s_inv_pin.default_value = False
-    s_inv_pin.force_non_field = True
-
-    s_stretch = ng.interface.new_socket(
+    mig.ensure_socket(
         "Stretchiness",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="In-plane fabric elasticity (0 = inextensible woven cloth, higher = stretchy knit)",
+        default_value=0.02,
+        min_value=0.0,
+        max_value=10.0,
+        attribute_domain="POINT",
     )
-    s_stretch.default_value = 0.02
-    s_stretch.min_value = 0.0
-    s_stretch.max_value = 10.0
-    s_stretch.attribute_domain = "POINT"
-
-    s_bend = ng.interface.new_socket(
+    mig.ensure_socket(
         "Bendiness",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Out-of-plane dihedral bending softness (0 = crisp stiff folds, higher = fluid silk drape)",
+        default_value=0.28,
+        min_value=0.0,
+        max_value=10.0,
+        attribute_domain="POINT",
     )
-    s_bend.default_value = 0.28
-    s_bend.min_value = 0.0
-    s_bend.max_value = 10.0
-    s_bend.attribute_domain = "POINT"
 
     # [Panel] Solver
-    p_solver = ng.interface.new_panel(
+    p_solver = mig.ensure_panel(
         "Solver",
         description="GPU XPBD solver quality and garment topology settings",
         default_closed=False,
     )
-    s_substeps = ng.interface.new_socket(
+    mig.ensure_socket(
         "Substeps",
         in_out="INPUT",
         socket_type="NodeSocketInt",
         description="GPU simulation substeps per frame",
         parent=p_solver,
+        default_value=16,
+        min_value=1,
+        max_value=128,
+        force_non_field=True,
     )
-    s_substeps.default_value = 16
-    s_substeps.min_value = 1
-    s_substeps.max_value = 128
-    s_substeps.force_non_field = True
-
-    s_iters = ng.interface.new_socket(
+    mig.ensure_socket(
         "Constraint Steps",
         in_out="INPUT",
         socket_type="NodeSocketInt",
         description="Graph-colored Gauss-Seidel constraint iterations per substep",
         parent=p_solver,
+        default_value=3,
+        min_value=1,
+        max_value=32,
+        force_non_field=True,
     )
-    s_iters.default_value = 3
-    s_iters.min_value = 1
-    s_iters.max_value = 32
-    s_iters.force_non_field = True
-
-    s_live = ng.interface.new_socket(
+    mig.ensure_socket(
+        "SOR Relaxation",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Successive Over-Relaxation factor for parallel Gauss-Seidel stretch solver",
+        parent=p_solver,
+        default_value=1.05,
+        min_value=0.5,
+        max_value=1.35,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Self-Coll Stride",
+        in_out="INPUT",
+        socket_type="NodeSocketInt",
+        description="Run self-collision every N substeps (1 = highest quality, 2 = faster)",
+        parent=p_solver,
+        default_value=1,
+        min_value=1,
+        max_value=8,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
         "Live Timeline",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Automatically simulate on GPU during timeline playback (Spacebar) when unbaked",
         parent=p_solver,
+        default_value=True,
+        force_non_field=True,
     )
-    s_live.default_value = True
-    s_live.force_non_field = True
-
-    s_adapt = ng.interface.new_socket(
+    mig.ensure_socket(
         "Realtime Adaptive",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Automatically scale preview substeps during live playback to maintain Target FPS (offline .pc2 Bake always uses full quality)",
         parent=p_solver,
+        default_value=False,
+        force_non_field=True,
     )
-    s_adapt.default_value = False
-    s_adapt.force_non_field = True
-
-    s_weld = ng.interface.new_socket(
+    mig.ensure_socket(
         "Weld UV Seams",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Automatically weld colocated split UV-seam vertices in physics while preserving UVs",
         parent=p_solver,
+        default_value=True,
+        force_non_field=True,
     )
-    s_weld.default_value = True
-    s_weld.force_non_field = True
-
-    s_sew = ng.interface.new_socket(
+    mig.ensure_socket(
         "Sewing Springs",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Pull loose 0-face sewing edges closed to stitch garment pattern panels",
         parent=p_solver,
+        default_value=True,
+        force_non_field=True,
     )
-    s_sew.default_value = True
-    s_sew.force_non_field = True
 
     # [Panel] Structure
-    p_struct = ng.interface.new_panel(
+    p_struct = mig.ensure_panel(
         "Structure",
         description="Physical mass, friction, collision thickness, and fit",
         default_closed=False,
     )
-    s_mass = ng.interface.new_socket(
+    mig.ensure_socket(
         "Mass",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
-        description="Fabric area mass density (kg/m²)",
+        description="Fabric area mass density in kg/m² (supports per-vertex Field)",
         parent=p_struct,
+        default_value=0.18,
+        min_value=0.01,
+        max_value=5.0,
+        attribute_domain="POINT",
+        force_non_field=False,
     )
-    s_mass.default_value = 0.18
-    s_mass.min_value = 0.01
-    s_mass.max_value = 5.0
-    s_mass.force_non_field = True
-
-    s_fric = ng.interface.new_socket(
+    mig.ensure_socket(
         "Friction",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Coulomb friction coefficient (supports per-vertex Field)",
         parent=p_struct,
+        default_value=0.38,
+        min_value=0.0,
+        max_value=2.0,
+        attribute_domain="POINT",
+        force_non_field=False,
     )
-    s_fric.default_value = 0.38
-    s_fric.min_value = 0.0
-    s_fric.max_value = 2.0
-    s_fric.attribute_domain = "POINT"
-
-    s_rad = ng.interface.new_socket(
+    mig.ensure_socket(
         "Collision Radius",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Cloth collision half-thickness for self & garment-to-garment contacts (supports per-vertex Field)",
         parent=p_struct,
+        subtype="DISTANCE",
+        default_value=0.0035,
+        min_value=0.0003,
+        max_value=0.05,
+        attribute_domain="POINT",
+        force_non_field=False,
     )
-    s_rad.subtype = "DISTANCE"
-    s_rad.default_value = 0.0035
-    s_rad.min_value = 0.0003
-    s_rad.max_value = 0.05
-    s_rad.attribute_domain = "POINT"
-
-    s_shrink = ng.interface.new_socket(
+    mig.ensure_socket(
         "Shrink",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
-        description="Rest edge length multiplier (< 1.0 tightens/gathers, > 1.0 loosens)",
+        description="Rest edge length multiplier (< 1.0 tightens/gathers, > 1.0 loosens; supports per-vertex Field)",
         parent=p_struct,
+        default_value=1.0,
+        min_value=0.25,
+        max_value=2.0,
+        attribute_domain="POINT",
+        force_non_field=False,
     )
-    s_shrink.default_value = 1.0
-    s_shrink.min_value = 0.5
-    s_shrink.max_value = 1.5
-    s_shrink.force_non_field = True
 
-    # [Panel] Damping
-    p_damp = ng.interface.new_panel(
-        "Damping",
-        description="Velocity damping for simulation stability",
+    # [Panel] Sewing & Tethers
+    p_sew = mig.ensure_panel(
+        "Sewing & Tethers",
+        description="Pattern sewing spring compliance, seam gap, soft pins, and geodesic LRA tethers",
         default_closed=True,
     )
-    s_damp = ng.interface.new_socket(
+    mig.ensure_socket(
+        "Sewing Compliance",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Inverse stiffness of loose sewing springs",
+        parent=p_sew,
+        default_value=1e-5,
+        min_value=0.0,
+        max_value=1.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Seam Gap Scale",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Target fraction of initial sewing edge length (0.0 stitches panels flush together)",
+        parent=p_sew,
+        default_value=0.0,
+        min_value=0.0,
+        max_value=1.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Soft Pin Compliance",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Compliance for partially-weighted (0 < w < 1) transition vertices",
+        parent=p_sew,
+        default_value=1e-5,
+        min_value=0.0,
+        max_value=1.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "LRA Tethers",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Geodesic Long-Range Attachment from pinned anchors",
+        parent=p_sew,
+        default_value=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Max Geodesic Stretch",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Maximum allowed geodesic distance ratio from nearest pinned anchor",
+        parent=p_sew,
+        default_value=1.06,
+        min_value=1.0,
+        max_value=2.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Tether Stiffness",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Projection strength when geodesic tether limit is exceeded",
+        parent=p_sew,
+        default_value=0.85,
+        min_value=0.0,
+        max_value=1.0,
+        force_non_field=True,
+    )
+
+    # [Panel] Pressure
+    p_press = mig.ensure_panel(
+        "Pressure",
+        description="Surface overpressure inflation and closed-mesh XPBD volume preservation",
+        default_closed=True,
+    )
+    mig.ensure_socket(
+        "Pressure",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Enable surface overpressure inflation and closed-mesh XPBD volume preservation",
+        parent=p_press,
+        default_value=False,
+        is_panel_toggle=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Pressure Strength",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Uniform internal surface pressure along triangle normals in Pascals (works on open & closed meshes)",
+        parent=p_press,
+        default_value=0.0,
+        min_value=-500.0,
+        max_value=500.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Target Volume Scale",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Target enclosed volume multiplier relative to rest volume on closed meshes (1.0 = preserve rest volume)",
+        parent=p_press,
+        default_value=1.0,
+        min_value=0.1,
+        max_value=50.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Volume Compliance",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Scale-invariant XPBD inverse stiffness of closed-mesh volume constraint",
+        parent=p_press,
+        default_value=1e-4,
+        min_value=0.0,
+        max_value=100.0,
+        force_non_field=True,
+    )
+
+    # [Panel] Damping
+    p_damp = mig.ensure_panel(
+        "Damping",
+        description="Velocity and constraint-space Rayleigh damping for simulation stability",
+        default_closed=True,
+    )
+    mig.ensure_socket(
         "Linear Damping",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Global velocity energy damping rate (1/s)",
         parent=p_damp,
+        default_value=1.4,
+        min_value=0.0,
+        max_value=20.0,
+        force_non_field=True,
     )
-    s_damp.default_value = 1.4
-    s_damp.min_value = 0.0
-    s_damp.max_value = 20.0
-    s_damp.force_non_field = True
+    mig.ensure_socket(
+        "Constraint Damping",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="XPBD constraint-space Rayleigh damping (damps internal elastic & fold oscillations without slowing rigid free-fall)",
+        parent=p_damp,
+        default_value=0.0,
+        min_value=0.0,
+        max_value=10.0,
+        force_non_field=True,
+    )
 
     # [Panel] Gravity
-    p_grav = ng.interface.new_panel(
+    p_grav = mig.ensure_panel(
         "Gravity",
         description="World-space gravity force",
         default_closed=True,
     )
-    s_use_grav = ng.interface.new_socket(
+    mig.ensure_socket(
         "Gravity",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Enable gravity acceleration",
         parent=p_grav,
+        default_value=True,
+        is_panel_toggle=True,
+        force_non_field=True,
     )
-    s_use_grav.default_value = True
-    s_use_grav.is_panel_toggle = True
-    s_use_grav.force_non_field = True
-
-    s_grav_vec = ng.interface.new_socket(
+    mig.ensure_socket(
         "Gravity Vector",
         in_out="INPUT",
         socket_type="NodeSocketVector",
         description="World-space gravity vector (m/s²)",
         parent=p_grav,
+        default_value=(0.0, 0.0, -9.81),
+        force_non_field=True,
     )
-    s_grav_vec.default_value = (0.0, 0.0, -9.81)
-    s_grav_vec.force_non_field = True
 
     # [Panel] Wind
-    p_wind = ng.interface.new_panel(
+    p_wind = mig.ensure_panel(
         "Wind",
         description="Aerodynamic normal drag and tangential flutter forces",
         default_closed=True,
     )
-    s_use_wind = ng.interface.new_socket(
+    mig.ensure_socket(
         "Wind",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Enable aerodynamic wind forces",
         parent=p_wind,
+        default_value=False,
+        is_panel_toggle=True,
+        force_non_field=True,
     )
-    s_use_wind.default_value = False
-    s_use_wind.is_panel_toggle = True
-    s_use_wind.force_non_field = True
-
-    s_wind_vec = ng.interface.new_socket(
+    mig.ensure_socket(
         "Wind Velocity",
         in_out="INPUT",
         socket_type="NodeSocketVector",
         description="World-space wind velocity vector (m/s)",
         parent=p_wind,
+        default_value=(2.5, 0.5, 0.2),
+        force_non_field=True,
     )
-    s_wind_vec.default_value = (2.5, 0.5, 0.2)
-    s_wind_vec.force_non_field = True
-
-    s_drag = ng.interface.new_socket(
+    mig.ensure_socket(
         "Air Drag",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Aerodynamic normal pressure drag coefficient",
         parent=p_wind,
+        default_value=0.45,
+        min_value=0.0,
+        max_value=5.0,
+        force_non_field=True,
     )
-    s_drag.default_value = 0.45
-    s_drag.min_value = 0.0
-    s_drag.max_value = 5.0
-    s_drag.force_non_field = True
+    mig.ensure_socket(
+        "Air Lift",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Aerodynamic tangential flutter/lift coefficient",
+        parent=p_wind,
+        default_value=0.10,
+        min_value=0.0,
+        max_value=2.0,
+        force_non_field=True,
+    )
 
     # [Panel] Effectors
-    p_eff = ng.interface.new_panel(
+    p_eff = mig.ensure_panel(
         "Effectors",
         description="Colliders, self-collision, effector collections, and ground plane",
         default_closed=False,
     )
-    s_self_coll = ng.interface.new_socket(
+    mig.ensure_socket(
         "Self Collision",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Enable GPU spatial-hash cloth self-collision and multi-garment co-simulation",
         parent=p_eff,
+        default_value=True,
+        force_non_field=True,
     )
-    s_self_coll.default_value = True
-    s_self_coll.force_non_field = True
-
-    s_body_obj = ng.interface.new_socket(
+    mig.ensure_socket(
         "Body Collider",
         in_out="INPUT",
         socket_type="NodeSocketObject",
         description="Optional primary collision body mesh",
         parent=p_eff,
+        force_non_field=True,
     )
-    s_body_obj.force_non_field = True
-
-    s_eff_col = ng.interface.new_socket(
+    mig.ensure_socket(
         "Effectors Collection",
         in_out="INPUT",
         socket_type="NodeSocketCollection",
         description="Collection containing collider meshes and/or Wind Force Field effectors",
         parent=p_eff,
+        force_non_field=True,
     )
-    s_eff_col.force_non_field = True
-
-    s_margin = ng.interface.new_socket(
+    mig.ensure_socket(
         "Body Margin",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Outer contact clearance distance from collider surfaces",
         parent=p_eff,
+        subtype="DISTANCE",
+        default_value=0.008,
+        min_value=0.0002,
+        max_value=0.1,
+        force_non_field=True,
     )
-    s_margin.subtype = "DISTANCE"
-    s_margin.default_value = 0.008
-    s_margin.min_value = 0.0002
-    s_margin.max_value = 0.1
-    s_margin.force_non_field = True
-
-    s_ground = ng.interface.new_socket(
+    mig.ensure_socket(
         "Ground Plane",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Collide with an infinite horizontal floor plane",
         parent=p_eff,
+        default_value=False,
+        force_non_field=True,
     )
-    s_ground.default_value = False
-    s_ground.force_non_field = True
-
-    s_ground_z = ng.interface.new_socket(
+    mig.ensure_socket(
         "Ground Z",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="World Z height of the infinite floor plane",
         parent=p_eff,
+        subtype="DISTANCE",
+        default_value=0.0,
+        force_non_field=True,
     )
-    s_ground_z.subtype = "DISTANCE"
-    s_ground_z.default_value = 0.0
-    s_ground_z.force_non_field = True
 
     # [Panel] Internal GPU Cache Carrier (hidden in Modifier UI)
-    p_internal = ng.interface.new_panel(
+    p_internal = mig.ensure_panel(
         "GPU Cache Carrier",
         description="Internal GPU solver cache bridge (managed automatically)",
         default_closed=True,
     )
-    s_cache_act = ng.interface.new_socket(
+    mig.ensure_socket(
         "_Cache Active",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Internal toggle set automatically when live GPU timeline or .pc2 cache is active",
         parent=p_internal,
+        default_value=False,
+        hide_in_modifier=True,
+        force_non_field=True,
     )
-    s_cache_act.default_value = False
-    s_cache_act.hide_in_modifier = True
-    s_cache_act.force_non_field = True
-
-    s_cache_obj = ng.interface.new_socket(
+    mig.ensure_socket(
         "_Cache Carrier",
         in_out="INPUT",
         socket_type="NodeSocketObject",
         description="Internal hidden mesh object streaming GPU simulated positions into Geometry Nodes",
         parent=p_internal,
+        hide_in_modifier=True,
+        force_non_field=True,
     )
-    s_cache_obj.hide_in_modifier = True
-    s_cache_obj.force_non_field = True
 
     # Build Internal Graph
     gin = ng.nodes.new("NodeGroupInput")
@@ -540,13 +802,15 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     ng.links.new(clamp_pin.outputs["Result"], _in_sock(sw_pin, "False"))
     ng.links.new(inv_math.outputs["Value"], _in_sock(sw_pin, "True"))
 
-    # Store 5 evaluated Field inputs onto Point domain for zero-copy C/NumPy extraction
+    # Store 7 evaluated Field inputs onto Point domain for zero-copy C/NumPy extraction
     field_specs = [
         (ATTR_PIN, _out_sock(sw_pin, "Output")),
         (ATTR_STRETCH, gin.outputs["Stretchiness"]),
         (ATTR_BEND, gin.outputs["Bendiness"]),
         (ATTR_FRICTION, gin.outputs["Friction"]),
         (ATTR_RADIUS, gin.outputs["Collision Radius"]),
+        (ATTR_MASS, gin.outputs["Mass"]),
+        (ATTR_SHRINK, gin.outputs["Shrink"]),
     ]
     prev_geo = gin.outputs["Geometry"]
     for idx, (attr_name, val_sock) in enumerate(field_specs):
@@ -654,7 +918,7 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
 
 
 def ensure_gpu_collider_group() -> bpy.types.NodeTree:
-    """Creates or returns the shared `GPU Collider` GeometryNodeTree."""
+    """Creates or migrates the shared `GPU Collider` GeometryNodeTree while preserving socket IDs."""
     existing = bpy.data.node_groups.get(NG_COLLIDER)
     if (
         existing is not None
@@ -665,57 +929,57 @@ def ensure_gpu_collider_group() -> bpy.types.NodeTree:
 
     ng = existing if existing is not None else bpy.data.node_groups.new(NG_COLLIDER, "GeometryNodeTree")
     ng.nodes.clear()
-    ng.interface.clear()
+    mig = _NodeInterfaceMigrator(ng)
     ng["gpuxpbd_schema"] = GN_SCHEMA_VERSION
     ng["gpuxpbd_kind"] = "COLLIDER"
+    _SOCKET_ID_CACHE.clear()
+    _OUT_SOCKET_ID_CACHE.clear()
     ng.is_modifier = True
     if hasattr(ng, "is_type_mesh"):
         ng.is_type_mesh = True
     ng.description = "Mark mesh as an external collision obstacle for GPU Cloth Dynamics"
 
-    ng.interface.new_socket(
+    mig.ensure_socket(
         "Geometry",
         in_out="OUTPUT",
         socket_type="NodeSocketGeometry",
         description="Collider geometry",
     )
-    ng.interface.new_socket(
+    mig.ensure_socket(
         "Geometry",
         in_out="INPUT",
         socket_type="NodeSocketGeometry",
         description="Collider mesh geometry",
     )
-    s_en = ng.interface.new_socket(
+    mig.ensure_socket(
         "Enabled",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Enable this mesh as an active GPU cloth collider",
+        default_value=True,
+        force_non_field=True,
     )
-    s_en.default_value = True
-    s_en.force_non_field = True
-
-    s_margin = ng.interface.new_socket(
+    mig.ensure_socket(
         "Margin",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Outer collision clearance margin around this obstacle",
+        subtype="DISTANCE",
+        default_value=0.008,
+        min_value=0.0002,
+        max_value=0.1,
+        force_non_field=True,
     )
-    s_margin.subtype = "DISTANCE"
-    s_margin.default_value = 0.008
-    s_margin.min_value = 0.0002
-    s_margin.max_value = 0.1
-    s_margin.force_non_field = True
-
-    s_fric = ng.interface.new_socket(
+    mig.ensure_socket(
         "Friction",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Coulomb friction coefficient for this collider",
+        default_value=0.38,
+        min_value=0.0,
+        max_value=2.0,
+        force_non_field=True,
     )
-    s_fric.default_value = 0.38
-    s_fric.min_value = 0.0
-    s_fric.max_value = 2.0
-    s_fric.force_non_field = True
 
     gin = ng.nodes.new("NodeGroupInput")
     gin.location = (-300, 0)
@@ -735,7 +999,7 @@ def ensure_gpu_collider_group() -> bpy.types.NodeTree:
 
 
 def ensure_gpu_pin_positions_group() -> bpy.types.NodeTree:
-    """Creates or returns the `GPU Pin Positions` Field helper node group."""
+    """Creates or migrates the `GPU Pin Positions` Field helper node group while preserving socket IDs."""
     existing = bpy.data.node_groups.get(NG_PIN_POSITIONS)
     if (
         existing is not None
@@ -746,77 +1010,73 @@ def ensure_gpu_pin_positions_group() -> bpy.types.NodeTree:
 
     ng = existing if existing is not None else bpy.data.node_groups.new(NG_PIN_POSITIONS, "GeometryNodeTree")
     ng.nodes.clear()
-    ng.interface.clear()
+    mig = _NodeInterfaceMigrator(ng)
     ng["gpuxpbd_schema"] = GN_SCHEMA_VERSION
     ng["gpuxpbd_kind"] = "PIN_POSITIONS"
+    _SOCKET_ID_CACHE.clear()
+    _OUT_SOCKET_ID_CACHE.clear()
     ng.is_modifier = False
     ng.description = "Build a Pin Group weight field from boolean selections or proximity to a target object"
 
-    s_out = ng.interface.new_socket(
+    mig.ensure_socket(
         "Pin Group",
         in_out="OUTPUT",
         socket_type="NodeSocketFloat",
         description="Computed per-vertex pin weight [0..1] to connect into GPU Cloth Dynamics",
+        attribute_domain="POINT",
     )
-    s_out.attribute_domain = "POINT"
-
-    s_sel = ng.interface.new_socket(
+    mig.ensure_socket(
         "Selection",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Boolean vertex selection to pin",
+        default_value=True,
     )
-    s_sel.default_value = True
-
-    s_str = ng.interface.new_socket(
+    mig.ensure_socket(
         "Pin Strength",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Pin weight for selected vertices (1.0 = kinematic lock, 0 < w < 1 = soft pin)",
+        subtype="FACTOR",
+        default_value=1.0,
+        min_value=0.0,
+        max_value=1.0,
     )
-    s_str.subtype = "FACTOR"
-    s_str.default_value = 1.0
-    s_str.min_value = 0.0
-    s_str.max_value = 1.0
-
-    s_use_prox = ng.interface.new_socket(
+    mig.ensure_socket(
         "Use Proximity",
         in_out="INPUT",
         socket_type="NodeSocketBool",
         description="Compute smooth pin falloff by distance to Target Object surface",
+        default_value=False,
+        force_non_field=True,
     )
-    s_use_prox.default_value = False
-    s_use_prox.force_non_field = True
-
-    s_target = ng.interface.new_socket(
+    mig.ensure_socket(
         "Target Object",
         in_out="INPUT",
         socket_type="NodeSocketObject",
         description="Anchor mesh object (e.g. character body, belt, or collar helper) for proximity pinning",
+        force_non_field=True,
     )
-    s_target.force_non_field = True
-
-    s_pdist = ng.interface.new_socket(
+    mig.ensure_socket(
         "Pin Distance",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Distance within which vertices are pinned at full Pin Strength",
+        subtype="DISTANCE",
+        default_value=0.02,
+        min_value=0.0,
+        max_value=1.0,
     )
-    s_pdist.subtype = "DISTANCE"
-    s_pdist.default_value = 0.02
-    s_pdist.min_value = 0.0
-    s_pdist.max_value = 1.0
-
-    s_fdist = ng.interface.new_socket(
+    mig.ensure_socket(
         "Falloff Distance",
         in_out="INPUT",
         socket_type="NodeSocketFloat",
         description="Outer distance where proximity pin weight smoothly falls off to 0",
+        subtype="DISTANCE",
+        default_value=0.06,
+        min_value=0.0001,
+        max_value=2.0,
     )
-    s_fdist.subtype = "DISTANCE"
-    s_fdist.default_value = 0.06
-    s_fdist.min_value = 0.0001
-    s_fdist.max_value = 2.0
 
     gin = ng.nodes.new("NodeGroupInput")
     gin.location = (-720, 0)
@@ -1048,6 +1308,73 @@ def has_active_gn_collider(obj: Optional[bpy.types.Object]) -> bool:
                 elif sub is not None and sub.name in NATIVE_BLENDER_COLLIDER_GROUP_NAMES:
                     return True
     return False
+
+
+def extract_collider_props_for_object(obj: Optional[bpy.types.Object]) -> Tuple[float, float]:
+    """
+    Returns `(margin, friction)` for a collider mesh object.
+    Returns `(-1.0, -1.0)` when the collider does not specify custom overrides (inheriting garment defaults).
+    """
+    if obj is None or not _is_alive(obj) or obj.type != "MESH" or is_internal_carrier(obj):
+        return (-1.0, -1.0)
+
+    for mod in obj.modifiers:
+        if mod.type != "NODES" or not mod.show_viewport:
+            continue
+        ng = getattr(mod, "node_group", None)
+        if ng is None:
+            continue
+        if _is_gpu_collider_tree(ng):
+            smap = _socket_id_map(ng)
+            ins = getattr(mod.properties, "inputs", None)
+            en_sid = smap.get("Enabled")
+            en_slot = getattr(ins, en_sid, None) if (ins is not None and en_sid) else None
+            if en_slot is not None and hasattr(en_slot, "value") and not bool(en_slot.value):
+                continue
+            m_val = 0.008
+            f_val = 0.38
+            m_sid = smap.get("Margin")
+            f_sid = smap.get("Friction")
+            if ins is not None and m_sid and hasattr(getattr(ins, m_sid, None), "value"):
+                m_val = float(getattr(ins, m_sid).value)
+            if ins is not None and f_sid and hasattr(getattr(ins, f_sid, None), "value"):
+                f_val = float(getattr(ins, f_sid).value)
+            return (max(0.0002, m_val), max(0.0, f_val))
+
+        if ng.name in NATIVE_BLENDER_COLLIDER_GROUP_NAMES:
+            smap = _socket_id_map(ng)
+            ins = getattr(mod.properties, "inputs", None)
+            m_val = -1.0
+            f_val = -1.0
+            for m_key in ("Margin", "Collision Radius", "Thickness"):
+                msid = smap.get(m_key)
+                if ins is not None and msid and hasattr(getattr(ins, msid, None), "value"):
+                    m_val = max(0.0002, float(getattr(ins, msid).value))
+                    break
+            fsid = smap.get("Friction")
+            if ins is not None and fsid and hasattr(getattr(ins, fsid, None), "value"):
+                f_val = max(0.0, float(getattr(ins, fsid).value))
+            if m_val >= 0.0 or f_val >= 0.0:
+                return (m_val, f_val)
+
+        for node in ng.nodes:
+            if node.bl_idname == "GeometryNodeGroup" and not node.mute:
+                sub = getattr(node, "node_tree", None)
+                if _is_gpu_collider_tree(sub):
+                    en_sock = node.inputs.get("Enabled")
+                    if en_sock is not None and not bool(en_sock.default_value):
+                        continue
+                    m_sock = node.inputs.get("Margin")
+                    f_sock = node.inputs.get("Friction")
+                    m_val = float(m_sock.default_value) if m_sock is not None else 0.008
+                    f_val = float(f_sock.default_value) if f_sock is not None else 0.38
+                    return (max(0.0002, m_val), max(0.0, f_val))
+
+    cfg = getattr(obj, "gpuxpbd", None)
+    if cfg is not None and cfg.role == "COLLIDER" and getattr(cfg, "use_collider_override", False):
+        return (max(0.0002, float(cfg.collider_margin)), max(0.0, float(cfg.collider_friction)))
+
+    return (-1.0, -1.0)
 
 
 def find_native_blender_cloth_gn_modifier(obj: Optional[bpy.types.Object]) -> Optional[bpy.types.NodesModifier]:
@@ -1346,6 +1673,157 @@ def split_field_to_base_and_mult(
     return base, mult
 
 
+_SUPPORTED_FIELD_TYPES = {
+    "WIND": EFF_WIND,
+    "FORCE": EFF_FORCE,
+    "VORTEX": EFF_VORTEX,
+    "TURBULENCE": EFF_TURBULENCE,
+    "HARMONIC": EFF_HARMONIC,
+}
+
+
+def _is_uniform_wind_field(fld) -> bool:
+    if getattr(fld, "type", "") != "WIND":
+        return False
+    has_falloff = float(getattr(fld, "falloff_power", 0.0)) > 1e-6 or bool(getattr(fld, "use_max_distance", False))
+    has_noise = float(getattr(fld, "noise", 0.0)) > 1e-6
+    return not (has_falloff or has_noise)
+
+
+def extract_force_effectors_for_garments(
+    scene: bpy.types.Scene,
+    garment_objs: Sequence[bpy.types.Object],
+    gn_bindings: Sequence[Optional[GnClothBinding]],
+    depsgraph: Optional[bpy.types.Depsgraph],
+    current_frame: float,
+    fps: float,
+) -> EffectorPlan:
+    """
+    Collects up to `MAX_FORCE_EFFECTORS` spatial Blender Force Field effectors (`WIND`, `FORCE`,
+    `VORTEX`, `TURBULENCE`, `HARMONIC`) in deterministic `(name, ptr)` order, preserving exact
+    per-garment ownership for arbitrary garment counts via `EffectorPlan.garment_masks` (1 dedicated
+    `uint32` effector-slot mask per garment, never sharing bits across garments `>= 32`).
+    """
+    n_garments = len(garment_objs)
+    masks = np.full(n_garments, np.uint32(0x80000000), dtype=np.uint32)
+    ptr_to_obj: Dict[int, bpy.types.Object] = {}
+    ptr_to_garments: Dict[int, Set[int]] = {}
+    scene_objs: Optional[List[bpy.types.Object]] = None
+
+    for gi, (g, b) in enumerate(zip(garment_objs, gn_bindings)):
+        ecol: Optional[bpy.types.Collection] = None
+        is_gn_ecol = False
+
+        if b is not None:
+            cand_col = b.get_value("Effectors Collection", None)
+            if cand_col is not None and _is_alive(cand_col):
+                ecol = cand_col
+                is_gn_ecol = True
+
+        if ecol is None:
+            cfg = getattr(g, "gpuxpbd", None)
+            if cfg is not None:
+                eff_c = getattr(cfg, "effector_collection", None)
+                if eff_c is not None and _is_alive(eff_c):
+                    ecol = eff_c
+
+        if ecol is not None:
+            g_sources: Sequence[bpy.types.Object] = list(ecol.all_objects)
+        else:
+            if scene_objs is None:
+                scene_objs = list(scene.objects)
+            g_sources = scene_objs
+
+        for eo in g_sources:
+            if eo is None or not _is_alive(eo) or eo.hide_get() or is_internal_carrier(eo):
+                continue
+            fld = getattr(eo, "field", None)
+            if fld is None:
+                continue
+            # Uniform WIND inside a GN cloth's own Effectors Collection is already folded into gp.wind_vel
+            if is_gn_ecol and _is_uniform_wind_field(fld):
+                continue
+            ftype = str(getattr(fld, "type", "NONE"))
+            if ftype not in _SUPPORTED_FIELD_TYPES:
+                continue
+            if abs(float(getattr(fld, "strength", 0.0))) <= 1e-7:
+                continue
+            ptr = eo.as_pointer()
+            ptr_to_obj[ptr] = eo
+            ptr_to_garments.setdefault(ptr, set()).add(gi)
+
+    cand_objs = [eo for ptr, eo in ptr_to_obj.items() if ptr_to_garments.get(ptr)]
+    if not cand_objs:
+        return EffectorPlan([], garment_masks=masks)
+
+    cand_objs.sort(key=lambda o: (o.name, o.as_pointer()))
+    if len(cand_objs) > MAX_FORCE_EFFECTORS:
+        raise ValueError(
+            f"Active spatial Force Field effectors ({len(cand_objs)}) exceed GPU limit ({MAX_FORCE_EFFECTORS})."
+        )
+
+    time_sec = float(current_frame) / max(1.0, float(fps))
+    out: List[GpuXpbdForceEffector] = []
+
+    for eo in cand_objs:
+        g_set = ptr_to_garments.get(eo.as_pointer())
+        if not g_set:
+            continue
+        ev_eo = eo.evaluated_get(depsgraph) if depsgraph is not None else eo
+        fld = getattr(ev_eo, "field", None) or getattr(eo, "field", None)
+        if fld is None:
+            continue
+        ftype = str(getattr(fld, "type", "NONE"))
+        kind = _SUPPORTED_FIELD_TYPES.get(ftype, 0)
+        if kind <= 0:
+            continue
+
+        ei = len(out)
+        eff_bit = np.uint32(1 << ei)
+        for gi in g_set:
+            masks[gi] |= eff_bit
+
+        legacy_mask = 0
+        if n_garments <= 31:
+            for gi in g_set:
+                legacy_mask |= (1 << gi)
+
+        mw = np.asarray(ev_eo.matrix_world, dtype=np.float32)
+        pos = mw[:3, 3]
+        z_ax = mw[:3, 2]
+        zn = float(np.linalg.norm(z_ax))
+        d = (z_ax / zn) if zn > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+        eff = GpuXpbdForceEffector()
+        eff.kind = int(kind)
+        eff.garment_mask = int(legacy_mask)
+        eff.pos[:] = (float(pos[0]), float(pos[1]), float(pos[2]))
+        eff.dir[:] = (float(d[0]), float(d[1]), float(d[2]))
+        eff.strength = float(getattr(fld, "strength", 0.0))
+        if ftype == "VORTEX":
+            eff.flow = float(getattr(fld, "inflow", 0.0))
+        else:
+            eff.flow = max(0.0, float(getattr(fld, "flow", 0.0)))
+        eff.size = max(0.02, float(getattr(fld, "size", 0.35) or 0.35))
+        eff.noise = max(0.0, float(getattr(fld, "noise", 0.0)))
+        eff.falloff_exp = max(0.0, float(getattr(fld, "falloff_power", 0.0)))
+        eff.min_dist = (
+            max(0.0, float(getattr(fld, "distance_min", 0.0)))
+            if bool(getattr(fld, "use_min_distance", False))
+            else 0.0
+        )
+        eff.max_dist = (
+            max(0.0, float(getattr(fld, "distance_max", 0.0)))
+            if bool(getattr(fld, "use_max_distance", False))
+            else 0.0
+        )
+        seed = int(getattr(fld, "seed", 0))
+        eff.phase = float(seed) * 1.618034 + time_sec * 0.85
+        out.append(eff)
+
+    return EffectorPlan(out, garment_masks=masks)
+
+
 @dataclass
 class GnClothResolvedSettings:
     substeps: int
@@ -1372,10 +1850,26 @@ class GnClothResolvedSettings:
     enable_ground: bool
     ground_z: float
     realtime_adaptive: bool = False
+    sor_omega: float = 1.05
+    self_collision_interval: int = 1
+    sew_compliance: float = 1e-5
+    sew_rest_scale: float = 0.0
+    pin_compliance: float = 1e-5
+    enable_tether: bool = True
+    tether_max_scale: float = 1.06
+    tether_stiffness: float = 0.85
+    constraint_damping: float = 0.0
+    enable_pressure: bool = False
+    pressure: float = 0.0
+    volume_scale: float = 1.0
+    volume_compliance: float = 1e-4
+    air_lift: float = 0.10
     stretch_comp_mult: Optional[np.ndarray] = None
     bend_comp_mult: Optional[np.ndarray] = None
     friction_mult: Optional[np.ndarray] = None
     thickness_mult: Optional[np.ndarray] = None
+    mass_mult: Optional[np.ndarray] = None
+    shrink_mult: Optional[np.ndarray] = None
 
     def to_c_params(self, fps: float) -> GpuXpbdParams:
         p = GpuXpbdParams()
@@ -1384,15 +1878,15 @@ class GnClothResolvedSettings:
         p.frame_dt = 1.0 / max(1.0, float(fps))
         p.stretch_compliance = self.stretch_compliance
         p.bend_compliance = self.bend_compliance
-        p.sew_compliance = 1e-5
-        p.pin_compliance = 1e-5
+        p.sew_compliance = self.sew_compliance
+        p.pin_compliance = self.pin_compliance
         p.shrink_factor = self.shrink_factor
-        p.sew_rest_scale = 0.0
-        p.sor_omega = 1.05
+        p.sew_rest_scale = self.sew_rest_scale
+        p.sor_omega = self.sor_omega
         p.hard_pin_mode = 1
-        p.enable_tether = 1
-        p.tether_max_scale = 1.06
-        p.tether_stiffness = 0.85
+        p.enable_tether = 1 if self.enable_tether else 0
+        p.tether_max_scale = self.tether_max_scale
+        p.tether_stiffness = self.tether_stiffness
         p.gravity[:] = self.gravity if self.enable_gravity else (0.0, 0.0, 0.0)
         p.damping = self.damping
         p.max_speed = 25.0
@@ -1400,9 +1894,9 @@ class GnClothResolvedSettings:
         p.enable_wind = 1 if self.enable_wind else 0
         p.wind_vel[:] = self.wind_vel
         p.air_drag = self.air_drag
-        p.air_lift = 0.10
+        p.air_lift = self.air_lift
         p.enable_self_collision = 1 if self.enable_self_collision else 0
-        p.self_collision_interval = 1
+        p.self_collision_interval = self.self_collision_interval
         p.cloth_thickness = self.cloth_thickness
         p.self_friction = self.friction
         p.enable_body_collision = 1
@@ -1411,21 +1905,26 @@ class GnClothResolvedSettings:
         p.enable_ground = 1 if self.enable_ground else 0
         p.ground_z = self.ground_z
         p.ground_friction = self.friction
+        p.constraint_damping = self.constraint_damping
+        p.enable_pressure = 1 if self.enable_pressure else 0
+        p.pressure = self.pressure
+        p.volume_scale = self.volume_scale
+        p.volume_compliance = self.volume_compliance
         return p
 
     def to_garment_config(self, sew_scale_override: Optional[float] = None) -> GpuXpbdGarmentConfig:
         gc = GpuXpbdGarmentConfig()
         gc.stretch_compliance = self.stretch_compliance
         gc.bend_compliance = self.bend_compliance
-        gc.sew_compliance = 1e-5
-        gc.pin_compliance = 1e-5
+        gc.sew_compliance = self.sew_compliance
+        gc.pin_compliance = self.pin_compliance
         gc.shrink_factor = self.shrink_factor
-        gc.sew_rest_scale = 0.0 if sew_scale_override is None else float(sew_scale_override)
-        gc.sor_omega = 1.05
+        gc.sew_rest_scale = self.sew_rest_scale if sew_scale_override is None else float(sew_scale_override)
+        gc.sor_omega = self.sor_omega
         gc.hard_pin_mode = 1
-        gc.enable_tether = 1
-        gc.tether_max_scale = 1.06
-        gc.tether_stiffness = 0.85
+        gc.enable_tether = 1 if self.enable_tether else 0
+        gc.tether_max_scale = self.tether_max_scale
+        gc.tether_stiffness = self.tether_stiffness
         gc.avg_edge_length = 0.015
         gc.gravity[:] = self.gravity if self.enable_gravity else (0.0, 0.0, 0.0)
         gc.damping = self.damping
@@ -1434,7 +1933,7 @@ class GnClothResolvedSettings:
         gc.enable_wind = 1 if self.enable_wind else 0
         gc.wind_vel[:] = self.wind_vel
         gc.air_drag = self.air_drag
-        gc.air_lift = 0.10
+        gc.air_lift = self.air_lift
         gc.enable_self_collision = 1 if self.enable_self_collision else 0
         gc.collide_other_garments = 1 if self.enable_self_collision else 0
         gc.cloth_thickness = self.cloth_thickness
@@ -1445,6 +1944,11 @@ class GnClothResolvedSettings:
         gc.enable_ground = 1 if self.enable_ground else 0
         gc.ground_z = self.ground_z
         gc.ground_friction = self.friction
+        gc.constraint_damping = self.constraint_damping
+        gc.enable_pressure = 1 if self.enable_pressure else 0
+        gc.pressure = self.pressure
+        gc.volume_scale = self.volume_scale
+        gc.volume_compliance = self.volume_compliance
         return gc
 
 
@@ -1454,17 +1958,32 @@ def resolve_gn_cloth_settings(
     field_bend: Optional[np.ndarray] = None,
     field_friction: Optional[np.ndarray] = None,
     field_radius: Optional[np.ndarray] = None,
+    field_mass: Optional[np.ndarray] = None,
+    field_shrink: Optional[np.ndarray] = None,
 ) -> GnClothResolvedSettings:
-    """Reads all scalar & Field sockets (plus Force Field effectors) from a `GnClothBinding`."""
+    """Reads all scalar & Field sockets (plus uniform Wind effectors) from a `GnClothBinding`."""
     substeps = max(1, int(binding.get_value("Substeps", 16)))
     iters = max(1, int(binding.get_value("Constraint Steps", 3)))
+    sor_omega = float(np.clip(float(binding.get_value("SOR Relaxation", 1.05)), 0.5, 1.35))
+    sc_stride = max(1, int(binding.get_value("Self-Coll Stride", 1)))
     live_tl = bool(binding.get_value("Live Timeline", True))
     rt_adapt = bool(binding.get_value("Realtime Adaptive", False))
     weld = bool(binding.get_value("Weld UV Seams", True))
     sew = bool(binding.get_value("Sewing Springs", True))
-    mass = max(0.01, float(binding.get_value("Mass", 0.18)))
-    shrink = float(np.clip(float(binding.get_value("Shrink", 1.0)), 0.5, 1.5))
+    sew_comp = max(0.0, float(binding.get_value("Sewing Compliance", 1e-5)))
+    sew_gap = float(np.clip(float(binding.get_value("Seam Gap Scale", 0.0)), 0.0, 1.0))
+    pin_comp = max(0.0, float(binding.get_value("Soft Pin Compliance", 1e-5)))
+    use_teth = bool(binding.get_value("LRA Tethers", True))
+    teth_max = max(1.0, float(binding.get_value("Max Geodesic Stretch", 1.06)))
+    teth_stiff = float(np.clip(float(binding.get_value("Tether Stiffness", 0.85)), 0.0, 1.0))
+
+    use_press = bool(binding.get_value("Pressure", False))
+    press_val = float(binding.get_value("Pressure Strength", 0.0))
+    vol_scale = max(0.1, float(binding.get_value("Target Volume Scale", 1.0)))
+    vol_comp = max(0.0, float(binding.get_value("Volume Compliance", 1e-4)))
+
     damping = max(0.0, float(binding.get_value("Linear Damping", 1.4)))
+    cdamping = max(0.0, float(binding.get_value("Constraint Damping", 0.0)))
 
     use_grav = bool(binding.get_value("Gravity", True))
     gvec_raw = binding.get_value("Gravity Vector", (0.0, 0.0, -9.81))
@@ -1474,6 +1993,7 @@ def resolve_gn_cloth_settings(
     wvec_raw = binding.get_value("Wind Velocity", (2.5, 0.5, 0.2))
     wx, wy, wz = float(wvec_raw[0]), float(wvec_raw[1]), float(wvec_raw[2])
     air_drag = max(0.0, float(binding.get_value("Air Drag", 0.45)))
+    air_lift = max(0.0, float(binding.get_value("Air Lift", 0.10)))
 
     self_coll = bool(binding.get_value("Self Collision", True))
     body_obj = binding.get_value("Body Collider", None)
@@ -1482,14 +2002,13 @@ def resolve_gn_cloth_settings(
     use_ground = bool(binding.get_value("Ground Plane", False))
     ground_z = float(binding.get_value("Ground Z", 0.0))
 
-    # Also accumulate any Blender WIND Force Field effectors placed in Effectors Collection
+    # Accumulate uniform WIND Force Field effectors (no spatial falloff/noise) into triangle-normal wind_vel
     if eff_col is not None and _is_alive(eff_col):
         ext_wx, ext_wy, ext_wz = 0.0, 0.0, 0.0
         found_wind_effector = False
         for eo in eff_col.all_objects:
             fld = getattr(eo, "field", None)
-            if fld is not None and getattr(fld, "type", "") == "WIND" and not eo.hide_get():
-                # Blender Wind Force Field blows along local +Z
+            if fld is not None and not eo.hide_get() and _is_uniform_wind_field(fld):
                 m3 = np.asarray(eo.matrix_world, dtype=np.float32)[:3, 2]
                 nrm = float(np.linalg.norm(m3))
                 if nrm > 1e-6:
@@ -1539,18 +2058,39 @@ def resolve_gn_cloth_settings(
         r_base = max(0.0003, float(binding.get_value("Collision Radius", 0.0035)))
         r_mult = None
 
+    if field_mass is not None and field_mass.size > 0:
+        m_arr = np.clip(field_mass, 0.005, 50.0).astype(np.float32)
+        mass_base, mass_mult = split_field_to_base_and_mult(m_arr, 0.01)
+        mass_base = max(0.01, mass_base)
+    else:
+        mass_base = max(0.01, float(binding.get_value("Mass", 0.18)))
+        mass_mult = None
+
+    if field_shrink is not None and field_shrink.size > 0:
+        sh_arr = np.clip(field_shrink, 0.1, 2.5).astype(np.float32)
+        sh_min, sh_max = float(np.min(sh_arr)), float(np.max(sh_arr))
+        if abs(sh_max - sh_min) <= 1e-5:
+            shrink_base = float(np.clip(sh_arr[0], 0.25, 2.0))
+            shrink_mult = None
+        else:
+            shrink_base = 1.0
+            shrink_mult = np.ascontiguousarray(sh_arr, dtype=np.float32)
+    else:
+        shrink_base = float(np.clip(float(binding.get_value("Shrink", 1.0)), 0.25, 2.0))
+        shrink_mult = None
+
     return GnClothResolvedSettings(
         substeps=substeps,
         constraint_iters=iters,
         live_timeline=live_tl,
         weld_uv_seams=weld,
         enable_sewing=sew,
-        fabric_density=mass,
+        fabric_density=mass_base,
         stretch_compliance=s_base,
         bend_compliance=b_base,
         friction=f_base,
         cloth_thickness=r_base,
-        shrink_factor=shrink,
+        shrink_factor=shrink_base,
         damping=damping,
         enable_gravity=use_grav,
         gravity=gvec,
@@ -1564,10 +2104,26 @@ def resolve_gn_cloth_settings(
         enable_ground=use_ground,
         ground_z=ground_z,
         realtime_adaptive=rt_adapt,
+        sor_omega=sor_omega,
+        self_collision_interval=sc_stride,
+        sew_compliance=sew_comp,
+        sew_rest_scale=sew_gap,
+        pin_compliance=pin_comp,
+        enable_tether=use_teth,
+        tether_max_scale=teth_max,
+        tether_stiffness=teth_stiff,
+        constraint_damping=cdamping,
+        enable_pressure=use_press,
+        pressure=press_val,
+        volume_scale=vol_scale,
+        volume_compliance=vol_comp,
+        air_lift=air_lift,
         stretch_comp_mult=s_mult,
         bend_comp_mult=b_mult,
         friction_mult=f_mult,
         thickness_mult=r_mult,
+        mass_mult=mass_mult,
+        shrink_mult=shrink_mult,
     )
 
 
@@ -1656,6 +2212,8 @@ def _build_timeline_runtime(
             field_bend=cd.gn_raw_bend,
             field_friction=cd.gn_raw_friction,
             field_radius=cd.gn_raw_radius,
+            field_mass=cd.gn_raw_mass,
+            field_shrink=cd.gn_raw_shrink,
         )
         for b, cd in zip(bindings, cloth_datas)
     ]
@@ -1731,6 +2289,8 @@ def _build_timeline_runtime(
     b_mult = _concat_mult("bend_comp_mult")
     t_mult = _concat_mult("thickness_mult")
     f_mult = _concat_mult("friction_mult")
+    sh_mult = _concat_mult("shrink_mult")
+    m_mult = _concat_mult("mass_mult")
 
     solver = GpuClothSolver(
         rest_positions=comb_rest,
@@ -1743,6 +2303,9 @@ def _build_timeline_runtime(
         bend_compliance_mult=b_mult,
         thickness_mult=t_mult,
         friction_mult=f_mult,
+        shrink_mult=sh_mult,
+        mass_mult=m_mult,
+        collider_tri_props=cset.tri_props if cset.tri_props.size > 0 else None,
         garment_ids=comb_gids,
         garment_densities=densities,
         garment_weld_tols=weld_tols,
@@ -1753,8 +2316,11 @@ def _build_timeline_runtime(
     gp = resolved[0].to_c_params(fps)
     gp.substeps = max(r.substeps for r in resolved)
     gp.constraint_iters = max(r.constraint_iters for r in resolved)
+    gp.self_collision_interval = min(r.self_collision_interval for r in resolved)
     solver.set_params(gp)
     solver.set_garment_configs([r.to_garment_config() for r in resolved])
+    eff_list = extract_force_effectors_for_garments(scene, garments, bindings, depsgraph, cur_frame, fps)
+    solver.set_force_effectors(eff_list)
 
     st = solver.get_stats()
     for (r0, r1), g in zip(slices, garments):
@@ -1807,12 +2373,17 @@ def _sync_live_gn_scalars(rt: _GnTimelineRuntime, scene: bpy.types.Scene, bindin
             rs.friction = init_rs.friction
         if init_rs.thickness_mult is not None:
             rs.cloth_thickness = init_rs.cloth_thickness
+        if init_rs.mass_mult is not None:
+            rs.fabric_density = init_rs.fabric_density
+        if init_rs.shrink_mult is not None:
+            rs.shrink_factor = init_rs.shrink_factor
 
     scfg = getattr(scene, "gpuxpbd", None)
     adaptive_on = bool(getattr(scfg, "adaptive_realtime", False)) or any(r.realtime_adaptive for r in rs_list)
     base_sub = max(r.substeps for r in rs_list)
     base_it = max(r.constraint_iters for r in rs_list)
-    eff_sub, eff_it, eff_sc = rt.adaptive_ctrl.resolve(base_sub, base_it, 1, adaptive_on)
+    base_sc = min(r.self_collision_interval for r in rs_list)
+    eff_sub, eff_it, eff_sc = rt.adaptive_ctrl.resolve(base_sub, base_it, base_sc, adaptive_on)
 
     gp = rs_list[0].to_c_params(fps)
     gp.substeps = eff_sub
@@ -1963,6 +2534,11 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
             rt.coll_buf, any_coll_moved = update_collider_world_verts_ex(
                 rt.cset, depsgraph, rt.coll_buf, scratch_1d=rt.scratch_1d
             )
+
+        fps_cur = float(scene.render.fps) / max(1e-4, float(scene.render.fps_base))
+        rt.solver.set_force_effectors(
+            extract_force_effectors_for_garments(scene, rt.garment_objs, bindings, depsgraph, cur_frame, fps_cur)
+        )
 
         pin_arg = rt.pin_buf if any_pins_moved else None
         coll_arg = rt.coll_buf if any_coll_moved else None
@@ -2194,7 +2770,11 @@ class GPUXPBD_OT_convert_native_cloth_gn(bpy.types.Operator):
             "Mass",
             "Friction",
             "Collision Radius",
+            "Shrink",
             "Linear Damping",
+            "Constraint Damping",
+            "Pressure",
+            "Pressure Strength",
             "Gravity",
             "Effectors Collection",
         )

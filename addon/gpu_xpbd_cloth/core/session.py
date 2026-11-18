@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.2).
+Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.3).
 Shared by both Timeline Cache Baking (synchronous & modal) and Real-Time Live Drape:
   - Canonical order-independent multi-garment discovery & per-garment GPU material configs
   - Native C++ per-garment UV-seam welding (eliminates duplicate Python KDTree welding)
@@ -179,6 +179,7 @@ class SimulationSession:
         self.monitors: List[StabilityMonitor] = []
         self.writers: List[Pc2StreamWriter] = []
         self.step_times: List[float] = []
+        self._live_step_idx: int = 0
         self._closed = False
 
     def are_objects_valid(self, scene: Optional[bpy.types.Scene] = None) -> bool:
@@ -297,6 +298,8 @@ class SimulationSession:
                         field_bend=cd.gn_raw_bend,
                         field_friction=cd.gn_raw_friction,
                         field_radius=cd.gn_raw_radius,
+                        field_mass=cd.gn_raw_mass,
+                        field_shrink=cd.gn_raw_shrink,
                     )
                     self.gn_resolved[gi] = rs
                     densities.append(float(rs.fabric_density))
@@ -347,6 +350,11 @@ class SimulationSession:
                     bend_compliance_mult=_concat_vmap("bend_comp_mult"),
                     thickness_mult=_concat_vmap("thickness_mult"),
                     friction_mult=_concat_vmap("friction_mult"),
+                    shrink_mult=_concat_vmap("shrink_mult"),
+                    mass_mult=_concat_vmap("mass_mult"),
+                    collider_tri_props=(
+                        self.coll_set.tri_props if self.coll_set.tri_props.size > 0 else None
+                    ),
                     garment_ids=comb_gids,
                     garment_densities=densities,
                     garment_weld_tols=weld_tols,
@@ -394,7 +402,7 @@ class SimulationSession:
             raise
 
     def sync_parameters(self, preroll_step: Optional[Tuple[int, int]] = None) -> None:
-        from ..geonodes import resolve_gn_cloth_settings
+        from ..geonodes import extract_force_effectors_for_garments, resolve_gn_cloth_settings
 
         assert self.solver is not None
         self.fps = max(1.0, scene_fps(self.scene))
@@ -408,25 +416,33 @@ class SimulationSession:
 
         for gi, (g, cd, gn_b) in enumerate(zip(self.garment_objs, self.cloth_datas, self.gn_bindings)):
             if gn_b is not None and cd.is_gn_cloth:
-                rs = self.gn_resolved[gi]
-                if rs is None or (
-                    cd.gn_raw_stretch is None
-                    and cd.gn_raw_bend is None
-                    and cd.gn_raw_friction is None
-                    and cd.gn_raw_radius is None
-                ):
-                    rs = resolve_gn_cloth_settings(gn_b)
+                init_rs = self.gn_resolved[gi]
+                rs = resolve_gn_cloth_settings(gn_b)
+                if init_rs is not None:
+                    if cd.gn_raw_stretch is not None and init_rs.stretch_comp_mult is not None:
+                        rs.stretch_compliance = init_rs.stretch_compliance
+                    if cd.gn_raw_bend is not None and init_rs.bend_comp_mult is not None:
+                        rs.bend_compliance = init_rs.bend_compliance
+                    if cd.gn_raw_friction is not None and init_rs.friction_mult is not None:
+                        rs.friction = init_rs.friction
+                    if cd.gn_raw_radius is not None and init_rs.thickness_mult is not None:
+                        rs.cloth_thickness = init_rs.cloth_thickness
+                    if cd.gn_raw_mass is not None and init_rs.mass_mult is not None:
+                        rs.fabric_density = init_rs.fabric_density
+                    if cd.gn_raw_shrink is not None and init_rs.shrink_mult is not None:
+                        rs.shrink_factor = init_rs.shrink_factor
+                else:
                     self.gn_resolved[gi] = rs
                 if first_params is None:
                     first_params = rs.to_c_params(self.fps)
                 substeps_list.append(rs.substeps)
                 iters_list.append(rs.constraint_iters)
-                intervals_list.append(1)
+                intervals_list.append(rs.self_collision_interval)
                 sew_override = None
                 if preroll_step is not None and rs.enable_sewing and g.gpuxpbd.pre_roll_frames > 1:
                     pr_idx, _pr_total = preroll_step
                     prog = min(1.0, float(pr_idx + 1) / float(max(1, g.gpuxpbd.pre_roll_frames)))
-                    sew_override = 1.0 - prog
+                    sew_override = (1.0 - prog) + prog * rs.sew_rest_scale
                 g_cfgs.append(rs.to_garment_config(sew_scale_override=sew_override))
             else:
                 if first_params is None:
@@ -460,6 +476,12 @@ class SimulationSession:
         first_params.frame_dt = 1.0 / max(1.0, self.fps)
         self.solver.set_params(first_params)
         self.solver.set_garment_configs(g_cfgs)
+        if preroll_step is not None:
+            self.solver.set_force_effectors(
+                extract_force_effectors_for_garments(
+                    self.scene, self.garment_objs, self.gn_bindings, None, float(self.f_start), self.fps
+                )
+            )
 
     def _run_preroll(self, comb_rest: np.ndarray) -> None:
         assert self.solver is not None
@@ -492,9 +514,17 @@ class SimulationSession:
         return msgs
 
     def step_bake_frame(self, context: bpy.types.Context, frame: int) -> None:
+        from ..geonodes import extract_force_effectors_for_garments
+
         assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
         self.scene.frame_set(frame)
         depsgraph = context.evaluated_depsgraph_get()
+        self.sync_parameters()
+        self.solver.set_force_effectors(
+            extract_force_effectors_for_garments(
+                self.scene, self.garment_objs, self.gn_bindings, depsgraph, float(frame), self.fps
+            )
+        )
 
         for gi, (auto_arm, arm_mw0) in enumerate(zip(self.auto_arms, self.arm_start_mws)):
             if auto_arm is not None and arm_mw0 is not None and not self.arm_moved_flags[gi]:
@@ -547,8 +577,12 @@ class SimulationSession:
         grab_override_cb: Optional[Callable[[np.ndarray], bool]] = None,
     ) -> Tuple[np.ndarray, float]:
         """Advances 1 interactive frame across all coupled garments, supporting posed Armatures & 3D grabbing."""
+        from ..geonodes import extract_force_effectors_for_garments
+
         assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
         self.sync_parameters()
+        self._live_step_idx += 1
+        eff_frame = float(self.scene.frame_current) + float(self._live_step_idx)
 
         any_pins_moved = False
         any_coll_moved = False
@@ -612,6 +646,17 @@ class SimulationSession:
 
         if grab_override_cb is not None and grab_override_cb(self.pin_buf):
             any_pins_moved = True
+
+        self.solver.set_force_effectors(
+            extract_force_effectors_for_garments(
+                self.scene,
+                self.garment_objs,
+                self.gn_bindings,
+                context.evaluated_depsgraph_get(),
+                eff_frame,
+                self.fps,
+            )
+        )
 
         sim_out = self.solver.step_frame(
             self.pin_buf if any_pins_moved else None,

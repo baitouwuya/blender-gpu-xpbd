@@ -4,7 +4,8 @@
 
 #pragma once
 
-constexpr int GPUXPBD_ABI_VERSION = 100;
+constexpr int GPUXPBD_ABI_VERSION = 102;
+constexpr int GPUXPBD_MAX_EFFECTORS = 16;
 constexpr int GPUXPBD_SH_TABLE_SIZE = 262144;
 constexpr int GPUXPBD_SH_TABLE_MASK = 262143;
 constexpr int GPUXPBD_SH_MAX_TABLE_SIZE = 1048576;
@@ -82,6 +83,14 @@ struct GpuXpbdParams {
     int enable_ground;
     float ground_z;
     float ground_friction;
+
+    // XPBD Constraint-Space Rayleigh Damping & Pressure / Volume Preservation (v0.2.3)
+    float constraint_damping;
+    int enable_pressure;
+    float pressure;
+    float volume_scale;
+    float volume_compliance;
+    int pad_params0;
 };
 
 // Preserves 100% binary C ABI compatibility with v1.1.0 - v1.5.0 callers
@@ -141,6 +150,41 @@ struct GpuXpbdGarmentConfig {
     int enable_ground;
     float ground_z;
     float ground_friction;
+
+    float constraint_damping;
+    int enable_pressure;
+    float pressure;
+    float volume_scale;
+    float volume_compliance;
+    float rest_volume;
+};
+
+enum GpuXpbdEffectorKind : int {
+    GPUXPBD_EFF_NONE       = 0,
+    GPUXPBD_EFF_WIND       = 1,
+    GPUXPBD_EFF_FORCE      = 2,
+    GPUXPBD_EFF_VORTEX     = 3,
+    GPUXPBD_EFF_TURBULENCE = 4,
+    GPUXPBD_EFF_HARMONIC   = 5,
+};
+
+// 16 scalar 4-byte fields (64 bytes, 16-byte aligned) for GPU spatial force fields
+struct GpuXpbdForceEffector {
+    int kind;
+    unsigned int garment_mask;
+    float strength;
+    float flow;
+
+    float pos[3];
+    float size;
+
+    float dir[3];
+    float noise;
+
+    float min_dist;
+    float max_dist;
+    float falloff_exp;
+    float phase;
 };
 
 } // extern "C"
@@ -168,6 +212,8 @@ struct PredictKernelArgs {
     GPUXPBD_CPTR(float) pin_weight;
     GPUXPBD_CPTR(float) pin_prev;
     GPUXPBD_CPTR(float) pin_curr;
+    GPUXPBD_CPTR(GpuXpbdForceEffector) effectors;
+    GPUXPBD_CPTR(unsigned int) garment_eff_mask;
     GPUXPBD_PTR(float) ext_force;
     GPUXPBD_PTR(float) pos;
     GPUXPBD_PTR(float) prev_pos;
@@ -178,10 +224,10 @@ struct PredictKernelArgs {
     int num_verts;
     float dt;
     float alpha;
-    int pad0;
+    int num_effectors;
 };
 
-// constraint_kind: 0 = stretch, 1 = sewing
+// constraint_kind: 0 = stretch, 1 = sewing, 2 = post-SC tensile-only
 struct DistanceSolveArgs {
     GPUXPBD_CPTR(int) pairs;
     GPUXPBD_CPTR(float) rest_lengths;
@@ -189,6 +235,7 @@ struct DistanceSolveArgs {
     GPUXPBD_CPTR(int) garment_id;
     GPUXPBD_CPTR(GpuXpbdGarmentConfig) garments;
     GPUXPBD_CPTR(float) inv_mass_eff;
+    GPUXPBD_CPTR(float) prev_pos;
     GPUXPBD_PTR(float) lambdas;
     GPUXPBD_PTR(float) pos;
     GPUXPBD_PTR(float) jacobi_delta;
@@ -208,6 +255,7 @@ struct DihedralBendArgs {
     GPUXPBD_CPTR(int) garment_id;
     GPUXPBD_CPTR(GpuXpbdGarmentConfig) garments;
     GPUXPBD_CPTR(float) inv_mass_eff;
+    GPUXPBD_CPTR(float) prev_pos;
     GPUXPBD_PTR(float) pos;
     GPUXPBD_PTR(float) lambdas;
     GPUXPBD_PTR(int) bend_accum_xyz;
@@ -289,6 +337,7 @@ struct BodyDetectArgs {
     GPUXPBD_CPTR(int) bvh_left;
     GPUXPBD_CPTR(int) bvh_right;
     GPUXPBD_CPTR(int) bvh_tri;
+    GPUXPBD_CPTR(float) coll_tri_mat;
     GPUXPBD_PTR(int) contact_active;
     GPUXPBD_PTR(float) contact_point;
     GPUXPBD_PTR(float) contact_normal;
@@ -296,8 +345,45 @@ struct BodyDetectArgs {
     GPUXPBD_PTR(float) contact_pushed;
     int num_verts;
     int has_collider_bvh;
+    int rc_slots;
     float dt;
     float cloth_avg_edge;
+    float max_coll_margin;
+};
+
+struct VolAccumArgs {
+    GPUXPBD_CPTR(int) sim_tris;
+    GPUXPBD_CPTR(int) garment_id;
+    GPUXPBD_CPTR(GpuXpbdGarmentConfig) garments;
+    GPUXPBD_CPTR(int) garment_ref_vert;
+    GPUXPBD_CPTR(float) pos;
+    GPUXPBD_PTR(int) vol_grad_fp;
+    GPUXPBD_PTR(int) vol_accum_fp;
+    int num_tris;
+    int pad_va0;
+};
+
+struct VolDenomArgs {
+    GPUXPBD_CPTR(int) garment_id;
+    GPUXPBD_CPTR(GpuXpbdGarmentConfig) garments;
+    GPUXPBD_CPTR(float) inv_mass_eff;
+    GPUXPBD_CPTR(float) garment_denom_ref;
+    GPUXPBD_CPTR(int) vol_grad_fp;
+    GPUXPBD_PTR(int) vol_accum_fp;
+    int num_verts;
+    int pad_vd0;
+};
+
+struct VolApplyArgs {
+    GPUXPBD_CPTR(int) garment_id;
+    GPUXPBD_CPTR(GpuXpbdGarmentConfig) garments;
+    GPUXPBD_CPTR(float) inv_mass_eff;
+    GPUXPBD_CPTR(float) garment_denom_ref;
+    GPUXPBD_CPTR(int) vol_accum_fp;
+    GPUXPBD_PTR(int) vol_grad_fp;
+    GPUXPBD_PTR(float) pos;
+    int num_verts;
+    float inv_dt2;
 };
 
 struct BodySolveArgs {

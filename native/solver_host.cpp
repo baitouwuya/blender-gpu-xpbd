@@ -150,6 +150,10 @@ static void* create_solver_with_backend(
     c.cloth_avg_edge = topo.cloth_avg_edge;
     c.cloth_max_tri_radius = topo.cloth_max_tri_radius;
     c.garment_avg_edge = topo.garment_avg_edge;
+    c.garment_ref_vert = topo.garment_ref_vert;
+    c.garment_rest_vol = topo.garment_rest_vol;
+    c.garment_vol_denom_ref = topo.garment_vol_denom_ref;
+    c.host_garment_eff_masks.assign(topo.num_garments, 0u);
     c.host_last_max_stretch.assign(topo.num_garments, 1.0f);
     c.host_render_to_sim = std::move(topo.render_to_sim);
     c.stretch_set = std::move(topo.stretch_set);
@@ -159,7 +163,7 @@ static void* create_solver_with_backend(
     c.init_default_params();
     c.host_garments.resize(topo.num_garments);
     for (int g = 0; g < topo.num_garments; ++g) {
-        c.host_garments[g] = params_to_garment_config(c.params, c.garment_avg_edge[g]);
+        c.host_garments[g] = params_to_garment_config(c.params, c.garment_avg_edge[g], c.garment_rest_vol[g]);
     }
 
     PreparedColliderTopology coll_prep;
@@ -172,6 +176,7 @@ static void* create_solver_with_backend(
         c.num_coll_tris = num_coll_tris;
         c.num_weld_coll_verts = coll_prep.num_weld_verts;
         c.num_bvh_nodes = coll_prep.num_bvh_nodes;
+        c.num_coll_comps = coll_prep.num_comps;
         c.collider_open_edges = coll_prep.open_edges;
         c.collider_nonmanifold_edges = coll_prep.nonmanifold_edges;
         c.collider_max_edge = coll_prep.max_edge;
@@ -245,6 +250,10 @@ GPUXPBD_API int gpuxpbd_sizeof_stats() {
 
 GPUXPBD_API int gpuxpbd_sizeof_garment_config() {
     return static_cast<int>(sizeof(GpuXpbdGarmentConfig));
+}
+
+GPUXPBD_API int gpuxpbd_sizeof_effector() {
+    return static_cast<int>(sizeof(GpuXpbdForceEffector));
 }
 
 GPUXPBD_API const char* gpuxpbd_get_last_error() {
@@ -454,6 +463,126 @@ GPUXPBD_API int gpuxpbd_set_vertex_maps(
     GPUXPBD_GUARD_END_RET(0)
 }
 
+GPUXPBD_API int gpuxpbd_set_extra_vertex_maps(
+    void* handle,
+    const float* shrink_mult,
+    const float* mass_mult
+) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle) return 0;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    if (!s->backend || s->common.num_render_verts <= 0 || s->common.num_sim_verts <= 0) return 0;
+
+    std::vector<float> stretch_lens, tether_dists, sim_inv_mass;
+    s->common.reduce_extra_vertex_maps(shrink_mult, mass_mult, stretch_lens, tether_dists, sim_inv_mass);
+    return s->backend->upload_extra_vertex_maps(s->common, stretch_lens, tether_dists, sim_inv_mass) ? 1 : 0;
+    GPUXPBD_GUARD_END_RET(0)
+}
+
+GPUXPBD_API int gpuxpbd_set_collider_tri_props(
+    void* handle,
+    int num_coll_tris,
+    const float* tri_margin_fric
+) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle) return 0;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    if (!s->backend) return 0;
+    if (s->common.num_coll_tris <= 0) return 1;
+    if (tri_margin_fric && num_coll_tris != s->common.num_coll_tris) {
+        g_last_error = "num_coll_tris mismatch in gpuxpbd_set_collider_tri_props";
+        return 0;
+    }
+
+    std::vector<float> props;
+    float max_m = 0.0f;
+    bool varied_m = false;
+    if (tri_margin_fric && num_coll_tris > 0) {
+        size_t n2 = static_cast<size_t>(num_coll_tris) * 2;
+        props.resize(n2);
+        bool any_custom_m = false;
+        bool any_default_m = false;
+        float min_m = 1e30f;
+        for (int t = 0; t < num_coll_tris; ++t) {
+            float m = tri_margin_fric[t * 2 + 0];
+            float f = tri_margin_fric[t * 2 + 1];
+            float clean_m = (std::isfinite(m) && m >= 0.0f) ? m : -1.0f;
+            props[t * 2 + 0] = clean_m;
+            props[t * 2 + 1] = std::isfinite(f) ? f : -1.0f;
+            if (clean_m >= 0.0f) {
+                any_custom_m = true;
+                if (clean_m > max_m) max_m = clean_m;
+                if (clean_m < min_m) min_m = clean_m;
+            } else {
+                any_default_m = true;
+            }
+        }
+        varied_m = (any_custom_m && any_default_m) || (any_custom_m && (max_m - min_m) > 1e-6f);
+    } else {
+        props.assign(static_cast<size_t>(s->common.num_coll_tris) * 2, -1.0f);
+    }
+    s->common.max_coll_tri_margin = max_m;
+    s->common.has_varied_coll_tri_margin = varied_m;
+    return s->backend->upload_collider_tri_props(s->common, props) ? 1 : 0;
+    GPUXPBD_GUARD_END_RET(0)
+}
+
+GPUXPBD_API int gpuxpbd_set_force_effectors(
+    void* handle,
+    int num_effectors,
+    const GpuXpbdForceEffector* effectors
+) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle) return 0;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    if (!s->backend) return 0;
+
+    int n_clamped = std::clamp(num_effectors, 0, GPUXPBD_MAX_EFFECTORS);
+    if (n_clamped <= 0 || !effectors) {
+        if (s->common.host_effectors.empty()) return 1;
+        s->common.host_effectors.clear();
+        return s->backend->upload_force_effectors(s->common) ? 1 : 0;
+    }
+
+    size_t bytes = static_cast<size_t>(n_clamped) * sizeof(GpuXpbdForceEffector);
+    if (static_cast<int>(s->common.host_effectors.size()) == n_clamped &&
+        std::memcmp(s->common.host_effectors.data(), effectors, bytes) == 0) {
+        return 1;
+    }
+    s->common.host_effectors.assign(effectors, effectors + n_clamped);
+    return s->backend->upload_force_effectors(s->common) ? 1 : 0;
+    GPUXPBD_GUARD_END_RET(0)
+}
+
+GPUXPBD_API int gpuxpbd_set_garment_effector_masks(
+    void* handle,
+    int num_garments,
+    const unsigned int* masks
+) {
+    GPUXPBD_GUARD_BEGIN
+    if (!handle) return 0;
+    auto* s = static_cast<GpuXpbdSolverSession*>(handle);
+    if (!s->backend) return 0;
+
+    int ng = std::max(1, s->common.num_garments);
+    std::vector<uint32_t> next(static_cast<size_t>(ng), 0u);
+    if (masks && num_garments > 0) {
+        if (num_garments != s->common.num_garments) {
+            g_last_error = "num_garments mismatch in gpuxpbd_set_garment_effector_masks";
+            return 0;
+        }
+        for (int g = 0; g < ng; ++g) {
+            next[static_cast<size_t>(g)] = masks[g];
+        }
+    }
+    if (s->common.host_garment_eff_masks == next) {
+        return 1;
+    }
+    s->common.host_garment_eff_masks = std::move(next);
+    return s->backend->upload_garment_effector_masks(s->common) ? 1 : 0;
+    GPUXPBD_GUARD_END_RET(0)
+}
+
 GPUXPBD_API int gpuxpbd_set_params(void* handle, const GpuXpbdParams* params) {
     GPUXPBD_GUARD_BEGIN
     if (!handle || !params) return 0;
@@ -467,7 +596,8 @@ GPUXPBD_API int gpuxpbd_set_params(void* handle, const GpuXpbdParams* params) {
     }
     if (!s->common.using_explicit_garments && changed) {
         for (int g = 0; g < s->common.num_garments; ++g) {
-            s->common.host_garments[g] = params_to_garment_config(*params, s->common.garment_avg_edge[g]);
+            float rvol = (g < static_cast<int>(s->common.garment_rest_vol.size())) ? s->common.garment_rest_vol[g] : 0.0f;
+            s->common.host_garments[g] = params_to_garment_config(*params, s->common.garment_avg_edge[g], rvol);
         }
         if (!s->backend->upload_garment_configs(s->common, true)) return 0;
     }
@@ -493,6 +623,7 @@ GPUXPBD_API int gpuxpbd_set_garment_configs(
     for (int g = 0; g < num_garments; ++g) {
         next[g] = configs[g];
         next[g].avg_edge_length = s->common.garment_avg_edge[g];
+        next[g].rest_volume = (g < static_cast<int>(s->common.garment_rest_vol.size())) ? s->common.garment_rest_vol[g] : 0.0f;
     }
 
     bool changed = (!s->common.using_explicit_garments) ||
@@ -500,6 +631,7 @@ GPUXPBD_API int gpuxpbd_set_garment_configs(
     s->common.using_explicit_garments = true;
     if (changed) {
         s->common.host_garments = std::move(next);
+        s->backend->invalidate_schedule();
         if (!s->backend->upload_garment_configs(s->common, true)) return 0;
     }
     return 1;

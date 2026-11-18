@@ -57,6 +57,9 @@ enum MtlKernelId : int {
     MTLK_SH_SOLVE_EE,
     MTLK_SH_APPLY_SC,
     MTLK_SOLVE_CONTACTS,
+    MTLK_VOL_ACCUM,
+    MTLK_VOL_DENOM,
+    MTLK_VOL_APPLY,
     MTLK_UPDATE_VEL,
     MTLK_REDUCE_STRETCH,
     MTLK_SCATTER_RENDER,
@@ -177,15 +180,15 @@ struct MetalSharedRuntime {
             {g_msl_build_coll_leaves,      8,  8, 256},
             {g_msl_norm_coll,              2,  4, 256},
             {g_msl_refit_bvh_level,        5,  8, 256},
-            {g_msl_init_cloth_side,       15,  8, 256},
-            {g_msl_detect_contacts,       27, 16, 256},
+            {g_msl_init_cloth_side,       19, 16, 256},
+            {g_msl_detect_contacts,       28, 24, 256},
             {g_msl_aerodynamics,           6,  4, 256},
-            {g_msl_predict,               13, 12, 256},
-            {g_apple_msl_solve_dist_gs,    8, 24, 256},
-            {g_msl_solve_dist_jacobi,     10, 24, 256},
+            {g_msl_predict,               15, 16, 256},
+            {g_apple_msl_solve_dist_gs,    9, 24, 256},
+            {g_msl_solve_dist_jacobi,     11, 24, 256},
             {g_msl_apply_jacobi,           3,  8, 256},
-            {g_apple_msl_solve_bend_gs,    8, 16, 256},
-            {g_msl_solve_bend_jacobi,     10, 16, 256},
+            {g_apple_msl_solve_bend_gs,    9, 16, 256},
+            {g_msl_solve_bend_jacobi,     11, 16, 256},
             {g_msl_pins_tethers,          12, 16, 256},
             {g_apple_msl_sh_count,         5, 12, 256},
             {g_apple_msl_sh_scan_blocks,   3,  0, 256},
@@ -196,6 +199,9 @@ struct MetalSharedRuntime {
             {g_msl_sh_solve_ee,           18, 28, 256},
             {g_msl_sh_apply_sc,            5,  8, 256},
             {g_msl_solve_contacts,        12, 12, 256},
+            {g_msl_vol_accum,              7,  4, 256},
+            {g_msl_vol_denom,              6,  4, 256},
+            {g_msl_vol_apply,              7,  8, 256},
             {g_msl_update_vel,            15, 16, 256},
             {g_apple_msl_reduce_stretch,   6,  8, 256},
             {g_apple_msl_scatter_render,   5,  8, 256},
@@ -402,6 +408,7 @@ public:
     MtlManagedBuffer inv_mass, inv_mass_eff, pin_weight, pin_prev, pin_curr, pin_lambdas;
     MtlManagedBuffer sim_tris, tether_anchor, tether_dist;
     MtlManagedBuffer stretch_vert_mult, thick_mult, fric_mult, garment_max_stretch_bits, sim_vert_stretch_bits;
+    MtlManagedBuffer force_effectors, garment_eff_mask, garment_ref_vert, garment_denom_ref, vol_accum_fp;
 
     // Constraint Buffers
     MtlManagedBuffer stretch_pairs, stretch_lengths, stretch_comp_mult, stretch_lambdas;
@@ -422,6 +429,7 @@ public:
     MtlManagedBuffer coll_weld_norm_accum, coll_weld_normals, coll_tris;
     MtlManagedBuffer bvh_left, bvh_right, bvh_tri, tri_to_leaf, bvh_internal_nodes, bvh_min, bvh_max;
     MtlManagedBuffer cloth_side, rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
+    MtlManagedBuffer coll_tri_mat;
 
     // Pre-computed flat offset tables (zero heap allocations in step_frame)
     MtlBindingSet bs_gather_pins, bs_gather_reset;
@@ -432,9 +440,11 @@ public:
     MtlBindingSet bs_pins_tethers;
     MtlBindingSet bs_sh_count, bs_sh_scan_blocks, bs_sh_scan_top, bs_sh_scan_add, bs_sh_scatter;
     MtlBindingSet bs_sh_solve_sc, bs_sh_solve_ee, bs_sh_apply_sc;
-    MtlBindingSet bs_solve_contacts, bs_update_vel, bs_reduce_stretch, bs_scatter_render;
+    MtlBindingSet bs_solve_contacts, bs_vol_accum, bs_vol_denom, bs_vol_apply, bs_update_vel, bs_reduce_stretch, bs_scatter_render;
     bool want_vert_stretch = false;
     bool vert_stretch_dirty = false;
+    bool cloth_side_dirty = false;
+    bool has_stepped = false;
 
     ~MetalSolverBackend() override {
         @autoreleasepool {
@@ -599,9 +609,9 @@ public:
         std::memset(arena_cpu + sc_pushed.arena_offset, 0, sc_pushed.alloc_bytes);
 
         if (c.num_coll_verts > 0 && c.num_coll_tris > 0 && c.num_weld_coll_verts > 0) {
+            struct { int nv, rcs; float cae, mcm; } pc_side{c.num_sim_verts, c.collider_rc_slots(), c.cloth_avg_edge, c.max_coll_tri_margin};
             if (existing_trk) {
                 encode_collider_refit(*existing_trk, c, 0.0f, 1.0f, 0.0f);
-                struct { int nv; float cae; } pc_side{c.num_sim_verts, c.cloth_avg_edge};
                 enc_dispatch_1d(*existing_trk, bs_init_side, c.num_sim_verts, &pc_side);
                 enc_barrier(*existing_trk);
             } else {
@@ -609,7 +619,6 @@ public:
                 id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
                 MtlEncoderTracker trk{enc, arena_buf};
                 encode_collider_refit(trk, c, 0.0f, 1.0f, 0.0f);
-                struct { int nv; float cae; } pc_side{c.num_sim_verts, c.cloth_avg_edge};
                 enc_dispatch_1d(trk, bs_init_side, c.num_sim_verts, &pc_side);
                 [enc endEncoding];
                 if (!existing_cmd) {
@@ -619,10 +628,10 @@ public:
         } else if (c.num_sim_verts > 0) {
             int* side_ptr = reinterpret_cast<int*>(arena_cpu + cloth_side.arena_offset);
             float* rc_ptr = reinterpret_cast<float*>(arena_cpu + rest_clearance.arena_offset);
-            float fall_rc = std::max(1e-3f, c.cloth_avg_edge * 65.0f);
             std::fill(side_ptr, side_ptr + c.num_sim_verts, 1);
-            std::fill(rc_ptr, rc_ptr + c.num_sim_verts, fall_rc);
+            std::fill(rc_ptr, rc_ptr + static_cast<size_t>(c.num_sim_verts) * static_cast<size_t>(c.collider_rc_slots()), 1e6f);
         }
+        cloth_side_dirty = false;
     }
 
     void build_binding_tables() {
@@ -635,28 +644,30 @@ public:
         bs_init_side = make_bs(MTLK_INIT_CLOTH_SIDE, {
             &pos, &coll_tris, &coll_raw_to_weld, &coll_tri_adj, &coll_tri_open_mask,
             &coll_pos, &coll_tri_normals, &coll_weld_normals, &bvh_min, &bvh_max,
-            &bvh_left, &bvh_right, &bvh_tri, &cloth_side, &rest_clearance
+            &bvh_left, &bvh_right, &bvh_tri, &cloth_side, &rest_clearance,
+            &garment_id, &garment_configs, &thick_mult, &coll_tri_mat
         });
         bs_detect_contacts = make_bs(MTLK_DETECT_CONTACTS, {
             &garment_id, &garment_configs, &inv_mass_eff, &thick_mult, &pos, &prev_pos,
             &cloth_side, &rest_clearance, &coll_tris, &coll_raw_to_weld, &coll_tri_adj,
             &coll_tri_open_mask, &coll_pos_prev_sub, &coll_pos, &coll_vel, &coll_tri_normals,
             &coll_weld_normals, &bvh_min, &bvh_max, &bvh_left, &bvh_right, &bvh_tri,
-            &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed
+            &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed, &coll_tri_mat
         });
         bs_aerodynamics = make_bs(MTLK_AERODYNAMICS, {&sim_tris, &garment_id, &garment_configs, &pos, &vel, &ext_force_fp});
         bs_predict = make_bs(MTLK_PREDICT, {
             &garment_id, &garment_configs, &inv_mass, &pin_weight, &pin_prev, &pin_curr,
-            &ext_force_fp, &pos, &prev_pos, &vel, &vel_pred, &inv_mass_eff, &sc_pushed
+            &ext_force_fp, &pos, &prev_pos, &vel, &vel_pred, &inv_mass_eff, &sc_pushed, &force_effectors,
+            &garment_eff_mask
         });
-        bs_stretch_gs = make_bs(MTLK_SOLVE_DIST_GS, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos});
-        bs_sew_gs = make_bs(MTLK_SOLVE_DIST_GS, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos});
-        bs_stretch_jacobi = make_bs(MTLK_SOLVE_DIST_JACOBI, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts});
-        bs_sew_jacobi = make_bs(MTLK_SOLVE_DIST_JACOBI, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts});
+        bs_stretch_gs = make_bs(MTLK_SOLVE_DIST_GS, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos, &prev_pos});
+        bs_sew_gs = make_bs(MTLK_SOLVE_DIST_GS, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos, &prev_pos});
+        bs_stretch_jacobi = make_bs(MTLK_SOLVE_DIST_JACOBI, {&stretch_pairs, &stretch_lengths, &stretch_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &stretch_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts, &prev_pos});
+        bs_sew_jacobi = make_bs(MTLK_SOLVE_DIST_JACOBI, {&sew_pairs, &sew_lengths, &sew_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &sew_lambdas, &pos, &jacobi_delta_fp, &jacobi_counts, &prev_pos});
         bs_apply_dist_jacobi = make_bs(MTLK_APPLY_JACOBI, {&jacobi_delta_fp, &jacobi_counts, &pos});
         bs_apply_bend_jacobi = make_bs(MTLK_APPLY_JACOBI, {&bend_accum_xyz, &bend_accum_cnt, &pos});
-        bs_bend_gs = make_bs(MTLK_SOLVE_BEND_GS, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas});
-        bs_bend_jacobi = make_bs(MTLK_SOLVE_BEND_JACOBI, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas, &bend_accum_xyz, &bend_accum_cnt});
+        bs_bend_gs = make_bs(MTLK_SOLVE_BEND_GS, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas, &prev_pos});
+        bs_bend_jacobi = make_bs(MTLK_SOLVE_BEND_JACOBI, {&bend_quads, &bend_rest_info, &bend_comp_mult, &garment_id, &garment_configs, &inv_mass_eff, &pos, &bend_lambdas, &bend_accum_xyz, &bend_accum_cnt, &prev_pos});
         bs_pins_tethers = make_bs(MTLK_PINS_TETHERS, {
             &garment_id, &garment_configs, &inv_mass, &inv_mass_eff, &stretch_vert_mult,
             &pin_weight, &pin_prev, &pin_curr, &tether_anchor, &tether_dist, &pin_lambdas, &pos
@@ -680,6 +691,15 @@ public:
         bs_solve_contacts = make_bs(MTLK_SOLVE_CONTACTS, {
             &garment_id, &garment_configs, &inv_mass_eff, &thick_mult, &fric_mult, &prev_pos,
             &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed, &pos
+        });
+        bs_vol_accum = make_bs(MTLK_VOL_ACCUM, {
+            &sim_tris, &garment_id, &garment_configs, &garment_ref_vert, &pos, &bend_accum_xyz, &vol_accum_fp
+        });
+        bs_vol_denom = make_bs(MTLK_VOL_DENOM, {
+            &garment_id, &garment_configs, &inv_mass_eff, &garment_denom_ref, &bend_accum_xyz, &vol_accum_fp
+        });
+        bs_vol_apply = make_bs(MTLK_VOL_APPLY, {
+            &garment_id, &garment_configs, &inv_mass_eff, &garment_denom_ref, &vol_accum_fp, &bend_accum_xyz, &pos
         });
         bs_update_vel = make_bs(MTLK_UPDATE_VEL, {
             &garment_id, &garment_configs, &thick_mult, &fric_mult, &pos, &prev_pos, &vel_pred,
@@ -737,6 +757,11 @@ public:
             reg_buf(fric_mult, sf1);
             reg_buf(garment_max_stretch_bits, gi_bytes);
             reg_buf(sim_vert_stretch_bits, si1);
+            reg_buf(force_effectors, static_cast<size_t>(GPUXPBD_MAX_EFFECTORS) * sizeof(GpuXpbdForceEffector));
+            reg_buf(garment_eff_mask, static_cast<size_t>(std::max(1, c.num_garments)) * sizeof(uint32_t));
+            reg_buf(garment_ref_vert, gi_bytes);
+            reg_buf(garment_denom_ref, static_cast<size_t>(c.num_garments) * sizeof(float));
+            reg_buf(vol_accum_fp, static_cast<size_t>(c.num_garments) * 2 * sizeof(int));
 
             size_t ne = static_cast<size_t>(c.stretch_set.total_count());
             reg_buf(stretch_pairs, ne * 2 * sizeof(int));
@@ -808,12 +833,13 @@ public:
             reg_buf(bvh_max, n_v3_bytes);
 
             reg_buf(cloth_side, si1);
-            reg_buf(rest_clearance, sf1);
-            reg_buf(contact_active, si1);
-            reg_buf(contact_point, sv3);
-            reg_buf(contact_normal, sv3);
-            reg_buf(contact_vel, sv3);
+            reg_buf(rest_clearance, sf1 * static_cast<size_t>(c.collider_rc_slots()));
+            reg_buf(contact_active, si1 * 2);
+            reg_buf(contact_point, sv3 * 2);
+            reg_buf(contact_normal, sv3 * 2);
+            reg_buf(contact_vel, sv3 * 2);
             reg_buf(contact_pushed, sf1);
+            reg_buf(coll_tri_mat, static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2 * sizeof(float));
 
             // Sub-allocate all buffers with 256-byte alignment in a single Unified Memory MTLBuffer
             size_t cursor = 0;
@@ -856,6 +882,8 @@ public:
             copy_to(sim_to_render_rep, topo.sim_to_render_rep.data(), si1);
             copy_to(garment_id, topo.sim_garment_id.data(), si1);
             copy_to(garment_configs, c.host_garments.data(), c.host_garments.size() * sizeof(GpuXpbdGarmentConfig));
+            copy_to(garment_ref_vert, c.garment_ref_vert.data(), gi_bytes);
+            copy_to(garment_denom_ref, c.garment_vol_denom_ref.data(), static_cast<size_t>(c.num_garments) * sizeof(float));
             copy_to(pos, topo.sim_pos.data(), sv3);
             copy_to(prev_pos, topo.sim_pos.data(), sv3);
             copy_to(rest_pos, topo.sim_pos.data(), sv3);
@@ -871,6 +899,7 @@ public:
             fill_f32(thick_mult, static_cast<size_t>(V), 1.0f);
             fill_f32(fric_mult, static_cast<size_t>(V), 1.0f);
             fill_f32(render_stretch_out, static_cast<size_t>(c.num_render_verts), 1.0f);
+            fill_f32(coll_tri_mat, static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2, -1.0f);
             want_vert_stretch = false;
             vert_stretch_dirty = false;
 
@@ -916,6 +945,9 @@ public:
         if (cfg_bytes > 0) {
             std::memcpy(arena_cpu + garment_configs.arena_offset, c.host_garments.data(), cfg_bytes);
         }
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
         if (clear_contacts) {
             std::memset(arena_cpu + contact_active.arena_offset, 0, contact_active.alloc_bytes);
             std::memset(arena_cpu + contact_pushed.arena_offset, 0, contact_pushed.alloc_bytes);
@@ -944,6 +976,74 @@ public:
         }
         if (!bend_hinge_mult.empty()) {
             std::memcpy(arena_cpu + bend_comp_mult.arena_offset, bend_hinge_mult.data(), bend_hinge_mult.size() * sizeof(float));
+        }
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
+        return true;
+    }
+
+    bool upload_extra_vertex_maps(
+        const SolverCommon& c,
+        const std::vector<float>& stretch_rest_lens,
+        const std::vector<float>& tether_dists,
+        const std::vector<float>& sim_inv_mass
+    ) override {
+        if (!arena_cpu) return false;
+        if (!stretch_rest_lens.empty()) {
+            std::memcpy(arena_cpu + stretch_lengths.arena_offset, stretch_rest_lens.data(), stretch_rest_lens.size() * sizeof(float));
+        }
+        if (!tether_dists.empty()) {
+            std::memcpy(arena_cpu + tether_dist.arena_offset, tether_dists.data(), tether_dists.size() * sizeof(float));
+        }
+        if (!sim_inv_mass.empty()) {
+            size_t vf = static_cast<size_t>(c.num_sim_verts) * sizeof(float);
+            std::memcpy(arena_cpu + inv_mass.arena_offset, sim_inv_mass.data(), vf);
+            std::memcpy(arena_cpu + inv_mass_eff.arena_offset, sim_inv_mass.data(), vf);
+        }
+        return true;
+    }
+
+    bool upload_collider_tri_props(
+        const SolverCommon& c,
+        const std::vector<float>& tri_margin_fric
+    ) override {
+        if (!arena_cpu) return false;
+        size_t ctm_count = static_cast<size_t>(std::max(1, c.num_coll_tris)) * 2;
+        if (tri_margin_fric.size() >= ctm_count) {
+            std::memcpy(arena_cpu + coll_tri_mat.arena_offset, tri_margin_fric.data(), ctm_count * sizeof(float));
+        } else {
+            float* p = reinterpret_cast<float*>(arena_cpu + coll_tri_mat.arena_offset);
+            std::fill(p, p + ctm_count, -1.0f);
+        }
+        if (!has_stepped) {
+            cloth_side_dirty = true;
+        }
+        return true;
+    }
+
+    bool upload_force_effectors(const SolverCommon& c) override {
+        if (!arena_cpu) return false;
+        int n_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
+        if (n_eff > 0) {
+            std::memcpy(
+                arena_cpu + force_effectors.arena_offset,
+                c.host_effectors.data(),
+                static_cast<size_t>(n_eff) * sizeof(GpuXpbdForceEffector)
+            );
+        }
+        return true;
+    }
+
+    bool upload_garment_effector_masks(const SolverCommon& c) override {
+        if (!arena_cpu) return false;
+        std::memset(arena_cpu + garment_eff_mask.arena_offset, 0, garment_eff_mask.alloc_bytes);
+        if (!c.host_garment_eff_masks.empty()) {
+            std::memcpy(
+                arena_cpu + garment_eff_mask.arena_offset,
+                c.host_garment_eff_masks.data(),
+                c.host_garment_eff_masks.size() * sizeof(uint32_t)
+            );
         }
         return true;
     }
@@ -1173,6 +1273,15 @@ public:
             id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
             MtlEncoderTracker trk{enc, arena_buf};
+            has_stepped = true;
+            if (cloth_side_dirty) {
+                if (nv > 0 && ncv > 0 && nct > 0 && nwv > 0) {
+                    struct { int nv, rcs; float cae, mcm; } pc_side{nv, c.collider_rc_slots(), c.cloth_avg_edge, c.max_coll_tri_margin};
+                    enc_dispatch_1d(trk, bs_init_side, nv, &pc_side);
+                    enc_barrier(trk);
+                }
+                cloth_side_dirty = false;
+            }
 
             const GpuXpbdParams& p = c.params;
             int substeps = std::max(1, p.substeps);
@@ -1183,25 +1292,27 @@ public:
             float inv_dt2 = 1.0f / (sub_dt * sub_dt + 1e-16f);
             float inv_frame_dt = 1.0f / frame_dt;
 
-            bool any_wind = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
+            bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
             int inter_sc_garments = 0;
             float max_base_thick = 0.0f, max_margin_ref = 1e-4f;
 
             for (const auto& gc : c.host_garments) {
-                if (gc.enable_wind) any_wind = true;
+                if (gc.enable_wind || (gc.enable_pressure && std::abs(gc.pressure) > 1e-6f)) any_aero = true;
+                if (gc.enable_pressure && std::abs(gc.rest_volume) > 1e-7f && gc.volume_compliance >= 0.0f) any_vol_constraint = true;
                 if (gc.enable_body_collision) any_body_cfg = true;
                 if (gc.enable_ground) any_ground = true;
                 if (gc.enable_self_collision && gc.cloth_thickness > 1e-6f) any_intra_sc = true;
                 if (gc.collide_other_garments && gc.cloth_thickness > 1e-6f) inter_sc_garments += 1;
                 max_base_thick = std::max(max_base_thick, std::max(0.0f, gc.cloth_thickness));
-                float mref = std::max(0.0f, gc.collision_margin) +
+                float mref = std::max(std::max(0.0f, gc.collision_margin), c.max_coll_tri_margin) +
                              std::max(0.0f, gc.cloth_thickness) * std::max(1.0f, c.max_thick_mult);
                 max_margin_ref = std::max(max_margin_ref, mref);
             }
+            int num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
 
             bool any_inter_sc = (c.num_garments > 1 && inter_sc_garments >= 2);
             bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
-            int hc = has_coll ? 1 : 0;
+            int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
 
             float avg_e = std::max(1e-5f, c.cloth_avg_edge);
             float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
@@ -1285,7 +1396,7 @@ public:
                     enc_dispatch_1d(trk, bs_interp_coll, n_interp, &pc_ic);
                     wave1_any = true;
                 }
-                if (any_wind && nt > 0) {
+                if (any_aero && nt > 0) {
                     enc_dispatch_1d(trk, bs_aerodynamics, nt, &nt);
                     wave1_any = true;
                 }
@@ -1299,7 +1410,7 @@ public:
                     enc_dispatch_1d(trk, bs_build_leaves, nct, &pc_bl);
                 }
                 {
-                    struct { int nv; float dt, alpha; } pc_pr{nv, sub_dt, alpha};
+                    struct { int nv; float dt, alpha; int neff; } pc_pr{nv, sub_dt, alpha, num_eff};
                     enc_dispatch_1d(trk, bs_predict, nv, &pc_pr);
                 }
                 enc_barrier(trk);
@@ -1319,7 +1430,7 @@ public:
                 }
 
                 if (has_coll || any_ground) {
-                    struct { int nv, hc; float dt, cae; } pc_det{nv, hc, sub_dt, avg_e};
+                    struct { int nv, hc, rcs; float dt, cae, mcm; } pc_det{nv, hc, c.collider_rc_slots(), sub_dt, avg_e, c.max_coll_tri_margin};
                     enc_dispatch_1d(trk, bs_detect_contacts, nv, &pc_det);
                     enc_barrier(trk);
                 }
@@ -1357,6 +1468,26 @@ public:
                     encode_sc_pass(true, 1, true);
                     encode_distance_group(trk, c, c.stretch_set, bs_stretch_gs, bs_stretch_jacobi, 0, 2, inv_dt2);
                     encode_sc_pass(false, 1, true);
+                    if (has_coll || any_ground) {
+                        enc_dispatch_1d(trk, bs_solve_contacts, nv, &pc_cp);
+                        enc_barrier(trk);
+                    }
+                }
+
+                if (any_vol_constraint && nt > 0 && nv > 0) {
+                    enc_clear_u32(trk, vol_accum_fp, 0U);
+                    enc_barrier(trk);
+
+                    enc_dispatch_1d(trk, bs_vol_accum, nt, &nt);
+                    enc_barrier(trk);
+
+                    enc_dispatch_1d(trk, bs_vol_denom, nv, &nv);
+                    enc_barrier(trk);
+
+                    struct { int nv; float idt2; } pc_va{nv, inv_dt2};
+                    enc_dispatch_1d(trk, bs_vol_apply, nv, &pc_va);
+                    enc_barrier(trk);
+
                     if (has_coll || any_ground) {
                         enc_dispatch_1d(trk, bs_solve_contacts, nv, &pc_cp);
                         enc_barrier(trk);

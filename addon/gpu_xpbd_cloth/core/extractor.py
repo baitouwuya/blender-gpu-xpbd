@@ -162,12 +162,16 @@ class ClothMeshData:
     bend_comp_mult: Optional[np.ndarray] = None     # (V,) float32
     thickness_mult: Optional[np.ndarray] = None     # (V,) float32
     friction_mult: Optional[np.ndarray] = None      # (V,) float32
+    shrink_mult: Optional[np.ndarray] = None        # (V,) float32
+    mass_mult: Optional[np.ndarray] = None          # (V,) float32
     missing_vertex_groups: List[Tuple[str, str]] = field(default_factory=list)
     is_gn_cloth: bool = False
     gn_raw_stretch: Optional[np.ndarray] = None
     gn_raw_bend: Optional[np.ndarray] = None
     gn_raw_friction: Optional[np.ndarray] = None
     gn_raw_radius: Optional[np.ndarray] = None
+    gn_raw_mass: Optional[np.ndarray] = None
+    gn_raw_shrink: Optional[np.ndarray] = None
 
 
 def extract_vertex_groups_batch(
@@ -268,8 +272,10 @@ def extract_cloth_topology(
     from ..geonodes import (
         ATTR_BEND,
         ATTR_FRICTION,
+        ATTR_MASS,
         ATTR_PIN,
         ATTR_RADIUS,
+        ATTR_SHRINK,
         ATTR_STRETCH,
         find_gn_cloth_binding,
         has_active_gn_collider,
@@ -339,6 +345,8 @@ def extract_cloth_topology(
                 raw_bend = _read_point_float_attr(ev_mesh, ATTR_BEND, num_verts)
                 raw_fric = _read_point_float_attr(ev_mesh, ATTR_FRICTION, num_verts)
                 raw_rad = _read_point_float_attr(ev_mesh, ATTR_RADIUS, num_verts)
+                raw_mass = _read_point_float_attr(ev_mesh, ATTR_MASS, num_verts)
+                raw_shrink = _read_point_float_attr(ev_mesh, ATTR_SHRINK, num_verts)
             finally:
                 ev_obj.to_mesh_clear()
 
@@ -348,6 +356,8 @@ def extract_cloth_topology(
             field_bend=raw_bend,
             field_friction=raw_fric,
             field_radius=raw_rad,
+            field_mass=raw_mass,
+            field_shrink=raw_shrink,
         )
         mods = list(obj.modifiers)
         gn_idx = mods.index(gn_binding.modifier)
@@ -368,12 +378,16 @@ def extract_cloth_topology(
             bend_comp_mult=rs.bend_comp_mult,
             thickness_mult=rs.thickness_mult,
             friction_mult=rs.friction_mult,
+            shrink_mult=rs.shrink_mult,
+            mass_mult=rs.mass_mult,
             missing_vertex_groups=missing_groups,
             is_gn_cloth=True,
             gn_raw_stretch=raw_stretch,
             gn_raw_bend=raw_bend,
             gn_raw_friction=raw_fric,
             gn_raw_radius=raw_rad,
+            gn_raw_mass=raw_mass,
+            gn_raw_shrink=raw_shrink,
         )
 
     base_mesh: bpy.types.Mesh = obj.data
@@ -415,6 +429,8 @@ def extract_cloth_topology(
             ("Bend", cfg.bend_stiffness_group, cfg.invert_bend_stiffness),
             ("Thickness", cfg.thickness_group, cfg.invert_thickness),
             ("Friction", cfg.friction_group, cfg.invert_friction),
+            ("Shrink", cfg.shrink_group, cfg.invert_shrink),
+            ("Mass", cfg.mass_group, cfg.invert_mass),
         ])
 
     vg_maps, missing_groups = extract_vertex_groups_batch(obj, num_verts, specs)
@@ -425,6 +441,8 @@ def extract_cloth_topology(
     bend_comp_mult: Optional[np.ndarray] = None
     thickness_mult: Optional[np.ndarray] = None
     friction_mult: Optional[np.ndarray] = None
+    shrink_mult: Optional[np.ndarray] = None
+    mass_mult: Optional[np.ndarray] = None
 
     if cfg is not None:
         w_st = vg_maps.get("Stretch")
@@ -446,6 +464,16 @@ def extract_cloth_topology(
         if w_fr is not None:
             f_scale = max(0.0, float(cfg.friction_scale))
             friction_mult = ((1.0 - w_fr) + w_fr * f_scale).astype(np.float32)
+
+        w_sh = vg_maps.get("Shrink")
+        if w_sh is not None:
+            sh_scale = float(np.clip(float(cfg.shrink_scale), 0.1, 2.5))
+            shrink_mult = ((1.0 - w_sh) + w_sh * sh_scale).astype(np.float32)
+
+        w_ms = vg_maps.get("Mass")
+        if w_ms is not None:
+            m_scale = float(np.clip(float(cfg.mass_scale), 0.05, 20.0))
+            mass_mult = ((1.0 - w_ms) + w_ms * m_scale).astype(np.float32)
 
     has_deformers = any(
         m.show_viewport
@@ -471,6 +499,8 @@ def extract_cloth_topology(
         bend_comp_mult=bend_comp_mult,
         thickness_mult=thickness_mult,
         friction_mult=friction_mult,
+        shrink_mult=shrink_mult,
+        mass_mult=mass_mult,
         missing_vertex_groups=missing_groups,
     )
 
@@ -589,6 +619,7 @@ class ColliderSet:
     vert_counts: List[int]
     world_verts: np.ndarray  # (Vc, 3) float32
     triangles: np.ndarray    # (Tc, 3) int32
+    tri_props: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.float32))  # (Tc, 2) float32 [margin, friction]
     base_locals: List[Optional[np.ndarray]] = field(default_factory=list)
     last_matrices: List[Optional[np.ndarray]] = field(default_factory=list)
     is_rigid_flags: List[bool] = field(default_factory=list)
@@ -641,16 +672,20 @@ def build_collider_set(
     collider_objects: List[bpy.types.Object],
     depsgraph: bpy.types.Depsgraph,
 ) -> ColliderSet:
+    from ..geonodes import extract_collider_props_for_object
+
     if not collider_objects:
         return ColliderSet(
             objects=[],
             vert_counts=[],
             world_verts=np.empty((0, 3), dtype=np.float32),
             triangles=np.empty((0, 3), dtype=np.int32),
+            tri_props=np.empty((0, 2), dtype=np.float32),
         )
 
     vert_chunks: List[np.ndarray] = []
     tri_chunks: List[np.ndarray] = []
+    tri_prop_chunks: List[np.ndarray] = []
     valid_objs: List[bpy.types.Object] = []
     vert_counts: List[int] = []
     base_locals: List[Optional[np.ndarray]] = []
@@ -678,9 +713,15 @@ def build_collider_set(
             ev_me.loop_triangles.foreach_get("vertices", t_buf)
             tris = t_buf.reshape((nt, 3)) + v_offset
 
+            c_margin, c_fric = extract_collider_props_for_object(ob)
+            tp = np.empty((nt, 2), dtype=np.float32)
+            tp[:, 0] = c_margin
+            tp[:, 1] = c_fric
+
             is_rigid = _is_rigid_collider_object(ob) and len(ob.data.vertices) == nv
             vert_chunks.append(w_verts)
             tri_chunks.append(tris)
+            tri_prop_chunks.append(tp)
             valid_objs.append(ob)
             vert_counts.append(nv)
             base_locals.append(local_pts.copy() if is_rigid else None)
@@ -696,13 +737,17 @@ def build_collider_set(
             vert_counts=[],
             world_verts=np.empty((0, 3), dtype=np.float32),
             triangles=np.empty((0, 3), dtype=np.int32),
+            tri_props=np.empty((0, 2), dtype=np.float32),
         )
 
+    all_tp = np.ascontiguousarray(np.vstack(tri_prop_chunks), dtype=np.float32)
+    has_custom_tp = bool(np.any(all_tp >= 0.0))
     return ColliderSet(
         objects=valid_objs,
         vert_counts=vert_counts,
         world_verts=np.ascontiguousarray(np.vstack(vert_chunks), dtype=np.float32),
         triangles=np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32),
+        tri_props=all_tp if has_custom_tp else np.empty((0, 2), dtype=np.float32),
         base_locals=base_locals,
         last_matrices=last_matrices,
         is_rigid_flags=is_rigid_flags,
