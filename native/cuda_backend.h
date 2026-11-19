@@ -55,14 +55,15 @@ struct CudaConstraintBuffers {
 };
 
 struct CudaSelfCollisionBuffers {
-    DevBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_mask, sh_block_sums, sh_sorted_ids;
-    DevBuffer comp_id, sc_nbr_offsets, sc_nbr_ids;
+    DevBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_padding, sh_block_sums, sh_sorted_refs;
+    DevBuffer comp_id, sc_edge_pairs, sc_nbr_offsets, sc_nbr_ids;
     DevBuffer sc_accum_xyz, sc_accum_cnt, sc_normal, sc_pushed;
     int sh_table_size = GPUXPBD_SH_TABLE_SIZE;
+    int num_edges = 0;
 
     void free_all() {
-        sh_counts.free(); sh_starts.free(); sh_write_heads.free(); sh_garment_mask.free(); sh_block_sums.free(); sh_sorted_ids.free();
-        comp_id.free(); sc_nbr_offsets.free(); sc_nbr_ids.free();
+        sh_counts.free(); sh_starts.free(); sh_write_heads.free(); sh_garment_padding.free(); sh_block_sums.free(); sh_sorted_refs.free();
+        comp_id.free(); sc_edge_pairs.free(); sc_nbr_offsets.free(); sc_nbr_ids.free();
         sc_accum_xyz.free(); sc_accum_cnt.free(); sc_normal.free(); sc_pushed.free();
         sh_table_size = GPUXPBD_SH_TABLE_SIZE;
     }
@@ -72,14 +73,14 @@ struct CudaColliderBvhBuffers {
     DevBuffer coll_prev, coll_curr, coll_pos_prev_sub, coll_pos, coll_vel;
     DevBuffer coll_raw_to_weld, coll_tri_adj, coll_tri_open_mask, coll_tri_normals, coll_weld_normals, coll_tris;
     DevBuffer bvh_left, bvh_right, bvh_parent, bvh_tri, tri_to_leaf, bvh_min, bvh_max, bvh_visit;
-    DevBuffer cloth_side, rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
+    DevBuffer rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
     DevBuffer coll_tri_mat;
 
     void free_all() {
         coll_prev.free(); coll_curr.free(); coll_pos_prev_sub.free(); coll_pos.free(); coll_vel.free();
         coll_raw_to_weld.free(); coll_tri_adj.free(); coll_tri_open_mask.free(); coll_tri_normals.free(); coll_weld_normals.free(); coll_tris.free();
         bvh_left.free(); bvh_right.free(); bvh_parent.free(); bvh_tri.free(); tri_to_leaf.free(); bvh_min.free(); bvh_max.free(); bvh_visit.free();
-        cloth_side.free(); rest_clearance.free(); contact_active.free(); contact_point.free(); contact_normal.free(); contact_vel.free(); contact_pushed.free();
+        rest_clearance.free(); contact_active.free(); contact_point.free(); contact_normal.free(); contact_vel.free(); contact_pushed.free();
         coll_tri_mat.free();
     }
 };
@@ -167,7 +168,6 @@ public:
         int ncv = c.num_coll_verts;
         int nct = c.num_coll_tris;
         int nwv = c.num_weld_coll_verts;
-        float cae = c.cloth_avg_edge;
 
         if (ncv > 0 && nct > 0 && nwv > 0) {
             int n_interp = std::max(ncv, nwv);
@@ -200,31 +200,12 @@ public:
             };
             launch_1d(fn_refit_bvh, nct, rf_args);
 
-            int rcs = c.collider_rc_slots();
-            float mcm = c.max_coll_tri_margin;
-            void* side_args[] = {
-                &nv, &rcs, &cae, &mcm, &state.pos.ptr,
-                &coll.coll_tris.ptr, &coll.coll_raw_to_weld.ptr, &coll.coll_tri_adj.ptr, &coll.coll_tri_open_mask.ptr,
-                &coll.coll_pos.ptr, &coll.coll_tri_normals.ptr, &coll.coll_weld_normals.ptr,
-                &coll.bvh_min.ptr, &coll.bvh_max.ptr, &coll.bvh_left.ptr, &coll.bvh_right.ptr, &coll.bvh_tri.ptr,
-                &coll.cloth_side.ptr, &coll.rest_clearance.ptr,
-                &state.garment_id.ptr, &state.garment_configs.ptr, &state.thick_mult.ptr, &coll.coll_tri_mat.ptr
-            };
-            launch_1d(fn_init_cloth_side, nv, side_args);
-            cloth_side_dirty = false;
+            refresh_cloth_side_only(c);
         } else if (nv > 0) {
-            if (coll.cloth_side.ptr) {
-                g_cuda.cuMemsetD32Async(coll.cloth_side.ptr, 1u, static_cast<size_t>(nv), stream);
-            }
-            if (coll.rest_clearance.ptr) {
-                unsigned int rc_bits = std::bit_cast<unsigned int>(1e6f);
-                g_cuda.cuMemsetD32Async(
-                    coll.rest_clearance.ptr,
-                    rc_bits,
-                    static_cast<size_t>(nv) * static_cast<size_t>(c.collider_rc_slots()),
-                    stream
-                );
-            }
+            const size_t n = static_cast<size_t>(nv);
+            g_cuda.cuMemsetD32Async(sc.comp_id.ptr + n * sizeof(int), 1u, n, stream);
+            g_cuda.cuMemsetD32Async(sc.comp_id.ptr + 2 * n * sizeof(int), 0u, n, stream);
+            g_cuda.cuMemsetD32Async(coll.rest_clearance.ptr, std::bit_cast<unsigned int>(1e6f), n * c.collider_rc_slots(), stream);
             cloth_side_dirty = false;
         }
     }
@@ -235,18 +216,21 @@ public:
         int nct = c.num_coll_tris;
         int nwv = c.num_weld_coll_verts;
         if (nv > 0 && ncv > 0 && nct > 0 && nwv > 0) {
-            int rcs = c.collider_rc_slots();
-            float cae = c.cloth_avg_edge;
-            float mcm = c.max_coll_tri_margin;
+            ClothSidePush pc{nv, c.num_cloth_components, pack_cloth_side_pass(c.collider_component_count(), 0), c.max_coll_tri_margin};
             void* side_args[] = {
-                &nv, &rcs, &cae, &mcm, &state.pos.ptr,
+                &pc.num_verts, &pc.rc_slots, &pc.pass, &pc.max_coll_margin, &state.pos.ptr,
                 &coll.coll_tris.ptr, &coll.coll_raw_to_weld.ptr, &coll.coll_tri_adj.ptr, &coll.coll_tri_open_mask.ptr,
                 &coll.coll_pos.ptr, &coll.coll_tri_normals.ptr, &coll.coll_weld_normals.ptr,
                 &coll.bvh_min.ptr, &coll.bvh_max.ptr, &coll.bvh_left.ptr, &coll.bvh_right.ptr, &coll.bvh_tri.ptr,
-                &coll.cloth_side.ptr, &coll.rest_clearance.ptr,
+                &sc.comp_id.ptr, &coll.rest_clearance.ptr,
                 &state.garment_id.ptr, &state.garment_configs.ptr, &state.thick_mult.ptr, &coll.coll_tri_mat.ptr
             };
-            launch_1d(fn_init_cloth_side, nv, side_args);
+            launch_1d(fn_init_cloth_side, c.num_cloth_components, side_args);
+            pc.rc_slots = c.collider_rc_slots();
+            for (int pass_op = 1; pass_op <= 2; ++pass_op) {
+                pc.pass = pack_cloth_side_pass(c.collider_component_count(), pass_op);
+                launch_1d(fn_init_cloth_side, nv, side_args);
+            }
         }
         cloth_side_dirty = false;
     }
@@ -258,6 +242,14 @@ public:
         const float* coll_verts_init,
         const int* coll_tris_init
     ) override {
+        if (c.num_sim_tris > self_collision_max_tris) {
+            g_last_error = "Cloth triangle count exceeds the self-collision scan index capacity";
+            return false;
+        }
+        if (c.collider_component_count() > max_cloth_side_packed_coll_components) {
+            g_last_error = "Collider component count exceeds the cloth-side push-constant packing limit";
+            return false;
+        }
         if (!g_cuda.load(g_last_error)) return false;
         if (!g_cuda.select_best_device(device, g_last_error) ||
             g_cuda.cuDevicePrimaryCtxRetain(&context, device) != CUDA_SUCCESS) {
@@ -367,7 +359,6 @@ public:
         ok &= state.pin_curr.upload(topo.sim_pos.data(), sv3, stream);
         ok &= state.pin_lambdas.alloc(sf1); state.pin_lambdas.zero_d32(stream);
 
-        ok &= coll.cloth_side.alloc(si1);
         ok &= coll.rest_clearance.alloc(sf1 * static_cast<size_t>(c.collider_rc_slots()));
         ok &= coll.contact_active.alloc(si1 * 2); coll.contact_active.zero_d32(stream);
         ok &= coll.contact_point.alloc(sv3 * 2); coll.contact_point.zero_d32(stream);
@@ -440,16 +431,21 @@ public:
         ok &= cons.bend_accum_xyz.alloc(static_cast<size_t>(V) * 3 * sizeof(int)); cons.bend_accum_xyz.zero_d32(stream);
         ok &= cons.bend_accum_cnt.alloc(si1); cons.bend_accum_cnt.zero_d32(stream);
 
-        sc.sh_table_size = choose_sh_table_size(c.num_sim_tris);
+        sc.sh_table_size = self_collision_table_size(c.num_sim_tris);
         size_t sh_tbl_bytes = static_cast<size_t>(sc.sh_table_size) * sizeof(int);
-        size_t sh_elem_bytes = static_cast<size_t>(std::max(V, c.num_sim_tris)) * sizeof(int);
-        ok &= sc.sh_counts.alloc(sh_tbl_bytes);
+        ok &= sc.sh_counts.alloc(self_collision_hash_bytes(sc.sh_table_size, c.num_sim_tris));
         ok &= sc.sh_starts.alloc(sh_tbl_bytes);
         ok &= sc.sh_write_heads.alloc(sh_tbl_bytes);
-        ok &= sc.sh_garment_mask.alloc(sh_tbl_bytes);
+        const auto sh_padding = c.self_collision_padding(true);
+        ok &= sc.sh_garment_padding.upload(sh_padding.data(), sh_padding.size() * sizeof(float), stream);
         ok &= sc.sh_block_sums.alloc(2048 * sizeof(int));
-        ok &= sc.sh_sorted_ids.alloc(sh_elem_bytes);
-        ok &= sc.comp_id.upload(topo.comp_id.data(), si1, stream);
+        ok &= sc.sh_sorted_refs.alloc(std::max(sizeof(uint32_t) * 4, self_collision_reference_bytes(c.num_sim_tris)));
+        const size_t comp_bytes = cloth_component_bytes(V, c.num_cloth_components, c.collider_component_count());
+        std::vector<int> components(comp_bytes / sizeof(int));
+        std::copy(topo.comp_id.begin(), topo.comp_id.end(), components.begin());
+        ok &= sc.comp_id.upload(components.data(), comp_bytes, stream);
+        sc.num_edges = static_cast<int>(topo.sc_edge_pairs.size() / 2);
+        if (sc.num_edges > 0) ok &= sc.sc_edge_pairs.upload(topo.sc_edge_pairs.data(), topo.sc_edge_pairs.size() * sizeof(int), stream);
         ok &= sc.sc_nbr_offsets.upload(topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int), stream);
         ok &= sc.sc_nbr_ids.upload(topo.sc_nbr_ids.data(), topo.sc_nbr_ids.size() * sizeof(int), stream);
         ok &= sc.sc_accum_xyz.alloc(static_cast<size_t>(V) * 3 * sizeof(int)); sc.sc_accum_xyz.zero_d32(stream);
@@ -517,6 +513,8 @@ public:
             )) {
             return false;
         }
+        const auto sh_padding = c.self_collision_padding();
+        const bool uploaded = sc.sh_garment_padding.upload(sh_padding.data(), sh_padding.size() * sizeof(float), stream);
         invalidate_schedule();
         if (!has_stepped) {
             cloth_side_dirty = true;
@@ -526,7 +524,7 @@ public:
             coll.contact_pushed.zero_d32(stream);
             sc.sc_pushed.zero_d32(stream);
         }
-        return true;
+        return g_cuda.cuStreamSynchronize(stream) == CUDA_SUCCESS && uploaded;
     }
 
     bool upload_vertex_maps(
@@ -550,6 +548,8 @@ public:
         ok &= state.stretch_vert_mult.upload(sim_stretch.data(), vf_bytes, stream);
         ok &= state.thick_mult.upload(sim_thick.data(), vf_bytes, stream);
         ok &= state.fric_mult.upload(sim_fric.data(), vf_bytes, stream);
+        const auto sh_padding = c.self_collision_padding();
+        ok &= sc.sh_garment_padding.upload(sh_padding.data(), sh_padding.size() * sizeof(float), stream);
         if (!has_stepped) {
             cloth_side_dirty = true;
         }
@@ -819,25 +819,21 @@ public:
         float inv_dt2 = 1.0f / (sub_dt * sub_dt + 1e-16f);
         float inv_frame_dt = 1.0f / frame_dt;
 
-        bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
-        int inter_sc_garments = 0;
-        float max_base_thick = 0.0f, max_margin_ref = 1e-4f;
+        bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false;
+        float max_margin_ref = 1e-4f;
 
         for (const auto& gc : c.host_garments) {
             if (gc.enable_wind || (gc.enable_pressure && std::abs(gc.pressure) > 1e-6f)) any_aero = true;
             if (gc.enable_pressure && std::abs(gc.rest_volume) > 1e-7f && gc.volume_compliance >= 0.0f) any_vol_constraint = true;
             if (gc.enable_body_collision) any_body_cfg = true;
             if (gc.enable_ground) any_ground = true;
-            if (gc.enable_self_collision && gc.cloth_thickness > 1e-6f) any_intra_sc = true;
-            if (gc.collide_other_garments && gc.cloth_thickness > 1e-6f) inter_sc_garments += 1;
-            max_base_thick = std::max(max_base_thick, std::max(0.0f, gc.cloth_thickness));
             float mref = std::max(std::max(0.0f, gc.collision_margin), c.max_coll_tri_margin) +
                          std::max(0.0f, gc.cloth_thickness) * std::max(1.0f, c.max_thick_mult);
             max_margin_ref = std::max(max_margin_ref, mref);
         }
         int num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
 
-        bool any_inter_sc = (c.num_garments > 1 && inter_sc_garments >= 2);
+        const SelfCollisionBounds bounds = c.self_collision_bounds();
         bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
         int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
 
@@ -845,26 +841,18 @@ public:
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
 
         int sc_interval = std::max(1, p.self_collision_interval);
-        float sc_base_thick = any_inter_sc ? max_base_thick : std::min(max_base_thick, 0.78f * avg_e);
-        float base_diam = std::max(avg_e * 0.12f, 2.0f * sc_base_thick);
-        float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
-        float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
-        float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
-        float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, max_tri_reach));
-        float inv_cell = 1.0f / std::max(1e-6f, cell_size);
-        float query_reach = std::min(cell_size * 0.999f, max_tri_reach);
         int sh_table_mask = sc.sh_table_size - 1;
         int sh_num_blocks = sc.sh_table_size / 1024;
         int num_stretch_edges = c.stretch_set.total_count();
 
-        auto run_cloth_sc_pass = [&](bool rebuild_hash, int inter_only, bool include_ee) {
-            if (rebuild_hash) {
-                sc.sh_counts.zero_d32(stream);
-                sc.sh_garment_mask.zero_d32(stream);
+        auto run_cloth_sc_pass = [&](int inter_only, bool include_ee) {
+            {
+                g_cuda.cuMemsetD32Async(sc.sh_counts.ptr, 0u, self_collision_hash_clear_words(sc.sh_table_size, bounds.any_inter), stream);
+                SelfCollisionHashPush pc_sh = self_collision_hash_push(nt, sc.sh_table_size, bounds, inter_only != 0);
                 void* cnt_args[] = {
-                    &nt, &sh_table_mask, &inv_cell,
+                    &pc_sh.tri_count_flags, &pc_sh.table_size, &pc_sh.inv_base_cell, &pc_sh.inter_edge_cap,
                     &state.sim_tris.ptr, &state.garment_id.ptr, &state.pos.ptr,
-                    &sc.sh_counts.ptr, &sc.sh_garment_mask.ptr
+                    &sc.sh_counts.ptr, &sc.sh_garment_padding.ptr
                 };
                 launch_1d(fn_sh_count, nt, cnt_args);
 
@@ -884,9 +872,8 @@ public:
                 );
 
                 void* scat_args[] = {
-                    &nt, &sh_table_mask, &inv_cell,
-                    &state.sim_tris.ptr, &state.pos.ptr,
-                    &sc.sh_write_heads.ptr, &sc.sh_sorted_ids.ptr
+                    &pc_sh.tri_count_flags, &pc_sh.table_size, &pc_sh.inter_edge_cap, &sc.sh_counts.ptr,
+                    &sc.sh_write_heads.ptr, &sc.sh_sorted_refs.ptr
                 };
                 launch_1d(fn_sh_scatter, nt, scat_args);
             }
@@ -898,7 +885,7 @@ public:
             sc_args.garment_id = state.garment_id.ptr;
             sc_args.comp_id = sc.comp_id.ptr;
             sc_args.garments = state.garment_configs.ptr;
-            sc_args.edge_pairs = cons.stretch_pairs.ptr;
+            sc_args.edge_pairs = sc.sc_edge_pairs.ptr;
             sc_args.sim_tris = state.sim_tris.ptr;
             sc_args.pos = state.pos.ptr;
             sc_args.prev_pos = state.prev_pos.ptr;
@@ -909,25 +896,26 @@ public:
             sc_args.fric_mult = state.fric_mult.ptr;
             sc_args.cell_starts = sc.sh_starts.ptr;
             sc_args.cell_counts = sc.sh_counts.ptr;
-            sc_args.cell_garment_mask = sc.sh_garment_mask.ptr;
-            sc_args.sorted_tri_ids = sc.sh_sorted_ids.ptr;
+            sc_args.cell_garment_mask = sc.sh_counts.ptr;
+            sc_args.sorted_tri_ids = sc.sh_sorted_refs.ptr;
             sc_args.sc_accum_xyz = sc.sc_accum_xyz.ptr;
             sc_args.sc_accum_cnt = sc.sc_accum_cnt.ptr;
             sc_args.num_items = nv;
             sc_args.inter_only = inter_only;
             sc_args.sh_table_mask = sh_table_mask;
-            sc_args.inter_min_diameter = inter_min_diam;
-            sc_args.max_eff_diam = max_eff_diam;
-            sc_args.inv_cell_size = inv_cell;
-            sc_args.query_reach = query_reach;
+            // The legacy private CUDA scalar slots carry the same material policy as the shader PC.
+            sc_args.inter_min_diameter = SelfCollisionBounds::intra_floor;
+            sc_args.max_eff_diam = bounds.max_diameter;
+            sc_args.inv_cell_size = SelfCollisionBounds::inter_floor;
+            sc_args.query_reach = SelfCollisionBounds::intra_cap;
             launch_typed_1d(fn_sh_solve_sc, nv, sc_args);
 
-            if (include_ee && any_inter_sc && num_stretch_edges > 0) {
-                sc_args.num_items = num_stretch_edges;
-                launch_typed_1d(fn_sh_solve_ee, num_stretch_edges, sc_args);
+            if (include_ee && (inter_only ? bounds.any_inter : bounds.any_intra || bounds.any_inter) && sc.num_edges > 0) {
+                sc_args.num_items = sc.num_edges;
+                launch_typed_1d(fn_sh_solve_ee, sc.num_edges, sc_args);
             }
 
-            void* app_args[] = {&nv, &max_eff_diam, &sc.sc_accum_xyz.ptr, &sc.sc_accum_cnt.ptr, &state.pos.ptr, &sc.sc_normal.ptr, &sc.sc_pushed.ptr};
+            void* app_args[] = {&nv, &sc.sc_accum_xyz.ptr, &sc.sc_accum_cnt.ptr, &state.pos.ptr, &sc.sc_normal.ptr, &sc.sc_pushed.ptr};
             launch_1d(fn_sh_apply_sc, nv, app_args);
         };
 
@@ -1010,7 +998,9 @@ public:
                 det.thick_mult = state.thick_mult.ptr;
                 det.pos = state.pos.ptr;
                 det.prev_pos = state.prev_pos.ptr;
-                det.cloth_side = coll.cloth_side.ptr;
+                det.component_id = sc.comp_id.ptr;
+                det.cloth_side = sc.comp_id.ptr + static_cast<size_t>(nv) * sizeof(int);
+                det.component_votes = sc.comp_id.ptr + static_cast<size_t>(nv) * 3 * sizeof(int);
                 det.rest_clearance = coll.rest_clearance.ptr;
                 det.coll_tris = coll.coll_tris.ptr;
                 det.coll_raw_to_weld = coll.coll_raw_to_weld.ptr;
@@ -1038,12 +1028,15 @@ public:
                 det.dt = sub_dt;
                 det.cloth_avg_edge = avg_e;
                 det.max_coll_margin = c.max_coll_tri_margin;
-                launch_typed_1d(fn_detect_contacts, nv, det);
+                det.num_coll_comps = c.collider_component_count();
+                CUdeviceptr inside = sc.comp_id.ptr + static_cast<size_t>(nv) * 2 * sizeof(int);
+                void* det_args[] = {&det, &inside};
+                launch_1d(fn_detect_contacts, nv, det_args);
             }
 
-            bool do_sc = ((any_intra_sc || any_inter_sc) && nt > 0 && (step % sc_interval == 0));
+            bool do_sc = ((bounds.any_intra || bounds.any_inter) && nt > 0 && (step % sc_interval == 0));
             if (do_sc) {
-                run_cloth_sc_pass(true, 0, false);
+                run_cloth_sc_pass(0, bounds.any_intra);
             }
 
             BodySolveArgs cp_args{};
@@ -1097,10 +1090,10 @@ public:
                 }
             }
 
-            if (do_sc && any_inter_sc) {
-                run_cloth_sc_pass(true, 1, true);
+            if (do_sc && bounds.any_inter) {
+                run_cloth_sc_pass(1, true);
                 solve_distance_group(c, c.stretch_set, cons.stretch_pairs, cons.stretch_lengths, cons.stretch_comp_mult, cons.stretch_lambdas, 0, 2, inv_dt2);
-                run_cloth_sc_pass(false, 1, true);
+                run_cloth_sc_pass(1, true);
                 if (has_coll || any_ground) {
                     launch_typed_1d(fn_solve_contacts, nv, cp_args);
                 }

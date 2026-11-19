@@ -29,49 +29,6 @@ kernel void main0(
 }
 )MSL";
 
-// 2. Apple SIMD-Group Coalesced Spatial Hash Count & Garment Bitmask
-static const char g_apple_msl_sh_count[] = R"MSL(
-#include <metal_stdlib>
-#include <metal_simdgroup>
-using namespace metal;
-
-struct ShCountPC {
-    int num_tris;
-    int table_mask;
-    float inv_cell_size;
-};
-
-kernel void main0(
-    const device int* sim_tris [[buffer(0)]],
-    const device int* garment_id [[buffer(1)]],
-    const device packed_float3* pos [[buffer(2)]],
-    device atomic_int* cell_counts [[buffer(3)]],
-    device atomic_uint* cell_garment_mask [[buffer(4)]],
-    constant ShCountPC& pc [[buffer(30)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (int(gid) >= pc.num_tris) return;
-    int t3 = int(gid) * 3;
-    int v0 = sim_tris[t3 + 0];
-    int v1 = sim_tris[t3 + 1];
-    int v2 = sim_tris[t3 + 2];
-
-    float3 centroid = (float3(pos[v0]) + float3(pos[v1]) + float3(pos[v2])) * (1.0f / 3.0f);
-    int3 ic = int3(floor(centroid * pc.inv_cell_size));
-    uint h_raw = (uint(ic.x) * 92837111u) ^ (uint(ic.y) * 689287499u) ^ (uint(ic.z) * 283923481u);
-    uint h = h_raw & uint(pc.table_mask);
-
-    atomic_fetch_add_explicit(&cell_counts[h], 1, memory_order_relaxed);
-
-    int g = garment_id[v0];
-    uint gbit = (g < 31) ? (1u << uint(g)) : 0x80000000u;
-    uint cur_mask = atomic_load_explicit(&cell_garment_mask[h], memory_order_relaxed);
-    if ((cur_mask & gbit) == 0u) {
-        atomic_fetch_or_explicit(&cell_garment_mask[h], gbit, memory_order_relaxed);
-    }
-}
-)MSL";
-
 // 3. Apple GPU Hardware SIMD-Group Exclusive Prefix Scan (512 items / 256 threads / 2 barriers)
 static const char g_apple_msl_sh_scan_blocks[] = R"MSL(
 #include <metal_stdlib>
@@ -91,7 +48,7 @@ kernel void main0(
     threadgroup int sg_offsets[8];
 
     uint vec_idx = wid * 256u + tid;
-    int2 c = cell_counts2[vec_idx];
+    int2 c = cell_counts2[vec_idx + 2u]; // skip the four hash header words
     int pair_sum = c.x + c.y;
 
     int sg_excl = simd_prefix_exclusive_sum(pair_sum);
@@ -190,39 +147,6 @@ kernel void main0(
     int2 s = cell_starts2[vec_idx] + int2(add_val);
     cell_starts2[vec_idx] = s;
     cell_write_heads2[vec_idx] = s;
-}
-)MSL";
-
-// 6. Coalesced Spatial Hash Scatter (`packed_float3` loads)
-static const char g_apple_msl_sh_scatter[] = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-
-struct ShScatterPC {
-    int num_tris;
-    int table_mask;
-    float inv_cell_size;
-};
-
-kernel void main0(
-    const device int* sim_tris [[buffer(0)]],
-    const device packed_float3* pos [[buffer(1)]],
-    device atomic_int* cell_write_heads [[buffer(2)]],
-    device int* sorted_tri_ids [[buffer(3)]],
-    constant ShScatterPC& pc [[buffer(30)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    if (int(gid) >= pc.num_tris) return;
-    int t3 = int(gid) * 3;
-    float3 p0 = float3(pos[sim_tris[t3 + 0]]);
-    float3 p1 = float3(pos[sim_tris[t3 + 1]]);
-    float3 p2 = float3(pos[sim_tris[t3 + 2]]);
-    float3 centroid = (p0 + p1 + p2) * (1.0f / 3.0f);
-    int3 ic = int3(floor(centroid * pc.inv_cell_size));
-    uint h_raw = (uint(ic.x) * 92837111u) ^ (uint(ic.y) * 689287499u) ^ (uint(ic.z) * 283923481u);
-    uint h = h_raw & uint(pc.table_mask);
-    int dst = atomic_fetch_add_explicit(&cell_write_heads[h], 1, memory_order_relaxed);
-    sorted_tri_ids[dst] = int(gid);
 }
 )MSL";
 

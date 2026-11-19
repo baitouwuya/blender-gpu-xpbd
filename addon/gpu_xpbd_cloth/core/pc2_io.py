@@ -73,10 +73,11 @@ class Pc2StreamWriter:
 
     def close(self) -> None:
         if self._fh is not None:
-            self._write_header(self.num_samples)
-            self._fh.flush()
-            self._fh.close()
-            self._fh = None
+            try:
+                self._write_header(self.num_samples)
+            finally:
+                file, self._fh = self._fh, None
+                file.close()
 
     def __enter__(self) -> "Pc2StreamWriter":
         return self

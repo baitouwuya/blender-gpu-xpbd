@@ -277,6 +277,7 @@ struct PreparedClothTopology {
     std::vector<float> sim_pin;
     std::vector<float> inv_mass;
     std::vector<int> sim_tris;
+    std::vector<int> sc_edge_pairs;
 
     ColoredEdgeSet stretch_set;
     ColoredHingeSet bend_set;
@@ -464,6 +465,11 @@ inline bool prepare_cloth_topology(
         int b = out.render_to_sim[tri_indices[t * 3 + 1]];
         int c = out.render_to_sim[tri_indices[t * 3 + 2]];
         if (a == b || b == c || c == a) continue;
+        int gid = out.sim_garment_id[a];
+        if (out.sim_garment_id[b] != gid || out.sim_garment_id[c] != gid) {
+            out_err = "Triangle vertices must belong to the same garment";
+            return false;
+        }
 
         out.sim_tris.push_back(a);
         out.sim_tris.push_back(b);
@@ -492,7 +498,6 @@ inline bool prepare_cloth_topology(
         float cy = abz * acx - abx * acz;
         float cz = abx * acy - aby * acx;
         float area = 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
-        int gid = out.sim_garment_id[a];
         float density = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
         float m_third = (area * density) / 3.0f;
         mass[a] += m_third;
@@ -508,7 +513,7 @@ inline bool prepare_cloth_topology(
     }
     out.num_sim_tris = static_cast<int>(out.sim_tris.size() / 3);
 
-    // Use p99 triangle radius so a single outlier polygon does not bloat global spatial hash cells
+    // Rest geometry statistic; the collision hash measures its reach on live positions.
     if (!tri_radii.empty()) {
         size_t p99_idx = std::min(tri_radii.size() - 1, (tri_radii.size() * 99) / 100);
         std::nth_element(tri_radii.begin(), tri_radii.begin() + p99_idx, tri_radii.end());
@@ -721,6 +726,13 @@ inline bool prepare_cloth_topology(
             }
         }
     });
+    // A recognized split quad contributes its perimeter, independent of its split.
+    out.sc_edge_pairs.reserve(num_mesh_edges * 2);
+    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+        if (is_diag_edge[e_idx]) continue;
+        out.sc_edge_pairs.push_back(unique_edges[e_idx].u);
+        out.sc_edge_pairs.push_back(unique_edges[e_idx].v);
+    }
     for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
         if (!is_diag_edge[e_idx]) continue;
         const auto& ue = unique_edges[e_idx];

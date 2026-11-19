@@ -11,6 +11,7 @@ from bpy.props import PointerProperty
 
 from .core.binding import shutdown_native_runtime
 from .core.session import close_all_active_sessions
+from .fluid import LIQUID_CLASSES, GPUXPBD_LiquidSettings, cancel_active_liquid_bake
 from .geonodes import register_geonodes, unregister_geonodes
 from .i18n import register_translations, unregister_translations
 from .operators import (
@@ -61,12 +62,14 @@ CLASSES = (
     GPUXPBD_PT_vertex_maps,
     GPUXPBD_PT_collisions,
     GPUXPBD_PT_forces,
+    *LIQUID_CLASSES,
 )
 
 
 @persistent
 def _on_load_pre(_dummy) -> None:
-    """Releases active GPU cloth sessions before Blender unloads scene IDs on File -> Open / New."""
+    """Release active simulation sessions before opening or creating a .blend."""
+    cancel_active_liquid_bake()
     close_all_active_sessions()
 
 
@@ -77,6 +80,7 @@ def register() -> None:
     register_translations()
     bpy.types.Object.gpuxpbd = PointerProperty(type=GPUXPBD_ObjectSettings)
     bpy.types.Scene.gpuxpbd = PointerProperty(type=GPUXPBD_SceneSettings)
+    bpy.types.Scene.gpuxpbd_liquid = PointerProperty(type=GPUXPBD_LiquidSettings)
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
 
@@ -84,7 +88,10 @@ def register() -> None:
 def unregister() -> None:
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
+    cancel_active_liquid_bake()
     close_all_active_sessions()
+    if hasattr(bpy.types.Scene, "gpuxpbd_liquid"):
+        del bpy.types.Scene.gpuxpbd_liquid
     if hasattr(bpy.types.Scene, "gpuxpbd"):
         del bpy.types.Scene.gpuxpbd
     if hasattr(bpy.types.Object, "gpuxpbd"):

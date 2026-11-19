@@ -58,6 +58,83 @@ inline GpuXpbdGarmentConfig params_to_garment_config(const GpuXpbdParams& p, flo
     return gc;
 }
 
+struct SelfCollisionBounds {
+    static constexpr float intra_floor = 0.11f; // edge contacts cover crossings; avoid padding sharp folds into a wedge
+    static constexpr float inter_floor = 0.26f; // per participant
+    static constexpr float intra_cap = 0.78f;
+
+    static float intra_radius(float scaled_thickness, float avg_edge) {
+        return std::min(std::max(scaled_thickness, intra_floor * avg_edge), intra_cap * avg_edge);
+    }
+
+    bool any_intra;
+    bool any_inter;
+    float max_diameter;
+    float inv_base_cell;
+    float inter_edge_cap;
+};
+
+// Header: active levels, triangle count/flags, base reciprocal, alignment word.
+// Then bucket counts, bucket masks, and four placement words per triangle.
+inline size_t self_collision_hash_clear_words(int table_size, bool any_inter) {
+    return 4 + (any_inter ? 2 : 1) * static_cast<size_t>(table_size);
+}
+
+inline size_t self_collision_hash_bytes(int table_size, int num_tris) {
+    return (self_collision_hash_clear_words(table_size, true) + 4 * static_cast<size_t>(num_tris)) * sizeof(int);
+}
+
+// A triangle can write at most 2 cells per axis. The scan uses signed indices.
+inline constexpr int self_collision_max_tris = 0x7fffffff / 8;
+inline size_t self_collision_reference_bytes(int num_tris) {
+    return 8 * 4 * static_cast<size_t>(num_tris) * sizeof(uint32_t);
+}
+
+inline int self_collision_table_size(int num_tris) {
+    if (num_tris >= 65536) return choose_sh_table_size(num_tris);
+    int size = 1024; // minimum scan tile on CUDA
+    while (size < 4 * num_tris) size *= 2;
+    return size;
+}
+
+struct SelfCollisionHashPush {
+    uint32_t tri_count_flags; // high bits: any inter-garment pairs, inter-only pass
+    int table_size;
+    float inv_base_cell;
+    float inter_edge_cap;
+};
+
+inline SelfCollisionHashPush self_collision_hash_push(int num_tris, int table_size,
+                                                      SelfCollisionBounds bounds, bool inter_only) {
+    return {static_cast<uint32_t>(num_tris) | (bounds.any_inter ? 0x80000000u : 0u) |
+            (inter_only ? 0x40000000u : 0u), table_size, bounds.inv_base_cell, bounds.inter_edge_cap};
+}
+
+struct SelfCollisionSolvePush {
+    int num_items, inter_only, table_mask;
+    float intra_floor, max_diameter, inter_floor, intra_cap;
+};
+static_assert(sizeof(SelfCollisionHashPush) == 16 && sizeof(SelfCollisionSolvePush) == 28);
+
+// Component IDs, side flags, signed collider-host masks, and one vote per
+// cloth/collider component pair. Self-collision only reads the first array,
+// preserving its descriptor layout.
+inline size_t cloth_component_bytes(int num_verts, int num_components, int num_coll_components = 1) {
+    const size_t vote_words = static_cast<size_t>(std::max(1, num_coll_components));
+    return (static_cast<size_t>(num_verts) * 3 + static_cast<size_t>(num_components) * vote_words) * sizeof(int);
+}
+
+struct ClothSidePush { int num_verts, rc_slots, pass; float max_coll_margin; };
+static_assert(sizeof(ClothSidePush) == 16);
+
+inline constexpr int max_cloth_side_packed_coll_components = 0x3fffffff;
+
+inline int pack_cloth_side_pass(int num_coll_components, int pass_op) {
+    const uint32_t packed = (static_cast<uint32_t>(num_coll_components) << 2) |
+                            static_cast<uint32_t>(pass_op & 3);
+    return static_cast<int>(packed);
+}
+
 struct SolverCommon {
     int num_render_verts = 0;
     int num_sim_verts = 0;
@@ -95,6 +172,7 @@ struct SolverCommon {
     std::vector<float> host_last_compact_pins;
     std::vector<float> host_last_coll_verts;
     std::vector<float> garment_avg_edge;
+    std::vector<float> garment_max_thick_mult;
     std::vector<int> garment_ref_vert;
     std::vector<float> garment_rest_vol;
     std::vector<float> garment_vol_denom_ref;
@@ -108,10 +186,83 @@ struct SolverCommon {
     bool coll_stationary_ready = true;
     GpuXpbdParams params{};
 
+    int collider_component_count() const {
+        return std::max(1, num_coll_comps);
+    }
+
     int collider_rc_slots() const {
-        if (num_coll_comps <= 1 || num_sim_verts <= 0) return 1;
+        const int component_count = collider_component_count();
+        if (component_count <= 1 || num_sim_verts <= 0) return 1;
         int max_by_mem = std::max(1, 16777216 / std::max(1, num_sim_verts));
-        return std::clamp(num_coll_comps, 1, std::min(64, max_by_mem));
+        return std::clamp(component_count, 1, std::min(64, max_by_mem));
+    }
+
+    // Flat intra/inter radius columns, also the layout of the GPU vec2 array.
+    // Initialization uploads unit vertex maps; subsequent uploads use their live maxima.
+    std::vector<float> self_collision_padding(bool unit_thickness = false) const {
+        std::vector<float> padding(static_cast<size_t>(num_garments) * 2);
+        float inter_e0 = 0.0f, inter_e1 = 0.0f;
+        auto top_two_edges = [](float v, float& first, float& second) {
+            if (v >= first) { second = first; first = v; }
+            else if (v > second) { second = v; }
+        };
+        for (int g = 0; g < num_garments; ++g) {
+            if (garment_max_thick_mult[g] > 0.0f && host_garments[g].collide_other_garments) {
+                top_two_edges(std::max(1e-5f, host_garments[g].avg_edge_length), inter_e0, inter_e1);
+            }
+        }
+        const float inter_cap = inter_e1 > 0.0f ? inter_e1 : inter_e0;
+        for (int g = 0; g < num_garments; ++g) {
+            const auto& gc = host_garments[g];
+            const float tm = unit_thickness ? 1.0f : garment_max_thick_mult[g];
+            const float e = std::max(1e-5f, gc.avg_edge_length);
+            const float r = std::max(1e-4f, gc.cloth_thickness) * tm;
+            if (gc.enable_self_collision) {
+                padding[g * 2] = SelfCollisionBounds::intra_radius(r, e);
+            }
+            if (gc.collide_other_garments) {
+                padding[g * 2 + 1] = std::max(r, SelfCollisionBounds::inter_floor * std::min(e, inter_cap));
+            }
+        }
+        return padding;
+    }
+
+    SelfCollisionBounds self_collision_bounds() const {
+        float intra_d = 0.0f;
+        float inter_r0 = 0.0f, inter_r1 = 0.0f;
+        float inter_e0 = 0.0f, inter_e1 = 0.0f;
+        float intra_min_e = 0.0f, inter_min_e = 0.0f;
+        int inter_count = 0;
+        auto top_two = [](float v, float& first, float& second) {
+            if (v >= first) { second = first; first = v; }
+            else if (v > second) { second = v; }
+        };
+        for (int g = 0; g < num_garments; ++g) {
+            const auto& gc = host_garments[g];
+            const float tm = garment_max_thick_mult[g];
+            if (tm == 0.0f) continue; // no sim vertices in this garment
+            const float avg_e = std::max(1e-5f, gc.avg_edge_length);
+            const float base = std::max(1e-4f, gc.cloth_thickness);
+            if (gc.enable_self_collision) {
+                intra_min_e = intra_min_e > 0.0f ? std::min(intra_min_e, avg_e) : avg_e;
+                float r = SelfCollisionBounds::intra_radius(base * tm, avg_e);
+                intra_d = std::max(intra_d, 2.0f * r);
+            }
+            if (gc.collide_other_garments) {
+                inter_min_e = inter_min_e > 0.0f ? std::min(inter_min_e, avg_e) : avg_e;
+                ++inter_count;
+                top_two(base * tm, inter_r0, inter_r1);
+                top_two(avg_e, inter_e0, inter_e1);
+            }
+        }
+        // Radius interpolation is convex. Inter-garment pairs use distinct garments.
+        const float inter_d = inter_count >= 2
+            ? std::max(inter_r0 + inter_r1, 2.0f * SelfCollisionBounds::inter_floor * inter_e1)
+            : 0.0f;
+        float fine_e = intra_min_e;
+        if (inter_count >= 2) fine_e = fine_e > 0.0f ? std::min(fine_e, inter_min_e) : inter_min_e;
+        return {intra_d > 0.0f, inter_count >= 2, std::max(intra_d, inter_d),
+                fine_e > 0.0f ? 1.0f / (1.5f * fine_e) : 0.0f, inter_e1};
     }
 
     void rebuild_pin_tracking(const std::vector<float>& sim_pin, const float* cur_render_pos) {
@@ -148,6 +299,8 @@ struct SolverCommon {
     ) {
         host_sim_to_render_rep = topo.sim_to_render_rep;
         host_sim_garment_id = topo.sim_garment_id;
+        garment_max_thick_mult.assign(num_garments, 0.0f);
+        for (int g : host_sim_garment_id) garment_max_thick_mult[g] = 1.0f;
         host_base_inv_mass = topo.inv_mass;
         host_base_tether_dist = topo.tether_dist;
         rebuild_pin_tracking(topo.sim_pin, rest_render_pos);
@@ -332,7 +485,11 @@ struct SolverCommon {
         reduce_one(friction_mult, 0.0f, 10.0f, out_sim_fric);
 
         float max_tm = 1.0f;
-        for (float tm : out_sim_thick) {
+        garment_max_thick_mult.assign(num_garments, 0.0f);
+        for (int i = 0; i < V; ++i) {
+            float tm = out_sim_thick[i];
+            float& gmax = garment_max_thick_mult[host_sim_garment_id[i]];
+            gmax = std::max(gmax, tm);
             if (tm > max_tm) max_tm = tm;
         }
         max_thick_mult = max_tm;

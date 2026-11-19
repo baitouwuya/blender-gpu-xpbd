@@ -321,7 +321,9 @@ struct BodyDetectArgs {
     GPUXPBD_CPTR(float) thick_mult;
     GPUXPBD_CPTR(float) pos;
     GPUXPBD_CPTR(float) prev_pos;
+    GPUXPBD_CPTR(int) component_id;
     GPUXPBD_CPTR(int) cloth_side;
+    GPUXPBD_CPTR(int) component_votes;
     GPUXPBD_CPTR(float) rest_clearance;
     GPUXPBD_CPTR(int) coll_tris;
     GPUXPBD_CPTR(int) coll_raw_to_weld;
@@ -349,6 +351,7 @@ struct BodyDetectArgs {
     float dt;
     float cloth_avg_edge;
     float max_coll_margin;
+    int num_coll_comps;
 };
 
 struct VolAccumArgs {

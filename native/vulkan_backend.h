@@ -56,17 +56,18 @@ public:
     VkManagedBuffer bend_accum_xyz, bend_accum_cnt;
 
     // Self-Collision Buffers
-    VkManagedBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_mask, sh_block_sums, sh_sorted_ids;
-    VkManagedBuffer comp_id, sc_nbr_offsets, sc_nbr_ids;
+    VkManagedBuffer sh_counts, sh_starts, sh_write_heads, sh_garment_padding, sh_block_sums, sh_sorted_refs;
+    VkManagedBuffer comp_id, sc_edge_pairs, sc_nbr_offsets, sc_nbr_ids;
     VkManagedBuffer sc_accum_xyz, sc_accum_cnt, sc_normal, sc_pushed;
     int sh_table_size = GPUXPBD_SH_TABLE_SIZE;
+    int num_sc_edges = 0;
 
     // Collider & BVH Buffers
     VkManagedBuffer coll_prev, coll_curr, coll_pos_prev_sub, coll_pos, coll_vel;
     VkManagedBuffer coll_raw_to_weld, coll_tri_adj, coll_tri_open_mask, coll_tri_normals;
     VkManagedBuffer coll_weld_norm_accum, coll_weld_normals, coll_tris;
     VkManagedBuffer bvh_left, bvh_right, bvh_tri, tri_to_leaf, bvh_internal_nodes, bvh_min, bvh_max;
-    VkManagedBuffer cloth_side, rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
+    VkManagedBuffer rest_clearance, contact_active, contact_point, contact_normal, contact_vel, contact_pushed;
     VkManagedBuffer coll_tri_mat;
 
     // Command Pools, Reusable Frame CommandBuffer & Descriptor Pool
@@ -329,6 +330,18 @@ public:
         cmd_compute_barrier(cmd);
     }
 
+    void record_cloth_side(VkCommandBuffer cmd, const SolverCommon& c) {
+        ClothSidePush pc{c.num_sim_verts, c.num_cloth_components, pack_cloth_side_pass(c.collider_component_count(), 0), c.max_coll_tri_margin};
+        cmd_dispatch_1d(cmd, VKK_INIT_CLOTH_SIDE, ds_init_side, c.num_cloth_components, &pc);
+        cmd_compute_barrier(cmd);
+        pc.rc_slots = c.collider_rc_slots();
+        for (int pass_op = 1; pass_op <= 2; ++pass_op) {
+            pc.pass = pack_cloth_side_pass(c.collider_component_count(), pass_op);
+            cmd_dispatch_1d(cmd, VKK_INIT_CLOTH_SIDE, ds_init_side, c.num_sim_verts, &pc);
+            cmd_compute_barrier(cmd);
+        }
+    }
+
     void record_refresh_collider_and_cloth_side(VkCommandBuffer cmd, const SolverCommon& c) {
         g_vk.api.vkCmdFillBuffer(cmd, contact_active.handle, 0, contact_active.alloc_bytes, 0U);
         g_vk.api.vkCmdFillBuffer(cmd, contact_pushed.handle, 0, contact_pushed.alloc_bytes, 0U);
@@ -338,11 +351,11 @@ public:
             cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                         VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
             record_collider_refit_commands(cmd, c, 0.0f, 1.0f, 0.0f);
-            struct { int nv, rcs; float cae, mcm; } pc_side{c.num_sim_verts, c.collider_rc_slots(), c.cloth_avg_edge, c.max_coll_tri_margin};
-            cmd_dispatch_1d(cmd, VKK_INIT_CLOTH_SIDE, ds_init_side, c.num_sim_verts, &pc_side);
-            cmd_compute_barrier(cmd);
+            record_cloth_side(cmd, c);
         } else if (c.num_sim_verts > 0) {
-            g_vk.api.vkCmdFillBuffer(cmd, cloth_side.handle, 0, cloth_side.alloc_bytes, 1U);
+            VkDeviceSize vert_bytes = static_cast<VkDeviceSize>(c.num_sim_verts) * sizeof(int);
+            g_vk.api.vkCmdFillBuffer(cmd, comp_id.handle, vert_bytes, vert_bytes, 1U);
+            g_vk.api.vkCmdFillBuffer(cmd, comp_id.handle, 2 * vert_bytes, vert_bytes, 0U);
             g_vk.api.vkCmdFillBuffer(cmd, rest_clearance.handle, 0, rest_clearance.alloc_bytes, std::bit_cast<uint32_t>(1e6f));
             cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                         VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
@@ -360,9 +373,7 @@ public:
         bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
         g_vk.api.vkBeginCommandBuffer(util_cmd_buf, &bi);
-        struct { int nv, rcs; float cae, mcm; } pc_side{c.num_sim_verts, c.collider_rc_slots(), c.cloth_avg_edge, c.max_coll_tri_margin};
-        cmd_dispatch_1d(util_cmd_buf, VKK_INIT_CLOTH_SIDE, ds_init_side, c.num_sim_verts, &pc_side);
-        cmd_compute_barrier(util_cmd_buf);
+        record_cloth_side(util_cmd_buf, c);
         g_vk.api.vkEndCommandBuffer(util_cmd_buf);
         return submit_and_wait(util_cmd_buf);
     }
@@ -374,6 +385,14 @@ public:
         const float* coll_verts_init,
         const int* coll_tris_init
     ) override {
+        if (c.num_sim_tris > self_collision_max_tris) {
+            g_last_error = "Cloth triangle count exceeds the self-collision scan index capacity";
+            return false;
+        }
+        if (c.collider_component_count() > max_cloth_side_packed_coll_components) {
+            g_last_error = "Collider component count exceeds the cloth-side push-constant packing limit";
+            return false;
+        }
         if (!g_vk.ensure_ready(g_last_error)) return false;
 
         int V = c.num_sim_verts;
@@ -442,15 +461,17 @@ public:
         reg_buf(bend_accum_xyz, static_cast<size_t>(V) * 3 * sizeof(int));
         reg_buf(bend_accum_cnt, si1);
 
-        sh_table_size = choose_sh_table_size(c.num_sim_tris);
+        sh_table_size = self_collision_table_size(c.num_sim_tris);
         size_t sh_tbl_bytes = static_cast<size_t>(sh_table_size) * sizeof(int);
-        reg_buf(sh_counts, sh_tbl_bytes);
+        reg_buf(sh_counts, self_collision_hash_bytes(sh_table_size, c.num_sim_tris));
         reg_buf(sh_starts, sh_tbl_bytes);
         reg_buf(sh_write_heads, sh_tbl_bytes);
-        reg_buf(sh_garment_mask, sh_tbl_bytes);
+        reg_buf(sh_garment_padding, 2 * static_cast<size_t>(c.num_garments) * sizeof(float));
         reg_buf(sh_block_sums, 2048 * sizeof(int));
-        reg_buf(sh_sorted_ids, static_cast<size_t>(std::max(V, c.num_sim_tris)) * sizeof(int));
-        reg_buf(comp_id, si1);
+        reg_buf(sh_sorted_refs, self_collision_reference_bytes(c.num_sim_tris));
+        reg_buf(comp_id, cloth_component_bytes(V, c.num_cloth_components, c.collider_component_count()));
+        num_sc_edges = static_cast<int>(topo.sc_edge_pairs.size() / 2);
+        reg_buf(sc_edge_pairs, topo.sc_edge_pairs.size() * sizeof(int));
         reg_buf(sc_nbr_offsets, static_cast<size_t>(V + 1) * sizeof(int));
         reg_buf(sc_nbr_ids, topo.sc_nbr_ids.size() * sizeof(int));
         reg_buf(sc_accum_xyz, static_cast<size_t>(V) * 3 * sizeof(int));
@@ -488,7 +509,6 @@ public:
         reg_buf(bvh_min, n_v3_bytes);
         reg_buf(bvh_max, n_v3_bytes);
 
-        reg_buf(cloth_side, si1);
         reg_buf(rest_clearance, sf1 * static_cast<size_t>(c.collider_rc_slots()));
         reg_buf(contact_active, si1 * 2);
         reg_buf(contact_point, sv3 * 2);
@@ -553,7 +573,7 @@ public:
         off_vert_stretch_out = align_up(off_stretch_out + std::max<VkDeviceSize>(16, gi_bytes), 64);
         size_t eff_max_bytes = static_cast<size_t>(GPUXPBD_MAX_EFFECTORS) * sizeof(GpuXpbdForceEffector);
         off_cfg_in = align_up(off_vert_stretch_out + std::max<VkDeviceSize>(16, rf1), 64);
-        off_eff_in = align_up(off_cfg_in + std::max<VkDeviceSize>(16, cfg_bytes), 64);
+        off_eff_in = align_up(off_cfg_in + std::max<VkDeviceSize>(16, cfg_bytes + sh_garment_padding.logical_bytes), 64);
         io_stage_total = align_up(off_eff_in + std::max<VkDeviceSize>(16, eff_max_bytes), 64);
 
         VkBufferCreateInfo sbci{};
@@ -611,12 +631,14 @@ public:
         std::vector<float> ones_v(V, 1.0f);
         std::vector<float> ones_se(ne, 1.0f);
         std::vector<float> ones_sw(ns, 1.0f);
+        const auto sh_padding = c.self_collision_padding(true);
 
         std::vector<UploadItem> uploads = {
             {&render_to_sim, c.host_render_to_sim.data(), static_cast<size_t>(c.num_render_verts) * sizeof(int)},
             {&sim_to_render_rep, topo.sim_to_render_rep.data(), si1},
             {&garment_id, topo.sim_garment_id.data(), si1},
             {&garment_configs, c.host_garments.data(), c.host_garments.size() * sizeof(GpuXpbdGarmentConfig)},
+            {&sh_garment_padding, sh_padding.data(), sh_padding.size() * sizeof(float)},
             {&pos, topo.sim_pos.data(), sv3},
             {&prev_pos, topo.sim_pos.data(), sv3},
             {&rest_pos, topo.sim_pos.data(), sv3},
@@ -641,6 +663,7 @@ public:
             {&bend_rest_info, c.bend_set.rest_info.data(), nb * 2 * sizeof(float)},
             {&bend_comp_mult, c.bend_set.base_comp_mult.data(), nb * sizeof(float)},
             {&comp_id, topo.comp_id.data(), si1},
+            {&sc_edge_pairs, topo.sc_edge_pairs.data(), topo.sc_edge_pairs.size() * sizeof(int)},
             {&sc_nbr_offsets, topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int)},
             {&sc_nbr_ids, topo.sc_nbr_ids.data(), topo.sc_nbr_ids.size() * sizeof(int)},
             {&garment_ref_vert, c.garment_ref_vert.data(), gi_bytes},
@@ -705,12 +728,12 @@ public:
             {&ds_init_side, VKK_INIT_CLOTH_SIDE, {
                 &pos, &coll_tris, &coll_raw_to_weld, &coll_tri_adj, &coll_tri_open_mask,
                 &coll_pos, &coll_tri_normals, &coll_weld_normals, &bvh_min, &bvh_max,
-                &bvh_left, &bvh_right, &bvh_tri, &cloth_side, &rest_clearance,
+                &bvh_left, &bvh_right, &bvh_tri, &comp_id, &rest_clearance,
                 &garment_id, &garment_configs, &thick_mult, &coll_tri_mat
             }},
             {&ds_detect_contacts, VKK_DETECT_CONTACTS, {
                 &garment_id, &garment_configs, &inv_mass_eff, &thick_mult, &pos, &prev_pos,
-                &cloth_side, &rest_clearance, &coll_tris, &coll_raw_to_weld, &coll_tri_adj,
+                &comp_id, &rest_clearance, &coll_tris, &coll_raw_to_weld, &coll_tri_adj,
                 &coll_tri_open_mask, &coll_pos_prev_sub, &coll_pos, &coll_vel, &coll_tri_normals,
                 &coll_weld_normals, &bvh_min, &bvh_max, &bvh_left, &bvh_right, &bvh_tri,
                 &contact_active, &contact_point, &contact_normal, &contact_vel, &contact_pushed, &coll_tri_mat
@@ -733,20 +756,20 @@ public:
                 &garment_id, &garment_configs, &inv_mass, &inv_mass_eff, &stretch_vert_mult,
                 &pin_weight, &pin_prev, &pin_curr, &tether_anchor, &tether_dist, &pin_lambdas, &pos
             }},
-            {&ds_sh_count, VKK_SH_COUNT, {&sim_tris, &garment_id, &pos, &sh_counts, &sh_garment_mask}},
+            {&ds_sh_count, VKK_SH_COUNT, {&sim_tris, &garment_id, &pos, &sh_counts, &sh_garment_padding}},
             {&ds_sh_scan_blocks, VKK_SH_SCAN_BLOCKS, {&sh_counts, &sh_starts, &sh_block_sums}},
             {&ds_sh_scan_top, VKK_SH_SCAN_TOP, {&sh_block_sums}},
             {&ds_sh_scan_add, VKK_SH_SCAN_ADD, {&sh_block_sums, &sh_starts, &sh_write_heads}},
-            {&ds_sh_scatter, VKK_SH_SCATTER, {&sim_tris, &pos, &sh_write_heads, &sh_sorted_ids}},
+            {&ds_sh_scatter, VKK_SH_SCATTER, {&sim_tris, &sh_counts, &sh_write_heads, &sh_sorted_refs}},
             {&ds_sh_solve_sc, VKK_SH_SOLVE_SC, {
-                &garment_id, &comp_id, &garment_configs, &stretch_pairs, &sim_tris, &pos, &prev_pos,
+                &garment_id, &comp_id, &garment_configs, &sc_edge_pairs, &sim_tris, &pos, &prev_pos,
                 &sc_nbr_offsets, &sc_nbr_ids, &inv_mass_eff, &thick_mult, &fric_mult,
-                &sh_starts, &sh_counts, &sh_garment_mask, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
+                &sh_starts, &sh_counts, &sh_counts, &sh_sorted_refs, &sc_accum_xyz, &sc_accum_cnt
             }},
             {&ds_sh_solve_ee, VKK_SH_SOLVE_EE, {
-                &garment_id, &comp_id, &garment_configs, &stretch_pairs, &sim_tris, &pos, &prev_pos,
+                &garment_id, &comp_id, &garment_configs, &sc_edge_pairs, &sim_tris, &pos, &prev_pos,
                 &sc_nbr_offsets, &sc_nbr_ids, &inv_mass_eff, &thick_mult, &fric_mult,
-                &sh_starts, &sh_counts, &sh_garment_mask, &sh_sorted_ids, &sc_accum_xyz, &sc_accum_cnt
+                &sh_starts, &sh_counts, &sh_counts, &sh_sorted_refs, &sc_accum_xyz, &sc_accum_cnt
             }},
             {&ds_sh_apply_sc, VKK_SH_APPLY_SC, {&sc_accum_xyz, &sc_accum_cnt, &pos, &sc_normal, &sc_pushed}},
             {&ds_solve_contacts, VKK_SOLVE_CONTACTS, {
@@ -827,14 +850,17 @@ public:
 
     bool upload_garment_configs(const SolverCommon& c, bool clear_contacts) override {
         size_t cfg_bytes = c.host_garments.size() * sizeof(GpuXpbdGarmentConfig);
+        const auto sh_padding = c.self_collision_padding();
+        const size_t pad_bytes = sh_padding.size() * sizeof(float);
         if (!has_stepped) {
             cloth_side_dirty = true;
         }
         invalidate_schedule();
 
         // Fast zero-allocation path via persistent mapped io_stage_buf
-        if (io_stage_mapped && cfg_bytes > 0 && off_cfg_in + cfg_bytes <= io_stage_total) {
+        if (io_stage_mapped && cfg_bytes > 0 && off_cfg_in + cfg_bytes + pad_bytes <= off_eff_in) {
             std::memcpy(io_stage_mapped + off_cfg_in, c.host_garments.data(), cfg_bytes);
+            std::memcpy(io_stage_mapped + off_cfg_in + cfg_bytes, sh_padding.data(), pad_bytes);
             g_vk.api.vkResetCommandBuffer(util_cmd_buf, 0);
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -848,6 +874,8 @@ public:
             }
             VkBufferCopy region{off_cfg_in, 0, static_cast<VkDeviceSize>(cfg_bytes)};
             g_vk.api.vkCmdCopyBuffer(util_cmd_buf, io_stage_buf, garment_configs.handle, 1, &region);
+            VkBufferCopy pad_region{off_cfg_in + cfg_bytes, 0, static_cast<VkDeviceSize>(pad_bytes)};
+            g_vk.api.vkCmdCopyBuffer(util_cmd_buf, io_stage_buf, sh_garment_padding.handle, 1, &pad_region);
             cmd_barrier(
                 util_cmd_buf,
                 VK_PIPELINE_STAGE_TRANSFER_BIT_V,
@@ -860,7 +888,8 @@ public:
         }
 
         std::vector<UploadItem> ups = {
-            {&garment_configs, c.host_garments.data(), cfg_bytes}
+            {&garment_configs, c.host_garments.data(), cfg_bytes},
+            {&sh_garment_padding, sh_padding.data(), pad_bytes}
         };
         std::vector<VkManagedBuffer*> zs;
         if (clear_contacts) {
@@ -878,10 +907,12 @@ public:
         const std::vector<float>& sim_fric
     ) override {
         size_t vf = static_cast<size_t>(c.num_sim_verts) * sizeof(float);
+        const auto sh_padding = c.self_collision_padding();
         std::vector<UploadItem> ups = {
             {&stretch_vert_mult, sim_stretch.data(), vf},
             {&thick_mult, sim_thick.data(), vf},
             {&fric_mult, sim_fric.data(), vf},
+            {&sh_garment_padding, sh_padding.data(), sh_padding.size() * sizeof(float)},
         };
         if (!stretch_edge_mult.empty()) {
             ups.push_back({&stretch_comp_mult, stretch_edge_mult.data(), stretch_edge_mult.size() * sizeof(float)});
@@ -1208,25 +1239,21 @@ public:
         float inv_dt2 = 1.0f / (sub_dt * sub_dt + 1e-16f);
         float inv_frame_dt = 1.0f / frame_dt;
 
-        bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false, any_intra_sc = false;
-        int inter_sc_garments = 0;
-        float max_base_thick = 0.0f, max_margin_ref = 1e-4f;
+        bool any_aero = false, any_vol_constraint = false, any_body_cfg = false, any_ground = false;
+        float max_margin_ref = 1e-4f;
 
         for (const auto& gc : c.host_garments) {
             if (gc.enable_wind || (gc.enable_pressure && std::abs(gc.pressure) > 1e-6f)) any_aero = true;
             if (gc.enable_pressure && std::abs(gc.rest_volume) > 1e-7f && gc.volume_compliance >= 0.0f) any_vol_constraint = true;
             if (gc.enable_body_collision) any_body_cfg = true;
             if (gc.enable_ground) any_ground = true;
-            if (gc.enable_self_collision && gc.cloth_thickness > 1e-6f) any_intra_sc = true;
-            if (gc.collide_other_garments && gc.cloth_thickness > 1e-6f) inter_sc_garments += 1;
-            max_base_thick = std::max(max_base_thick, std::max(0.0f, gc.cloth_thickness));
             float mref = std::max(std::max(0.0f, gc.collision_margin), c.max_coll_tri_margin) +
                          std::max(0.0f, gc.cloth_thickness) * std::max(1.0f, c.max_thick_mult);
             max_margin_ref = std::max(max_margin_ref, mref);
         }
         int num_eff = std::min<int>(GPUXPBD_MAX_EFFECTORS, static_cast<int>(c.host_effectors.size()));
 
-        bool any_inter_sc = (c.num_garments > 1 && inter_sc_garments >= 2);
+        const SelfCollisionBounds bounds = c.self_collision_bounds();
         bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
         int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
 
@@ -1234,19 +1261,11 @@ public:
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
 
         int sc_interval = std::max(1, p.self_collision_interval);
-        float sc_base_thick = any_inter_sc ? max_base_thick : std::min(max_base_thick, 0.78f * avg_e);
-        float base_diam = std::max(avg_e * 0.12f, 2.0f * sc_base_thick);
-        float inter_min_diam = any_inter_sc ? std::max(base_diam, 0.52f * avg_e) : base_diam;
-        float max_eff_diam = inter_min_diam * std::max(1.0f, c.max_thick_mult);
-        float max_tri_reach = c.cloth_max_tri_radius * 1.55f + max_eff_diam;
-        float cell_size = std::max(max_eff_diam * 2.0f, std::min(avg_e * 4.0f, max_tri_reach));
-        float inv_cell = 1.0f / std::max(1e-6f, cell_size);
-        float query_reach = std::min(cell_size * 0.999f, max_tri_reach);
         int sh_table_mask = sh_table_size - 1;
         int sh_num_blocks = sh_table_size / 512;
         int num_stretch_edges = c.stretch_set.total_count();
 
-        auto record_sc_pass = [&](bool rebuild_hash, int inter_only, bool include_ee) {
+        auto record_sc_pass = [&](int inter_only, bool include_ee) {
             cmd_barrier(
                 sim_cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
@@ -1254,15 +1273,15 @@ public:
                 VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V,
                 VK_ACCESS_TRANSFER_WRITE_BIT_V
             );
-            if (rebuild_hash) {
-                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sh_counts.handle, 0, sh_counts.alloc_bytes, 0U);
-                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sh_garment_mask.handle, 0, sh_garment_mask.alloc_bytes, 0U);
+            {
+                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sh_counts.handle, 0,
+                    self_collision_hash_clear_words(sh_table_size, bounds.any_inter) * sizeof(uint32_t), 0U);
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_xyz.handle, 0, sc_accum_xyz.alloc_bytes, 0U);
                 g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_cnt.handle, 0, sc_accum_cnt.alloc_bytes, 0U);
                 cmd_barrier(sim_cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
                             VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
 
-                struct { int nt, mask; float ic; } pc_sh{nt, sh_table_mask, inv_cell};
+                SelfCollisionHashPush pc_sh = self_collision_hash_push(nt, sh_table_size, bounds, inter_only != 0);
                 cmd_dispatch_1d(sim_cmd_buf, VKK_SH_COUNT, ds_sh_count, nt, &pc_sh);
                 cmd_compute_barrier(sim_cmd_buf);
 
@@ -1277,27 +1296,20 @@ public:
 
                 cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SCATTER, ds_sh_scatter, nt, &pc_sh);
                 cmd_compute_barrier(sim_cmd_buf);
-            } else {
-                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_xyz.handle, 0, sc_accum_xyz.alloc_bytes, 0U);
-                g_vk.api.vkCmdFillBuffer(sim_cmd_buf, sc_accum_cnt.handle, 0, sc_accum_cnt.alloc_bytes, 0U);
-                cmd_barrier(sim_cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT_V, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT_V,
-                            VK_ACCESS_TRANSFER_WRITE_BIT_V, VK_ACCESS_SHADER_READ_BIT_V | VK_ACCESS_SHADER_WRITE_BIT_V);
             }
 
-            struct {
-                int n_items, inter, mask;
-                float min_d, max_d, ic, reach;
-            } pc_sc{nv, inter_only, sh_table_mask, inter_min_diam, max_eff_diam, inv_cell, query_reach};
+            SelfCollisionSolvePush pc_sc{nv, inter_only, sh_table_mask, SelfCollisionBounds::intra_floor,
+                bounds.max_diameter, SelfCollisionBounds::inter_floor, SelfCollisionBounds::intra_cap};
             cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_SC, ds_sh_solve_sc, nv, &pc_sc);
 
-            if (include_ee && any_inter_sc && num_stretch_edges > 0) {
+            if (include_ee && (inter_only ? bounds.any_inter : bounds.any_intra || bounds.any_inter) && num_sc_edges > 0) {
                 cmd_compute_barrier(sim_cmd_buf);
-                pc_sc.n_items = num_stretch_edges;
-                cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_EE, ds_sh_solve_ee, num_stretch_edges, &pc_sc);
+                pc_sc.num_items = num_sc_edges;
+                cmd_dispatch_1d(sim_cmd_buf, VKK_SH_SOLVE_EE, ds_sh_solve_ee, num_sc_edges, &pc_sc);
             }
             cmd_compute_barrier(sim_cmd_buf);
 
-            struct { int nv; float md; } pc_app{nv, max_eff_diam};
+            struct { int nv, pad; } pc_app{nv, 0};
             cmd_dispatch_1d(sim_cmd_buf, VKK_SH_APPLY_SC, ds_sh_apply_sc, nv, &pc_app);
             cmd_compute_barrier(sim_cmd_buf);
         };
@@ -1322,14 +1334,16 @@ public:
             }
 
             if (has_coll || any_ground) {
-                struct { int nv, hc, rcs; float dt, cae, mcm; } pc_det{nv, hc, c.collider_rc_slots(), sub_dt, avg_e, c.max_coll_tri_margin};
+                struct { int nv, hc, rcs; float dt, cae, mcm; int ncc; } pc_det{
+                    nv, hc, c.collider_rc_slots(), sub_dt, avg_e, c.max_coll_tri_margin, c.collider_component_count()
+                };
                 cmd_dispatch_1d(sim_cmd_buf, VKK_DETECT_CONTACTS, ds_detect_contacts, nv, &pc_det);
                 cmd_compute_barrier(sim_cmd_buf);
             }
 
-            bool do_sc = ((any_intra_sc || any_inter_sc) && nt > 0 && (step % sc_interval == 0));
+            bool do_sc = ((bounds.any_intra || bounds.any_inter) && nt > 0 && (step % sc_interval == 0));
             if (do_sc) {
-                record_sc_pass(true, 0, false);
+                record_sc_pass(0, bounds.any_intra);
             }
 
             struct { int nv; float dt, mpi; } pc_cp{nv, sub_dt, max_push_iter};
@@ -1356,10 +1370,10 @@ public:
                 }
             }
 
-            if (do_sc && any_inter_sc) {
-                record_sc_pass(true, 1, true);
+            if (do_sc && bounds.any_inter) {
+                record_sc_pass(1, true);
                 record_distance_group(sim_cmd_buf, c, c.stretch_set, ds_stretch_gs, ds_stretch_jacobi, 0, 2, inv_dt2);
-                record_sc_pass(false, 1, true);
+                record_sc_pass(1, true);
                 if (has_coll || any_ground) {
                     cmd_dispatch_1d(sim_cmd_buf, VKK_SOLVE_CONTACTS, ds_solve_contacts, nv, &pc_cp);
                     cmd_compute_barrier(sim_cmd_buf);

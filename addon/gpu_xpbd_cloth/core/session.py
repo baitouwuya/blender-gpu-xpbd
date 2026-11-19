@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.3).
+Unified GPU Cloth & Multi-Garment Simulation Session (Blender 5.3+ v0.2.4).
 Shared by both Timeline Cache Baking (synchronous & modal) and Real-Time Live Drape:
   - Canonical order-independent multi-garment discovery & per-garment GPU material configs
   - Native C++ per-garment UV-seam welding (eliminates duplicate Python KDTree welding)
