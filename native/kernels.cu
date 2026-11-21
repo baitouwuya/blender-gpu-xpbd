@@ -4,6 +4,15 @@
 
 #include "shared_types.h"
 
+__device__ __forceinline__ bool is_strand_garment(const GpuXpbdGarmentConfig& gp) {
+    return __float_as_uint(gp.rest_volume) == 0xb3800000u;
+}
+
+// Kinematically attached grooms can have intentional contacts in their rest shape.
+__device__ __forceinline__ bool use_strand_rest_contacts(const GpuXpbdGarmentConfig& gp) {
+    return is_strand_garment(gp) && gp.hard_pin_mode != 0;
+}
+
 struct Vec3 {
     float x, y, z;
 };
@@ -346,6 +355,34 @@ extern "C" __global__ void compute_aerodynamics_kernel(AeroKernelArgs a) {
 
     Vec3 p0 = load_v3(a.pos, i0);
     Vec3 p1 = load_v3(a.pos, i1);
+    int* ext_fp = reinterpret_cast<int*>(a.ext_force);
+    auto add_fp = [&](int vid, Vec3 fv) {
+        int o = vid * 3;
+        atomicAdd(&ext_fp[o + 0], __float2int_rn(fv.x * GPUXPBD_FP_SCALE));
+        atomicAdd(&ext_fp[o + 1], __float2int_rn(fv.y * GPUXPBD_FP_SCALE));
+        atomicAdd(&ext_fp[o + 2], __float2int_rn(fv.z * GPUXPBD_FP_SCALE));
+    };
+    if (i1 == i2) {
+        if (!do_wind) return;
+        Vec3 e = v3_sub(p1, p0);
+        float len = v3_len(e);
+        if (len < 1e-8f) return;
+        Vec3 tangent = v3_mul(e, 1.0f / len);
+        Vec3 wind = make_v3(gp.wind_vel[0], gp.wind_vel[1], gp.wind_vel[2]);
+        Vec3 midpoint_vel = v3_mul(v3_add(load_v3(a.vel, i0), load_v3(a.vel, i1)), 0.5f);
+        Vec3 rel = v3_sub(wind, midpoint_vel);
+        Vec3 along = v3_mul(tangent, v3_dot(rel, tangent));
+        Vec3 across = v3_sub(rel, along);
+        float area = fmaxf(2.0f * fmaxf(1e-4f, gp.cloth_thickness), 0.002f) * len;
+        Vec3 half = v3_mul(v3_add(v3_mul(across, gp.air_drag * v3_len(across)),
+                                  v3_mul(along, gp.air_lift * v3_len(rel))), 0.5f * area);
+        // A guide point has at most two incident capsules. Reserve half the signed fixed-point range for each.
+        Vec3 limit = make_v3(1023.0f, 1023.0f, 1023.0f);
+        half = v3_min(v3_max(half, v3_mul(limit, -1.0f)), limit);
+        add_fp(i0, half);
+        add_fp(i1, half);
+        return;
+    }
     Vec3 p2 = load_v3(a.pos, i2);
 
     Vec3 cross_e = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0));
@@ -371,13 +408,6 @@ extern "C" __global__ void compute_aerodynamics_kernel(AeroKernelArgs a) {
     }
 
     Vec3 f_third = v3_mul(f_tot, 1.0f / 3.0f);
-    int* ext_fp = reinterpret_cast<int*>(a.ext_force);
-    auto add_fp = [&](int vid, Vec3 fv) {
-        int o = vid * 3;
-        atomicAdd(&ext_fp[o + 0], __float2int_rn(fv.x * GPUXPBD_FP_SCALE));
-        atomicAdd(&ext_fp[o + 1], __float2int_rn(fv.y * GPUXPBD_FP_SCALE));
-        atomicAdd(&ext_fp[o + 2], __float2int_rn(fv.z * GPUXPBD_FP_SCALE));
-    };
     add_fp(i0, f_third);
     add_fp(i1, f_third);
     add_fp(i2, f_third);
@@ -461,11 +491,17 @@ extern "C" __global__ void solve_distance_color_gs_kernel(DistanceSolveArgs a) {
     Vec3 p0 = load_v3(a.pos, i0);
     Vec3 p1 = load_v3(a.pos, i1);
     Vec3 diff = v3_sub(p0, p1);
+    const float raw_l0 = a.rest_lengths[cid];
+    const GpuXpbdGarmentConfig gp = a.garments[a.garment_id[i0]];
+    if (raw_l0 == 0.0f && a.constraint_kind != 1 && is_strand_garment(gp)) {
+        Vec3 corr = v3_mul(diff, 1.0f / w_sum);
+        if (w0 > 0.0f) store_v3(a.pos, i0, v3_sub(p0, v3_mul(corr, w0)));
+        if (w1 > 0.0f) store_v3(a.pos, i1, v3_add(p1, v3_mul(corr, w1)));
+        return;
+    }
     float len = v3_len(diff);
     if (len < 1e-8f) return;
 
-    int gid = a.garment_id[i0];
-    const GpuXpbdGarmentConfig gp = a.garments[gid];
     bool is_sew = (a.constraint_kind == 1);
     float base_comp = is_sew ? gp.sew_compliance : gp.stretch_compliance;
     float rest_scale = is_sew
@@ -473,7 +509,6 @@ extern "C" __global__ void solve_distance_color_gs_kernel(DistanceSolveArgs a) {
         : gp.shrink_factor;
     float omega = (a.constraint_kind == 0) ? gp.sor_omega : 1.0f;
 
-    float raw_l0 = a.rest_lengths[cid];
     bool is_diag_unilateral = (raw_l0 < 0.0f);
     float l0 = fabsf(raw_l0) * rest_scale;
     float C = len - l0;
@@ -525,18 +560,29 @@ extern "C" __global__ void solve_distance_overflow_jacobi_kernel(DistanceSolveAr
     Vec3 p0 = load_v3(a.pos, i0);
     Vec3 p1 = load_v3(a.pos, i1);
     Vec3 diff = v3_sub(p0, p1);
+    const float raw_l0 = a.rest_lengths[cid];
+    const GpuXpbdGarmentConfig gp = a.garments[a.garment_id[i0]];
+    if (raw_l0 == 0.0f && a.constraint_kind != 1 && is_strand_garment(gp)) {
+        Vec3 corr = v3_mul(diff, 1.0f / w_sum);
+        if (w0 > 0.0f) {
+            atomic_add_v3(a.jacobi_delta, i0, v3_mul(corr, -w0));
+            atomicAdd(&a.jacobi_counts[i0], 1);
+        }
+        if (w1 > 0.0f) {
+            atomic_add_v3(a.jacobi_delta, i1, v3_mul(corr, w1));
+            atomicAdd(&a.jacobi_counts[i1], 1);
+        }
+        return;
+    }
     float len = v3_len(diff);
     if (len < 1e-8f) return;
 
-    int gid = a.garment_id[i0];
-    const GpuXpbdGarmentConfig gp = a.garments[gid];
     bool is_sew = (a.constraint_kind == 1);
     float base_comp = is_sew ? gp.sew_compliance : gp.stretch_compliance;
     float rest_scale = is_sew
         ? ((a.sew_scale_override >= 0.0f) ? a.sew_scale_override : gp.sew_rest_scale)
         : gp.shrink_factor;
 
-    float raw_l0 = a.rest_lengths[cid];
     bool is_diag_unilateral = (raw_l0 < 0.0f);
     float C = len - fabsf(raw_l0) * rest_scale;
     if (a.constraint_kind == 2 && C <= 0.0f) return;
@@ -581,13 +627,13 @@ extern "C" __global__ void solve_distance_overflow_jacobi_kernel(DistanceSolveAr
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ bool eval_dihedral_hinge(
     Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3,
-    float theta0, float h_hinge,
+    float theta0, float h_hinge, bool strand,
     float* out_C,
     Vec3* out_g0, Vec3* out_g1, Vec3* out_g2, Vec3* out_g3
 ) {
     Vec3 e = v3_sub(p1, p0);
     float elen2 = v3_len_sq(e);
-    if (elen2 < 1e-14f) return false;
+    if (elen2 < (strand ? 1e-16f : 1e-14f)) return false;
     float inv_elen = rsqrtf(elen2);
     float elen = elen2 * inv_elen;
     Vec3 ehat = v3_mul(e, inv_elen);
@@ -600,7 +646,8 @@ __device__ __forceinline__ bool eval_dihedral_hinge(
     float a1 = v3_len(raw_n1);
     float a2 = v3_len(raw_n2);
     float min_area = 0.05f * elen * h_hinge;
-    if (a1 < min_area || a2 < min_area || a1 < 1e-12f || a2 < 1e-12f) return false;
+    float area_floor = strand ? 1e-18f : 1e-12f;
+    if (a1 < min_area || a2 < min_area || a1 < area_floor || a2 < area_floor) return false;
 
     Vec3 n1 = v3_mul(raw_n1, 1.0f / a1);
     Vec3 n2 = v3_mul(raw_n2, 1.0f / a2);
@@ -611,22 +658,25 @@ __device__ __forceinline__ bool eval_dihedral_hinge(
 
     float dtheta = theta - theta0;
     if (dtheta > 3.14159265f) dtheta -= 6.28318530f;
-    else if (dtheta < -3.14159265f) dtheta += 6.28318530f;
+    else if (dtheta < -3.14159265f || (strand && dtheta == -3.14159265f)) dtheta += 6.28318530f;
 
     // Continuous S1 taper near +-pi + compressed cross-diagonal taper prevents flip chatter on >130-deg folds
     float abs_dt = fabsf(dtheta);
     float elen_taper = fminf(1.0f, fmaxf(0.0f, (elen - 0.35f * h_hinge) / fmaxf(1e-6f, 0.45f * h_hinge)));
-    float taper = fminf(1.0f, fmaxf(0.0f, (3.10f - abs_dt) * 2.0f)) * elen_taper;
+    float taper = strand ? 1.0f : fminf(1.0f, fmaxf(0.0f, (3.10f - abs_dt) * 2.0f)) * elen_taper;
     if (taper <= 1e-5f) return false;
 
     *out_C = h_hinge * dtheta * taper;
 
     float inv_elen2 = inv_elen * inv_elen;
-    float s2 = fminf(2.0f, fmaxf(-1.0f, v3_dot(d2, e) * inv_elen2));
-    float s3 = fminf(2.0f, fmaxf(-1.0f, v3_dot(d3, e) * inv_elen2));
-
-    float k2 = fminf(3.0f, (h_hinge * elen) / a1);
-    float k3 = fminf(3.0f, (h_hinge * elen) / a2);
+    float s2 = v3_dot(d2, e) * inv_elen2, s3 = v3_dot(d3, e) * inv_elen2;
+    float k2 = (h_hinge * elen) / a1, k3 = (h_hinge * elen) / a2;
+    if (!strand) {
+        s2 = fminf(2.0f, fmaxf(-1.0f, s2));
+        s3 = fminf(2.0f, fmaxf(-1.0f, s3));
+        k2 = fminf(3.0f, k2);
+        k3 = fminf(3.0f, k3);
+    }
 
     Vec3 g2 = v3_mul(n1, -k2);
     Vec3 g3 = v3_mul(n2, -k3);
@@ -640,8 +690,20 @@ __device__ __forceinline__ bool eval_dihedral_hinge(
     return true;
 }
 
-extern "C" __global__ void solve_dihedral_bend_gs_kernel(DihedralBendArgs a) {
-    int k = blockIdx.x * blockDim.x + threadIdx.x;
+// Rotation-minimizing transport; a collapsed or reversed axis is ambiguous.
+__device__ __forceinline__ bool transport_shortest_arc(Vec3 before, Vec3 after, Vec3& q) {
+    float a2 = v3_len_sq(before), b2 = v3_len_sq(after);
+    if (fminf(a2, b2) <= 1e-16f) return false;
+    Vec3 a = v3_mul(before, rsqrtf(a2)), b = v3_mul(after, rsqrtf(b2));
+    float c = v3_dot(a, b);
+    if (c < -0.999f) return false;
+    Vec3 axis = v3_cross(a, b), first = v3_cross(axis, q);
+    q = v3_add(q, v3_add(first, v3_mul(v3_cross(axis, first), 1.0f / (1.0f + c))));
+    return true;
+}
+
+template <bool Jacobi>
+__device__ __forceinline__ void solve_bend(DihedralBendArgs a, int k) {
     if (k >= a.count) return;
 
     int cid = a.offset + k;
@@ -649,120 +711,136 @@ extern "C" __global__ void solve_dihedral_bend_gs_kernel(DihedralBendArgs a) {
     int i1 = a.quads[cid * 4 + 1];
     int i2 = a.quads[cid * 4 + 2];
     int i3 = a.quads[cid * 4 + 3];
+    bool rod = i2 == i3;
+    const GpuXpbdGarmentConfig gp = a.garments[a.garment_id[i0]];
+    bool strand = is_strand_garment(gp);
 
     float w0 = a.inv_mass_eff[i0];
     float w1 = a.inv_mass_eff[i1];
     float w2 = a.inv_mass_eff[i2];
-    float w3 = a.inv_mass_eff[i3];
+    float w3 = rod ? 0.0f : a.inv_mass_eff[i3];
     if (w0 + w1 + w2 + w3 <= 0.0f) return;
 
     Vec3 p0 = load_v3(a.pos, i0);
     Vec3 p1 = load_v3(a.pos, i1);
     Vec3 p2 = load_v3(a.pos, i2);
-    Vec3 p3 = load_v3(a.pos, i3);
-
-    float theta0 = a.rest_info[cid * 2 + 0];
-    float h_hinge = a.rest_info[cid * 2 + 1];
-
-    float C;
+    float r0 = a.rest_info[cid * 2 + 0], r1 = a.rest_info[cid * 2 + 1];
+    float gamma = fmaxf(0.0f, gp.constraint_damping);
+    float C, damp_c = 0.0f;
     Vec3 g0, g1, g2, g3;
-    if (!eval_dihedral_hinge(p0, p1, p2, p3, theta0, h_hinge, &C, &g0, &g1, &g2, &g3)) return;
-
+    Vec3 transverse = make_v3(0.0f, 0.0f, 0.0f);
+    if (rod) {
+        Vec3 chord = v3_sub(p1, p0);
+        Vec3 q = v3_sub(v3_sub(p2, p0), v3_mul(chord, r0));
+        float qlen = v3_len(q);
+        if (gamma == 0.0f && r1 == 0.0f && qlen <= 1e-8f) {
+            a.lambdas[cid] = 0.0f;
+            return;
+        }
+        Vec3 q_prev = q;
+        bool transported = false;
+        float prev_len = qlen;
+        if (gamma > 0.0f || qlen <= 1e-8f) {
+            Vec3 pp0 = load_v3(a.prev_pos, i0);
+            Vec3 chord_prev = v3_sub(load_v3(a.prev_pos, i1), pp0);
+            q_prev = v3_sub(v3_sub(load_v3(a.prev_pos, i2), pp0),
+                            v3_mul(chord_prev, r0));
+            prev_len = v3_len(q_prev);
+            if (a.is_first_iter || qlen <= 1e-8f) {
+                transported = transport_shortest_arc(chord_prev, chord, q_prev);
+            }
+        }
+        Vec3 n;
+        if (qlen > 1e-8f) {
+            n = v3_mul(q, 1.0f / qlen);
+        } else {
+            // Pick a transverse subgradient from the previous bend at exact straightening.
+            float chord2 = v3_len_sq(chord);
+            Vec3 past = chord2 > 1e-16f
+                ? v3_sub(q_prev, v3_mul(chord, v3_dot(q_prev, chord) / chord2)) : q_prev;
+            float past2 = v3_len_sq(past);
+            if (past2 <= 1e-16f) {
+                a.lambdas[cid] = 0.0f;
+                return;
+            }
+            n = v3_mul(past, rsqrtf(past2));
+        }
+        C = qlen - r1 * gp.shrink_factor;
+        g0 = v3_mul(n, r0 - 1.0f);
+        g1 = v3_mul(n, -r0);
+        g2 = n;
+        g3 = make_v3(0.0f, 0.0f, 0.0f);
+        // Scalar strain is invariant under rigid roll. A centerline alone only
+        // defines a rotation-minimizing frame for the transverse rate.
+        damp_c = gamma * (qlen - prev_len);
+        if (transported && a.is_first_iter && gamma > 0.0f) {
+            Vec3 dq = v3_sub(q, q_prev);
+            Vec3 tangent = v3_mul(chord, rsqrtf(v3_len_sq(chord)));
+            // A rest-straight rod has no preferred bend plane. Keep both
+            // transverse rates there, including the rate through the axis.
+            transverse = v3_sub(dq, v3_mul(tangent, v3_dot(tangent, dq)));
+            Vec3 azimuth = v3_cross(tangent, q);
+            float azimuth2 = v3_len_sq(azimuth);
+            if (r1 > 0.0f && azimuth2 > 1e-16f) {
+                transverse = v3_mul(azimuth, v3_dot(azimuth, transverse) / azimuth2);
+            }
+        }
+    } else {
+        Vec3 p3 = load_v3(a.pos, i3);
+        if (!eval_dihedral_hinge(p0, p1, p2, p3, r0, r1, strand, &C, &g0, &g1, &g2, &g3)) {
+            if (strand) a.lambdas[cid] = 0.0f;
+            return;
+        }
+        if (gamma > 0.0f) {
+            damp_c = gamma * (
+                v3_dot(g0, v3_sub(p0, load_v3(a.prev_pos, i0))) +
+                v3_dot(g1, v3_sub(p1, load_v3(a.prev_pos, i1))) +
+                v3_dot(g2, v3_sub(p2, load_v3(a.prev_pos, i2))) +
+                v3_dot(g3, v3_sub(p3, load_v3(a.prev_pos, i3))));
+        }
+    }
     float w_sum = w0 * v3_len_sq(g0) + w1 * v3_len_sq(g1) + w2 * v3_len_sq(g2) + w3 * v3_len_sq(g3);
     if (w_sum <= 1e-12f) return;
-
-    int gid = a.garment_id[i0];
-    // Calibrate dihedral arc compliance to match preset ladder (SILK=0.25, COTTON=0.04, PLEATED=0.0015, LEATHER=0.0001)
-    const GpuXpbdGarmentConfig gp = a.garments[gid];
-    float base_bend = gp.bend_compliance * 64.0f;
+    float base_bend = gp.bend_compliance * (strand ? 32.0f : 64.0f);
     float eff_comp = (base_bend * a.inv_dt2) * a.comp_mult[cid];
     float lam = a.is_first_iter ? 0.0f : a.lambdas[cid];
-    float gamma = fmaxf(0.0f, gp.constraint_damping);
-    float dlam;
-    if (gamma > 0.0f) {
-        float damp_c = gamma * (
-            v3_dot(g0, v3_sub(p0, load_v3(a.prev_pos, i0))) +
-            v3_dot(g1, v3_sub(p1, load_v3(a.prev_pos, i1))) +
-            v3_dot(g2, v3_sub(p2, load_v3(a.prev_pos, i2))) +
-            v3_dot(g3, v3_sub(p3, load_v3(a.prev_pos, i3)))
-        );
-        dlam = (-C - eff_comp * lam - damp_c) / ((1.0f + gamma) * w_sum + eff_comp);
-    } else {
-        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
+    float dlam = !strand && gamma <= 0.0f
+        ? (-C - eff_comp * lam) / (w_sum + eff_comp)
+        : (-C - eff_comp * lam - damp_c) / ((1.0f + gamma) * w_sum + eff_comp);
+    float step_lam = (Jacobi ? 0.15f : (rod ? 0.85f : 0.30f)) * dlam;
+    if (rod && r1 == 0.0f) {
+        // The straight constraint pulls radially and cannot cross the axis in one projection.
+        step_lam = fminf(-lam, fmaxf(-C / w_sum, step_lam));
     }
-    const float gs_omega = 0.30f;
-    float step_lam = gs_omega * dlam;
     a.lambdas[cid] = lam + step_lam;
+    Vec3 rate = v3_mul(transverse, -gamma / ((1.0f + gamma) * w_sum));
+    Vec3 d0 = v3_mul(rate, r0 - 1.0f), d1 = v3_mul(rate, -r0);
+    if (Jacobi) {
+        float apply_lam = strand ? step_lam : dlam;
+        auto accum_fp = [&](int vid, Vec3 d) {
+            atomicAdd(&a.bend_accum_xyz[vid * 3 + 0], __float2int_rn(d.x * GPUXPBD_FP_SCALE));
+            atomicAdd(&a.bend_accum_xyz[vid * 3 + 1], __float2int_rn(d.y * GPUXPBD_FP_SCALE));
+            atomicAdd(&a.bend_accum_xyz[vid * 3 + 2], __float2int_rn(d.z * GPUXPBD_FP_SCALE));
+            atomicAdd(&a.bend_accum_cnt[vid], 1);
+        };
+        if (w0 > 0.0f) accum_fp(i0, v3_add(v3_mul(g0, w0 * apply_lam), v3_mul(d0, w0)));
+        if (w1 > 0.0f) accum_fp(i1, v3_add(v3_mul(g1, w1 * apply_lam), v3_mul(d1, w1)));
+        if (w2 > 0.0f) accum_fp(i2, v3_add(v3_mul(g2, w2 * apply_lam), v3_mul(rate, w2)));
+        if (w3 > 0.0f) accum_fp(i3, v3_mul(g3, w3 * apply_lam));
+    } else {
+        if (w0 > 0.0f) store_v3(a.pos, i0, v3_add(p0, v3_add(v3_mul(g0, w0 * step_lam), v3_mul(d0, w0))));
+        if (w1 > 0.0f) store_v3(a.pos, i1, v3_add(p1, v3_add(v3_mul(g1, w1 * step_lam), v3_mul(d1, w1))));
+        if (w2 > 0.0f) store_v3(a.pos, i2, v3_add(p2, v3_add(v3_mul(g2, w2 * step_lam), v3_mul(rate, w2))));
+        if (w3 > 0.0f) store_v3(a.pos, i3, v3_add(load_v3(a.pos, i3), v3_mul(g3, w3 * step_lam)));
+    }
+}
 
-    if (w0 > 0.0f) store_v3(a.pos, i0, v3_add(p0, v3_mul(g0, w0 * step_lam)));
-    if (w1 > 0.0f) store_v3(a.pos, i1, v3_add(p1, v3_mul(g1, w1 * step_lam)));
-    if (w2 > 0.0f) store_v3(a.pos, i2, v3_add(p2, v3_mul(g2, w2 * step_lam)));
-    if (w3 > 0.0f) store_v3(a.pos, i3, v3_add(p3, v3_mul(g3, w3 * step_lam)));
+extern "C" __global__ void solve_dihedral_bend_gs_kernel(DihedralBendArgs a) {
+    solve_bend<false>(a, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 extern "C" __global__ void solve_dihedral_bend_jacobi_kernel(DihedralBendArgs a) {
-    int k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k >= a.count) return;
-
-    int cid = a.offset + k;
-    int i0 = a.quads[cid * 4 + 0];
-    int i1 = a.quads[cid * 4 + 1];
-    int i2 = a.quads[cid * 4 + 2];
-    int i3 = a.quads[cid * 4 + 3];
-
-    float w0 = a.inv_mass_eff[i0];
-    float w1 = a.inv_mass_eff[i1];
-    float w2 = a.inv_mass_eff[i2];
-    float w3 = a.inv_mass_eff[i3];
-    if (w0 + w1 + w2 + w3 <= 0.0f) return;
-
-    Vec3 p0 = load_v3(a.pos, i0);
-    Vec3 p1 = load_v3(a.pos, i1);
-    Vec3 p2 = load_v3(a.pos, i2);
-    Vec3 p3 = load_v3(a.pos, i3);
-
-    float theta0 = a.rest_info[cid * 2 + 0];
-    float h_hinge = a.rest_info[cid * 2 + 1];
-
-    float C;
-    Vec3 g0, g1, g2, g3;
-    if (!eval_dihedral_hinge(p0, p1, p2, p3, theta0, h_hinge, &C, &g0, &g1, &g2, &g3)) return;
-
-    float w_sum = w0 * v3_len_sq(g0) + w1 * v3_len_sq(g1) + w2 * v3_len_sq(g2) + w3 * v3_len_sq(g3);
-    if (w_sum <= 1e-12f) return;
-
-    int gid = a.garment_id[i0];
-    // Calibrate dihedral arc compliance to match preset ladder (SILK=0.25, COTTON=0.04, PLEATED=0.0015, LEATHER=0.0001)
-    const GpuXpbdGarmentConfig gp = a.garments[gid];
-    float base_bend = gp.bend_compliance * 64.0f;
-    float eff_comp = (base_bend * a.inv_dt2) * a.comp_mult[cid];
-    float lam = a.is_first_iter ? 0.0f : a.lambdas[cid];
-    float gamma = fmaxf(0.0f, gp.constraint_damping);
-    float dlam;
-    if (gamma > 0.0f) {
-        float damp_c = gamma * (
-            v3_dot(g0, v3_sub(p0, load_v3(a.prev_pos, i0))) +
-            v3_dot(g1, v3_sub(p1, load_v3(a.prev_pos, i1))) +
-            v3_dot(g2, v3_sub(p2, load_v3(a.prev_pos, i2))) +
-            v3_dot(g3, v3_sub(p3, load_v3(a.prev_pos, i3)))
-        );
-        dlam = (-C - eff_comp * lam - damp_c) / ((1.0f + gamma) * w_sum + eff_comp);
-    } else {
-        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    }
-    a.lambdas[cid] = lam + 0.15f * dlam;
-
-    auto accum_fp = [&](int vid, Vec3 d) {
-        atomicAdd(&a.bend_accum_xyz[vid * 3 + 0], (int)rintf(d.x * GPUXPBD_FP_SCALE));
-        atomicAdd(&a.bend_accum_xyz[vid * 3 + 1], (int)rintf(d.y * GPUXPBD_FP_SCALE));
-        atomicAdd(&a.bend_accum_xyz[vid * 3 + 2], (int)rintf(d.z * GPUXPBD_FP_SCALE));
-        atomicAdd(&a.bend_accum_cnt[vid], 1);
-    };
-
-    if (w0 > 0.0f) accum_fp(i0, v3_mul(g0, w0 * dlam));
-    if (w1 > 0.0f) accum_fp(i1, v3_mul(g1, w1 * dlam));
-    if (w2 > 0.0f) accum_fp(i2, v3_mul(g2, w2 * dlam));
-    if (w3 > 0.0f) accum_fp(i3, v3_mul(g3, w3 * dlam));
+    solve_bend<true>(a, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 extern "C" __global__ void apply_dihedral_bend_deltas_kernel(
@@ -852,7 +930,9 @@ extern "C" __global__ void solve_pins_and_tethers_kernel(PinTetherArgs a) {
             float avg_e = fmaxf(1e-5f, gp.avg_edge_length);
             float m_vert = 1.0f / fmaxf(a.inv_mass[i], 1e-7f);
             float g_mag = v3_len(make_v3(gp.gravity[0], gp.gravity[1], gp.gravity[2]));
-            float elastic_allow = (eff_alpha > 5e-4f)
+            float elastic_allow = is_strand_garment(gp)
+                ? fminf(8.0f, eff_alpha * (m_vert / (avg_e * avg_e)) * g_mag * d_geo)
+                : (eff_alpha > 5e-4f)
                 ? fminf(8.0f, 2.5f * eff_alpha * (m_vert / (avg_e * avg_e)) * g_mag * (d_geo / avg_e))
                 : 0.0f;
 
@@ -1375,17 +1455,21 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
     int v = EdgeQuery ? s.edge_pairs[item * 2 + 1] : u;
     int gu = s.garment_id[u];
     const GpuXpbdGarmentConfig gp = s.garments[gu];
+    const bool strand = is_strand_garment(gp);
     unsigned int flags = static_cast<unsigned int>(s.cell_counts[1]);
     bool any_inter = (flags & 0x80000000u) != 0u;
     bool only_inter = s.inter_only != 0 || !gp.enable_self_collision;
     bool only_intra = !any_inter || !gp.collide_other_garments;
-    if (only_inter && only_intra) return;
+    if (only_intra && (only_inter || (!EdgeQuery && strand))) return;
     unsigned int self_bit = gu < 31 ? (1u << gu) : 0x80000000u;
     unsigned int excl_bit = gu < 31 ? self_bit : 0u;
     int comp = s.comp_id[u];
+    if (comp == (-2147483647 - 1)) return; // Strand sample without arclength, not a collision primitive.
     // The endpoints of a structural mesh edge belong to the same component.
     int u_start = s.sc_nbr_offsets[u], u_end = s.sc_nbr_offsets[u + 1];
     int v_start = EdgeQuery ? s.sc_nbr_offsets[v] : u_start, v_end = EdgeQuery ? s.sc_nbr_offsets[v + 1] : u_end;
+    const bool standalone_cloth_point = !EdgeQuery && !strand && !only_intra &&
+        u_start < u_end && s.sc_nbr_ids[u_start] == -1;
 
     Vec3 p0 = load_v3(s.pos, u), p1 = load_v3(s.pos, v);
     Vec3 p0_prev = load_v3(s.prev_pos, u), p1_prev = load_v3(s.prev_pos, v);
@@ -1397,16 +1481,17 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
     float base0 = fmaxf(1e-4f, gp.cloth_thickness);
     float tm0 = s.thick_mult[u], tm1 = s.thick_mult[v];
     float fm0 = s.fric_mult[u], fm1 = s.fric_mult[v];
-    float intra0 = sc_radius(base0, tm0, e0, false, s.inter_min_diameter, s.query_reach);
-    float intra1 = EdgeQuery ? sc_radius(base0, tm1, e0, false, s.inter_min_diameter, s.query_reach) : intra0;
     float inter0 = base0 * tm0, inter1 = base0 * tm1;
+    float intra0 = strand ? inter0 : sc_radius(base0, tm0, e0, false, s.inter_min_diameter, s.query_reach);
+    float intra1 = !EdgeQuery ? intra0 : (strand ? inter1 : sc_radius(base0, tm1, e0, false, s.inter_min_diameter, s.query_reach));
     unsigned int levels = static_cast<unsigned int>(s.cell_counts[0]);
     if (levels == 0u) return;
     float base_inv = __int_as_float(s.cell_counts[2]);
     float inter_cap = __int_as_float(s.cell_counts[3]);
     float intra_pad = fmaxf(intra0, intra1);
-    float inter_pad = fmaxf(inter0, s.inv_cell_size * fminf(e0, inter_cap));
-    if (EdgeQuery) inter_pad = fmaxf(inter_pad, fmaxf(inter1, s.inv_cell_size * fminf(e0, inter_cap)));
+    float floor0 = strand ? 0.0f : s.inv_cell_size * fminf(e0, inter_cap);
+    float inter_pad = fmaxf(inter0, floor0);
+    if (EdgeQuery) inter_pad = fmaxf(inter_pad, fmaxf(inter1, floor0));
     uint4 sum_u = make_uint4(0, 0, 0, 0), sum_v = sum_u;
     const uint4* refs = reinterpret_cast<const uint4*>(s.sorted_tri_ids);
 
@@ -1415,8 +1500,9 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
         int level = __ffs(levels) - 1;
         levels &= levels - 1u;
         float inv = sc_grid_inv_cell(base_inv, level);
-        if (only_intra && inv * intra_pad > 1.00001f) continue;
-        float pad = (only_inter || inv * intra_pad > 1.00001f) ? inter_pad : fmaxf(intra_pad, inter_pad);
+        if (only_intra && !strand && inv * intra_pad > 1.00001f) continue;
+        float pad = (strand && only_intra) ? intra_pad : ((only_inter || (!strand && inv * intra_pad > 1.00001f))
+            ? inter_pad : fmaxf(intra_pad, inter_pad));
         pad *= 1.000001f;
         Vec3 pad3 = make_v3(pad, pad, pad);
         Vec3 query_min = v3_sub(pmin, pad3), query_max = v3_add(pmax, pad3);
@@ -1485,17 +1571,24 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
                         }
                         int a = s.sim_tris[t * 3 + 0], b = s.sim_tris[t * 3 + 1], c = s.sim_tris[t * 3 + 2];
                         if (u == a || u == b || u == c || v == a || v == b || v == c) continue;
+                        bool capsule = b == c;
+                        if (capsule) {
+                            // Capsule pairs have one canonical edge owner, including endpoint contacts.
+                            // Mixed pairs are queried from the strand side, except cloth points with no face.
+                            if (EdgeQuery ? (!strand || u > a) : !standalone_cloth_point) continue;
+                        }
                         int ga = s.garment_id[a];
                         bool inter = ga != gu;
                         if (inter ? only_intra || !s.garments[ga].collide_other_garments : only_inter) continue;
+
+                        float wa = s.inv_mass_eff[a], wb = s.inv_mass_eff[b], wc = capsule ? 0.0f : s.inv_mass_eff[c];
+                        if (wi + wj + wa + wb + wc <= 0.0f) continue;
 
                         Vec3 pa = load_v3(s.pos, a), pb = load_v3(s.pos, b), pc = load_v3(s.pos, c);
                         Vec3 lo = v3_min(pa, v3_min(pb, pc)), hi = v3_max(pa, v3_max(pb, pc));
 
                         if (comp == s.comp_id[a] && (sc_near_triangle(u_start, u_end, a, b, c, s.sc_nbr_ids) ||
                             (EdgeQuery && sc_near_triangle(v_start, v_end, a, b, c, s.sc_nbr_ids)))) continue;
-                        float wa = s.inv_mass_eff[a], wb = s.inv_mass_eff[b], wc = s.inv_mass_eff[c];
-                        if (wi + wj + wa + wb + wc <= 0.0f) continue;
 
                         Vec3 ab = v3_sub(pb, pa), ac = v3_sub(pc, pa);
                         Vec3 x0 = v3_sub(p0, pa), x1 = EdgeQuery ? v3_sub(p1, pa) : x0;
@@ -1508,11 +1601,20 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
                         float e1 = inter ? fmaxf(1e-5f, gt.avg_edge_length) : e0;
                         float base1 = inter ? fmaxf(1e-4f, gt.cloth_thickness) : base0;
                         float r0 = inter ? inter0 : intra0, r1 = inter ? inter1 : intra1;
-                        Vec3 rt = make_v3(sc_radius(base1, s.thick_mult[a], e1, inter, s.inter_min_diameter, s.query_reach),
-                                          sc_radius(base1, s.thick_mult[b], e1, inter, s.inter_min_diameter, s.query_reach),
-                                          sc_radius(base1, s.thick_mult[c], e1, inter, s.inter_min_diameter, s.query_reach));
-                        float inter_min = inter ? s.inv_cell_size * (fminf(e0, inter_cap) + fminf(e1, inter_cap)) : 0.0f;
-                        float d_bound = 1.000001f * fmaxf(inter_min, fmaxf(r0, r1) + fmaxf(rt.x, fmaxf(rt.y, rt.z)));
+                        bool raw_target = capsule || inter;
+                        Vec3 rt = make_v3(sc_radius(base1, s.thick_mult[a], e1, raw_target, s.inter_min_diameter, s.query_reach),
+                                          sc_radius(base1, s.thick_mult[b], e1, raw_target, s.inter_min_diameter, s.query_reach),
+                                          sc_radius(base1, s.thick_mult[c], e1, raw_target, s.inter_min_diameter, s.query_reach));
+                        float floor1 = capsule ? 0.0f : s.inv_cell_size * fminf(e1, inter_cap);
+                        bool mixed = inter && (strand != capsule);
+                        float inter_min = inter && !strand && !capsule
+                            ? s.inv_cell_size * (fminf(e0, inter_cap) + fminf(e1, inter_cap)) : 0.0f;
+                        float query_rmax = fmaxf(r0, r1), target_rmax = fmaxf(rt.x, fmaxf(rt.y, rt.z));
+                        if (mixed) {
+                            query_rmax = fmaxf(query_rmax, floor0);
+                            target_rmax = fmaxf(target_rmax, floor1);
+                        }
+                        float d_bound = 1.000001f * fmaxf(inter_min, query_rmax + target_rmax);
                         if (pmax.x < lo.x - d_bound || pmin.x > hi.x + d_bound ||
                             pmax.y < lo.y - d_bound || pmin.y > hi.y + d_bound ||
                             pmax.z < lo.z - d_bound || pmin.z > hi.z + d_bound) continue;
@@ -1520,17 +1622,22 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
 
                         Vec3 zero = make_v3(0.0f, 0.0f, 0.0f), bary;
                         float alpha = 0.0f;
-                        if (EdgeQuery || fn2 <= 1e-20f) {
+                        if (capsule) {
+                            float t_seg;
+                            sc_closest_segments(x0, edge, zero, ab, alpha, t_seg);
+                            bary = make_v3(1.0f - t_seg, t_seg, 0.0f);
+                        } else if (EdgeQuery || fn2 <= 1e-20f) {
                             sc_closest_segment_triangle(x0, x1, ab, ac, fn, fn2, h0, h1, alpha, bary);
                         } else {
                             closest_point_on_triangle(x0, zero, ab, ac, &bary.x, &bary.y, &bary.z);
                         }
                         // The point-triangle pass owns exact segment endpoint contacts.
-                        if (EdgeQuery && (alpha == 0.0f || alpha == 1.0f)) continue;
+                        if (EdgeQuery && !capsule && (alpha == 0.0f || alpha == 1.0f)) continue;
                         float beta = 1.0f - alpha;
                         Vec3 diff = v3_sub(v3_add(x0, v3_mul(edge, alpha)), v3_add(v3_mul(ab, bary.y), v3_mul(ac, bary.z)));
                         float d2 = v3_len_sq(diff);
-                        float d = fmaxf(inter_min, beta * r0 + alpha * r1 + v3_dot(bary, rt));
+                        float d = mixed ? fmaxf(beta * r0 + alpha * r1, floor0) + fmaxf(v3_dot(bary, rt), floor1)
+                                        : fmaxf(inter_min, beta * r0 + alpha * r1 + v3_dot(bary, rt));
                         if (d2 >= d * d) continue;
 
                         float den = beta * beta * wi + alpha * alpha * wj +
@@ -1567,6 +1674,12 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
                             }
                         } else if (v3_len_sq(diff0) > eps * eps) {
                             n = v3_mul(diff0, sc_inv_length(v3_len_sq(diff0)));
+                        } else if (EdgeQuery && capsule) {
+                            // At a stationary crossing the canonical pair fixes the sign of the common normal.
+                            Vec3 cross_t = sc_cross(edge, ab);
+                            float n2 = v3_len_sq(cross_t);
+                            if (n2 <= fmaxf(1e-30f, 1e-12f * v3_len_sq(edge) * v3_len_sq(ab))) continue;
+                            n = v3_mul(cross_t, sc_inv_length(n2));
                         } else {
                             continue; // coincident degenerate geometry has no contact direction
                         }
@@ -1724,10 +1837,34 @@ __device__ __forceinline__ void eval_surface_feature_normal(
     *out_pseudo_n = nf;
 }
 
+static constexpr int BODY_LINING_VOTE = 1;
+__device__ __forceinline__ int decode_collider_source_id(int id) {
+    return id < 0 ? ~id : id;
+}
+
+__device__ __forceinline__ bool strand_has_body_host(
+    int host_code, int cid, int i, int num_verts, int num_solid_comps, const int* overflow
+) {
+    if (cid < 0 || cid >= num_solid_comps) return false;
+    // Unsigned negation also handles the overflow-only marker INT_MIN.
+    if (cid < 31) return ((0u - static_cast<unsigned int>(host_code)) & (1u << cid)) != 0u;
+    const int bit = cid - 31;
+    const unsigned int word = static_cast<unsigned int>(overflow[(bit / 32) * num_verts + i]);
+    return (word & (1u << (bit % 32))) != 0u;
+}
+
+// Internal bvh_tri payload layout is defined in collider_bvh.h.
+static constexpr unsigned int BVH_HOMOGENEOUS = 1u << 30;
+static constexpr unsigned int BVH_QUERY_ELIGIBLE = 1u << 29;
+static constexpr unsigned int BVH_ANY_NON_SOLID = 1u << 28;
+static constexpr unsigned int BVH_ANY_SOLID = 1u << 27;
+static constexpr unsigned int BVH_CID_MASK = (1u << 27) - 1u;
+
 __device__ __forceinline__ int find_closest_collider_point_bvh(
     Vec3 p,
     float max_search_dist,
-    int solid_cid, // -2: any surface; -1: any solid; >= 0: one solid
+    int cid, // -1: any component
+    bool solid_only,
     const int* __restrict__ coll_tris,
     const int* __restrict__ coll_tri_open_mask,
     const float* __restrict__ coll_pos,
@@ -1738,30 +1875,36 @@ __device__ __forceinline__ int find_closest_collider_point_bvh(
     const int* __restrict__ bvh_tri,
     Vec3* out_q,
     float* out_u, float* out_v, float* out_w,
-    float* out_dist_sq
+    float* out_dist_sq,
+    float probe_dist = 0.0f
 ) {
-    float best_d2 = max_search_dist * max_search_dist;
+    const bool probing = probe_dist > 0.0f && probe_dist < max_search_dist;
+    const float max_d2 = max_search_dist * max_search_dist;
+    float best_d2 = probing ? probe_dist * probe_dist : max_d2;
     int best_tri = -1;
     Vec3 best_q = p;
     float bu = 1.0f, bv = 0.0f, bw = 0.0f;
+    const unsigned int cid_bit = cid < 0 ? 0u : 1u << (cid % 30);
 
     int stack[64];
     int sp = 0;
-    if (point_aabb_dist_sq(p, load_v3(bvh_min, 0), load_v3(bvh_max, 0)) <= best_d2) {
-        stack[sp++] = 0;
-    }
+    int next_node = point_aabb_dist_sq(p, load_v3(bvh_min, 0), load_v3(bvh_max, 0)) <= best_d2 ? 0 : -1;
 
-    while (sp > 0) {
-        int node = stack[--sp];
-        if (point_aabb_dist_sq(p, load_v3(bvh_min, node), load_v3(bvh_max, node)) > best_d2) {
-            continue;
+    while (next_node >= 0 || sp > 0) {
+        int node;
+        if (next_node >= 0) {
+            node = next_node;
+            next_node = -1;
+        } else {
+            node = stack[--sp];
+            if (point_aabb_dist_sq(p, load_v3(bvh_min, node), load_v3(bvh_max, node)) > best_d2) continue;
         }
 
         int tri = bvh_tri[node];
         if (tri >= 0) {
-            if (solid_cid != -2) {
+            if (cid >= 0) {
                 int mask = coll_tri_open_mask[tri];
-                if ((mask & 192) != 0 || (solid_cid >= 0 && (mask >> 8) != solid_cid)) continue;
+                if ((mask >> 8) != cid || (solid_only && (mask & 192) != 0)) continue;
             }
             Vec3 a = load_v3(coll_pos, coll_tris[tri * 3 + 0]);
             Vec3 b = load_v3(coll_pos, coll_tris[tri * 3 + 1]);
@@ -1776,17 +1919,29 @@ __device__ __forceinline__ int find_closest_collider_point_bvh(
                 bu = u; bv = v; bw = w;
             }
         } else {
+            if (cid_bit != 0u) {
+                const unsigned int payload = static_cast<unsigned int>(~tri);
+                if ((payload & BVH_HOMOGENEOUS) != 0u) {
+                    if ((payload & BVH_CID_MASK) != static_cast<unsigned int>(cid) ||
+                        (payload & BVH_QUERY_ELIGIBLE) == 0u || (solid_only && (payload & BVH_ANY_SOLID) == 0u)) continue;
+                } else if ((payload & cid_bit) == 0u) continue;
+            }
             int lc = bvh_left[node];
             int rc = bvh_right[node];
             float dl = point_aabb_dist_sq(p, load_v3(bvh_min, lc), load_v3(bvh_max, lc));
             float dr = point_aabb_dist_sq(p, load_v3(bvh_min, rc), load_v3(bvh_max, rc));
-            if (dl < dr) {
-                if (dr <= best_d2 && sp < 63) stack[sp++] = rc;
-                if (dl <= best_d2 && sp < 63) stack[sp++] = lc;
-            } else {
-                if (dl <= best_d2 && sp < 63) stack[sp++] = lc;
-                if (dr <= best_d2 && sp < 63) stack[sp++] = rc;
+            const bool left_first = dl < dr;
+            // Admit the deferred child first as before, including at the stack cap.
+            // The immediate child's bound cannot go stale before its visit.
+            // Until the probe hits, keep the wide search's deferred stack pressure.
+            // A wide-search hit outside the probe could only free more stack slots.
+            const float admit_d2 = probing && best_tri < 0 ? max_d2 : best_d2;
+            if ((left_first ? dr : dl) <= admit_d2 && sp < 63) stack[sp++] = left_first ? rc : lc;
+            if (probing && sp == 63) {
+                best_tri = -1; // Retry without the probe if the stack cap could affect the result.
+                break;
             }
+            if ((left_first ? dl : dr) <= best_d2 && sp < 63) next_node = left_first ? lc : rc;
         }
     }
 
@@ -1801,6 +1956,7 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
     int rc_slots,
     int pass,
     float max_coll_margin,
+    int num_coll_comps,
     const float* __restrict__ pos,
     const int* __restrict__ coll_tris,
     const int* __restrict__ coll_raw_to_weld,
@@ -1824,42 +1980,46 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int pass_code = static_cast<unsigned int>(pass);
     const int pass_op = static_cast<int>(pass_code & 3u);
-    const int num_coll_comps = max(1, static_cast<int>(pass_code >> 2));
-    int* votes = components + 3 * num_verts;
+    const int num_solid_comps = static_cast<int>(pass_code >> 2);
+    const int overflow_words = num_solid_comps / 32;
+    int* overflow = components + 4 * num_verts;
+    int* source_ids = overflow + overflow_words * num_verts;
+    int* votes = source_ids + num_coll_comps;
     if (pass_op == 0) {
         if (i < rc_slots) {
-            int* row = votes + i * num_coll_comps;
-            for (int cid = 0; cid < num_coll_comps; ++cid) row[cid] = 1;
+            int* row = votes + i * num_solid_comps;
+            for (int cid = 0; cid < num_solid_comps; ++cid) row[cid] = BODY_LINING_VOTE;
         }
         return;
     }
     if (i >= num_verts) return;
-    int ci = components[i];
+    const GpuXpbdGarmentConfig gp = garments[garment_id[i]];
+    bool strand = is_strand_garment(gp);
     if (pass_op == 2) {
-        int* row = votes + ci * num_coll_comps;
+        if (strand) return; // Strand hosts are classified per vertex in pass 1.
+        int* row = votes + components[i] * num_solid_comps;
         unsigned int lining_mask = 0u;
         bool has_lining_host = false;
-        for (int cid = 0; cid < num_coll_comps; ++cid) {
-            if (row[cid] != 0) {
+        for (int cid = 0; cid < num_solid_comps; ++cid) {
+            if ((row[cid] & BODY_LINING_VOTE) != 0) {
                 has_lining_host = true;
                 if (cid < 31) lining_mask |= 1u << cid;
             }
         }
         components[num_verts + i] = has_lining_host ? 0 : 1;
         if (has_lining_host) {
-            components[2 * num_verts + i] = (num_coll_comps > 31)
+            components[2 * num_verts + i] = (num_solid_comps > 31)
                 ? (-2147483647 - 1)
                 : -static_cast<int>(lining_mask);
         }
         return;
     }
 
-    int gid = garment_id[i];
-    const GpuXpbdGarmentConfig gp = garments[gid];
     float tm = thick_mult[i];
     float avg_e = fmaxf(1e-5f, gp.avg_edge_length);
-    float min_rc = 0.13f * avg_e;
-    float rc_pad = 0.033f * avg_e;
+    float contact_scale = strand ? fminf(avg_e, fmaxf(1e-6f, gp.cloth_thickness * tm)) : avg_e;
+    float min_rc = strand ? 1e-6f : 0.13f * avg_e;
+    float rc_pad = 0.033f * contact_scale;
     float max_base_m = fmaxf(gp.collision_margin, max_coll_margin);
     float max_raw_m = fmaxf(1e-6f, max_base_m + gp.cloth_thickness * tm);
     float init_search = fmaxf(avg_e * 17.0f, max_raw_m + avg_e);
@@ -1874,46 +2034,72 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
     Vec3 q;
     float u, v, w, d2;
     int tri = find_closest_collider_point_bvh(
-        p, init_search, -2, coll_tris, coll_tri_open_mask, coll_pos,
+        p, init_search, -1, false, coll_tris, coll_tri_open_mask, coll_pos,
         bvh_min, bvh_max, bvh_left, bvh_right, bvh_tri,
         &q, &u, &v, &w, &d2
     );
 
     int best_inside_cid = -1;
     float best_inside_d2 = 1e30f;
-    int* vote_row = votes + ci * num_coll_comps;
-    if (point_aabb_dist_sq(p, load_v3(bvh_min, 0), load_v3(bvh_max, 0)) == 0.0f) {
-        for (int cid = 0; cid < num_coll_comps; ++cid) {
+    unsigned int lining_mask = 0u;
+    bool has_overflow_host = false;
+    const float strand_depth = fminf(1e-3f, fmaxf(2e-4f, 0.10f * avg_e));
+    if (strand) {
+        for (int w = 0; w < overflow_words; ++w) overflow[w * num_verts + i] = 0;
+    }
+    if (num_solid_comps > 0 && point_aabb_dist_sq(p, load_v3(bvh_min, 0), load_v3(bvh_max, 0)) == 0.0f) {
+        for (int cid = 0; cid < num_solid_comps; ++cid) {
+            if (use_strand_rest_contacts(gp) && source_ids[cid] < 0) continue;
             Vec3 sq;
             float su, sv, sw, sd2;
+            // Closed-component embedding uses the actual nearest face, including crevices.
+            const bool can_host = strand && source_ids[cid] >= 0;
             int solid = find_closest_collider_point_bvh(
-                p, 1e15f, cid, coll_tris, coll_tri_open_mask, coll_pos,
+                p, 1e15f, cid, !can_host, coll_tris, coll_tri_open_mask, coll_pos,
                 bvh_min, bvh_max, bvh_left, bvh_right, bvh_tri, &sq, &su, &sv, &sw, &sd2
             );
             bool deep_inside = false;
             if (solid >= 0) {
-            Vec3 fn, pn, sn;
-            int adj;
-            bool open;
-            eval_surface_feature_normal(solid, su, sv, sw, coll_tris, coll_raw_to_weld,
-                coll_tri_adj, coll_tri_open_mask, coll_tri_normals, coll_weld_normals,
-                &fn, &pn, &sn, &adj, &open);
-            float signed_dist = v3_dot(v3_sub(p, sq), pn);
-            if (!open && signed_dist < 0.0f) {
-                if (sd2 < best_inside_d2) {
-                    best_inside_d2 = sd2;
-                    best_inside_cid = cid;
+                Vec3 fn, pn, sn;
+                int adj;
+                bool open;
+                eval_surface_feature_normal(solid, su, sv, sw, coll_tris, coll_raw_to_weld,
+                    coll_tri_adj, coll_tri_open_mask, coll_tri_normals, coll_weld_normals,
+                    &fn, &pn, &sn, &adj, &open);
+                float signed_dist = v3_dot(v3_sub(p, sq), pn);
+                if (!open && signed_dist < 0.0f) {
+                    if (can_host && signed_dist < -strand_depth) {
+                        if (cid < 31) {
+                            lining_mask |= 1u << cid;
+                        } else {
+                            const int bit = cid - 31;
+                            int& word = overflow[(bit / 32) * num_verts + i];
+                            word = static_cast<int>(static_cast<unsigned int>(word) | (1u << (bit % 32)));
+                            has_overflow_host = true;
+                        }
+                    } else if ((sd2 < best_inside_d2 || (sd2 == best_inside_d2 && best_inside_cid >= 0 &&
+                               decode_collider_source_id(source_ids[cid]) < decode_collider_source_id(source_ids[best_inside_cid]))) &&
+                               (!can_host || (coll_tri_open_mask[solid] & 192) == 0)) {
+                        best_inside_d2 = sd2;
+                        best_inside_cid = cid;
+                    }
+                    deep_inside = signed_dist < -0.20f * avg_e;
                 }
-                deep_inside = signed_dist < -0.20f * avg_e;
             }
-            }
-            if (!deep_inside) atomicExch(&vote_row[cid], 0);
+            if (!strand && !deep_inside) atomicAnd(votes + components[i] * num_solid_comps + cid, ~BODY_LINING_VOTE);
         }
-    } else {
-        for (int cid = 0; cid < num_coll_comps; ++cid) atomicExch(&vote_row[cid], 0);
+    } else if (!strand) {
+        for (int cid = 0; cid < num_solid_comps; ++cid) atomicAnd(votes + components[i] * num_solid_comps + cid, ~BODY_LINING_VOTE);
     }
-    components[2 * num_verts + i] = (best_inside_cid >= 0) ? (best_inside_cid + 1) : 0;
-    if (tri < 0) return;
+    const int recovery_hint = best_inside_cid + 1;
+    const bool strand_lining = lining_mask != 0u || has_overflow_host;
+    if (strand) components[num_verts + i] = strand_lining ? 0 : 1;
+    const int host_code = strand_lining
+        ? (lining_mask != 0u ? -static_cast<int>(lining_mask) : (-2147483647 - 1))
+        : recovery_hint;
+    components[2 * num_verts + i] = host_code;
+    if (strand_lining) components[3 * num_verts + i] = recovery_hint;
+    if (tri < 0 || (strand_lining && num_coll_comps == 1)) return;
 
     Vec3 face_n, pseudo_n, smooth_n;
     int adj_tri = -1;
@@ -1925,16 +2111,16 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
 
     bool is_thin_shell = ((coll_tri_open_mask[tri] & 128) != 0);
     // Store per-collider-component rest clearance so a starting obstacle near `p` never clamps other colliders.
-    if (n_rc == 1 && max_coll_margin <= 0.0f) {
+    if (n_rc == 1 && max_coll_margin <= 0.0f && !strand_lining) {
         float best_rc = fall_rc;
         float d0 = sqrtf(d2);
         if (is_open || is_thin_shell) {
-            if (d0 > 0.10f * avg_e) {
+            if (strand || d0 > 0.10f * avg_e) {
                 best_rc = fmaxf(min_rc, d0 - rc_pad);
             }
         } else {
             float s0 = v3_dot(v3_sub(p, q), pseudo_n);
-            if (s0 > 0.065f * avg_e) {
+            if (strand ? s0 >= 0.0f : s0 > 0.065f * avg_e) {
                 best_rc = fmaxf(min_rc, d0 - rc_pad);
             }
         }
@@ -1963,6 +2149,8 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
             }
             int ltri = bvh_tri[node];
             if (ltri >= 0) {
+                int cid = coll_tri_open_mask[ltri] >> 8;
+                if (strand_lining && strand_has_body_host(host_code, cid, i, num_verts, num_solid_comps, overflow)) continue;
                 float tri_m = coll_tri_mat[ltri * 2 + 0];
                 float base_m = (tri_m >= 0.0f) ? tri_m : gp.collision_margin;
                 float raw_m = fmaxf(1e-6f, base_m + gp.cloth_thickness * tm);
@@ -1976,7 +2164,6 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
                 if (ld2 >= lim_d * lim_d) continue;
 
                 float lgap = sqrtf(ld2) - raw_m;
-                int cid = (coll_tri_open_mask[ltri] >> 8);
                 int mq = (tri_m >= 0.0f) ? (int)(tri_m * 10000.0f + 0.5f) : -1;
                 int slot = -1;
                 for (int s = 0; s < rc_n; ++s) {
@@ -2016,7 +2203,7 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
 
         for (int k = 0; k < rc_n; ++k) {
             int cid = rc_cids[k];
-            int dst_slot = (n_rc > 1) ? cid : 0;
+            int dst_slot = (n_rc > 1) ? decode_collider_source_id(source_ids[cid]) : 0;
             if (dst_slot < 0 || dst_slot >= n_rc) continue;
 
             int ltri = rc_tris[k];
@@ -2032,12 +2219,12 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
             bool lthin = ((coll_tri_open_mask[ltri] & 128) != 0);
             float cand_rc = fall_rc;
             if (lopen || lthin) {
-                if (ld0 > 0.10f * avg_e) {
+                if (strand || ld0 > 0.10f * avg_e) {
                     cand_rc = fmaxf(min_rc, ld0 - rc_pad);
                 }
             } else {
                 float ls = v3_dot(v3_sub(p, lq), lpn);
-                if (ls > 0.065f * avg_e) {
+                if (strand ? ls >= 0.0f : ls > 0.065f * avg_e) {
                     cand_rc = fmaxf(min_rc, ld0 - rc_pad);
                 }
             }
@@ -2050,30 +2237,29 @@ extern "C" __global__ void init_cloth_collider_side_kernel(
 }
 
 __device__ __forceinline__ float load_comp_rc_allow(
-    int cid,
+    int slot,
     int vert_idx,
     int num_verts,
     int rc_slots,
     const float* __restrict__ rest_clearance,
-    float tm,
-    float cloth_thickness
+    float rc_extra
 ) {
     float base_rc = 1e6f;
     if (rc_slots <= 1) {
         base_rc = rest_clearance[vert_idx];
-    } else if (cid >= 0 && cid < rc_slots) {
-        base_rc = rest_clearance[cid * num_verts + vert_idx];
+    } else if (slot >= 0 && slot < rc_slots) {
+        base_rc = rest_clearance[slot * num_verts + vert_idx];
     }
-    return (tm > 1.001f) ? (base_rc + cloth_thickness * (tm - 1.0f)) : base_rc;
+    return base_rc + rc_extra;
 }
 
 __device__ __forceinline__ bool body_inside_lining_host(
     const BodyDetectArgs& a, int vert_idx, int inside_hint, int collider_cid
 ) {
-    if (inside_hint >= 0 || collider_cid < 0 || collider_cid >= a.num_coll_comps) return false;
+    if (inside_hint >= 0 || collider_cid < 0 || collider_cid >= a.num_solid_comps) return false;
     if (inside_hint == (-2147483647 - 1)) {
         const int cloth_cid = a.component_id[vert_idx];
-        return a.component_votes[cloth_cid * a.num_coll_comps + collider_cid] != 0;
+        return (a.component_votes[cloth_cid * a.num_solid_comps + collider_cid] & BODY_LINING_VOTE) != 0;
     }
     if (collider_cid >= 31) return false;
     const unsigned int host_mask = static_cast<unsigned int>(-inside_hint);
@@ -2096,7 +2282,11 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
 
     int gid = a.garment_id[i];
     const GpuXpbdGarmentConfig gp = a.garments[gid];
-    if (!a.has_collider_bvh || !gp.enable_body_collision || a.inv_mass_eff[i] <= 0.0f) {
+    const bool strand = is_strand_garment(gp);
+    const int inside_hint = body_inside[i];
+    const bool strand_lining = strand && inside_hint < 0;
+    if (!a.has_collider_bvh || !gp.enable_body_collision || a.inv_mass_eff[i] <= 0.0f ||
+        (strand_lining && a.num_coll_comps == 1)) {
         a.contact_active[i] = 0;
         a.contact_active[i1] = 0;
         return;
@@ -2106,11 +2296,16 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
     Vec3 p_prev = load_v3(a.prev_pos, i);
     float tm = a.thick_mult[i];
     float avg_e = fmaxf(1e-5f, gp.avg_edge_length);
+    float contact_scale = strand ? fminf(avg_e, fmaxf(1e-6f, gp.cloth_thickness * tm)) : avg_e;
+    // Keep the measured per-point clearance as an upper bound for strands.
+    float rc_extra = (!strand && tm > 1.001f) ? gp.cloth_thickness * (tm - 1.0f) : 0.0f;
     float solver_margin = fmaxf(1e-6f, gp.collision_margin + gp.cloth_thickness * tm);
     float step_move = v3_len(v3_sub(p, p_prev));
     float lookahead = fmaxf(step_move, fminf(avg_e * 2.7f, fmaxf(avg_e, step_move * 2.0f + avg_e * 0.8f)));
-    int inside_hint = body_inside[i];
+    int& recovery = body_inside[strand_lining ? a.num_verts + i : i];
+    const int recovery_hint = recovery;
     int next_inside = min(0, inside_hint);
+    if (strand_lining) next_inside = 0;
     float inside_d2 = 1e30f;
 
     int comp_ids[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
@@ -2122,23 +2317,34 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
     float comp_u[8], comp_v[8], comp_w[8];
     int num_comps = 0;
 
+    const int* source_ids = a.component_votes - a.num_coll_comps;
     // Only a tracked interior needs a nearest-solid query beyond the lookahead.
     int tracked_cid = -1;
-    if (inside_hint > 0 && point_aabb_dist_sq(p, load_v3(a.bvh_min, 0), load_v3(a.bvh_max, 0)) == 0.0f) {
+    if (recovery_hint > 0 && recovery_hint <= a.num_solid_comps &&
+        point_aabb_dist_sq(p, load_v3(a.bvh_min, 0), load_v3(a.bvh_max, 0)) == 0.0f) {
+        const int cid = recovery_hint - 1;
+        const float near_rad = fmaxf(solver_margin * 2.5f + lookahead, avg_e * 4.0f);
         int tri = find_closest_collider_point_bvh(
-            p, 1e15f, inside_hint - 1, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
+            p, 1e15f, cid, true, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
             a.bvh_min, a.bvh_max, a.bvh_left, a.bvh_right, a.bvh_tri,
-            &comp_q[0], &comp_u[0], &comp_v[0], &comp_w[0], &comp_d2[0]
+            &comp_q[0], &comp_u[0], &comp_v[0], &comp_w[0], &comp_d2[0], near_rad
         );
+        if (tri < 0 && near_rad < 1e15f) {
+            tri = find_closest_collider_point_bvh(
+                p, 1e15f, cid, true, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
+                a.bvh_min, a.bvh_max, a.bvh_left, a.bvh_right, a.bvh_tri,
+                &comp_q[0], &comp_u[0], &comp_v[0], &comp_w[0], &comp_d2[0]
+            );
+        }
         if (tri >= 0) {
-            tracked_cid = inside_hint - 1;
+            tracked_cid = cid;
             comp_tris[0] = tri;
             comp_gaps[0] = -1e30f;
             num_comps = 1;
         }
     }
     if (a.has_collider_bvh == 1 && num_comps == 0) {
-        float rc_allow0 = load_comp_rc_allow(0, i, a.num_verts, a.rc_slots, a.rest_clearance, tm, gp.cloth_thickness);
+        float rc_allow0 = load_comp_rc_allow(0, i, a.num_verts, a.rc_slots, a.rest_clearance, rc_extra);
         float tri0_m = a.coll_tri_mat[0];
         float base0_m = (tri0_m >= 0.0f) ? tri0_m : gp.collision_margin;
         float raw0_m = fmaxf(1e-6f, base0_m + gp.cloth_thickness * tm);
@@ -2147,7 +2353,7 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
         Vec3 q0;
         float u0, v0, w0, d2_0;
         int tri0 = find_closest_collider_point_bvh(
-            p, single_rad, -2, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
+            p, single_rad, -1, false, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
             a.bvh_min, a.bvh_max, a.bvh_left, a.bvh_right, a.bvh_tri,
             &q0, &u0, &v0, &w0, &d2_0
         );
@@ -2163,26 +2369,46 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
         float max_raw_m = fmaxf(1e-6f, search_base_m + gp.cloth_thickness * tm);
         float global_max_rad = fmaxf(max_raw_m * 1.8f, max_raw_m + lookahead);
         float global_max_rad2 = global_max_rad * global_max_rad;
+        // Mode 2 excludes a mix of default and custom margins, not all-custom input.
+        const bool tighten = a.has_collider_bvh == 2 && a.coll_tri_mat[0] < 0.0f;
 
         int stack[64];
         int sp = 0;
-        if (point_aabb_dist_sq(p, load_v3(a.bvh_min, 0), load_v3(a.bvh_max, 0)) <= global_max_rad2) {
-            stack[sp++] = 0;
-        }
+        float next_d2 = point_aabb_dist_sq(p, load_v3(a.bvh_min, 0), load_v3(a.bvh_max, 0));
+        int next_node = next_d2 <= global_max_rad2 ? 0 : -1;
 
-        while (sp > 0) {
-            int node = stack[--sp];
-            if (point_aabb_dist_sq(p, load_v3(a.bvh_min, node), load_v3(a.bvh_max, node)) > global_max_rad2) {
-                continue;
+        while (next_node >= 0 || sp > 0) {
+            const bool deferred = next_node < 0;
+            const int node = deferred ? stack[--sp] : next_node;
+            next_node = -1;
+
+            const int tri = a.bvh_tri[node];
+            const int mask = tri >= 0 ? a.coll_tri_open_mask[tri] : 0;
+            const unsigned int payload = static_cast<unsigned int>(~tri);
+            const int cid = tri >= 0 ? mask >> 8 :
+                ((payload & BVH_HOMOGENEOUS) != 0u ? static_cast<int>(payload & BVH_CID_MASK) : -1);
+            // Preserve stack admission; a deferred node's matching slot can change before its visit.
+            if (cid >= 0 && (cid == tracked_cid || (strand_lining &&
+                strand_has_body_host(inside_hint, cid, i, a.num_verts, a.num_solid_comps, a.component_id + 4 * a.num_verts)))) continue;
+            constexpr unsigned int surface_bits = BVH_ANY_SOLID | BVH_ANY_NON_SOLID;
+            if (tighten && tri < 0 && cid >= 0 && (payload & surface_bits) != surface_bits) {
+                const int mq = (payload & BVH_ANY_SOLID) != 0u ? -2 : -1;
+                int slot = -1;
+                for (int s = 0; s < num_comps; ++s) {
+                    if (comp_ids[s] == cid && comp_mqs[s] == mq) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    const float node_d2 = deferred ? point_aabb_dist_sq(p, load_v3(a.bvh_min, node), load_v3(a.bvh_max, node)) : next_d2;
+                    if (node_d2 > comp_d2[slot]) continue;
+                }
             }
-
-            int tri = a.bvh_tri[node];
             if (tri >= 0) {
-                int mask = a.coll_tri_open_mask[tri];
-                int cid = mask >> 8;
-                if (cid == tracked_cid) continue;
                 bool solid = (mask & 192) == 0;
-                float rc_allow_c = load_comp_rc_allow(cid, i, a.num_verts, a.rc_slots, a.rest_clearance, tm, gp.cloth_thickness);
+                const int rc_slot = a.rc_slots > 1 ? decode_collider_source_id(source_ids[cid]) : 0;
+                float rc_allow_c = load_comp_rc_allow(rc_slot, i, a.num_verts, a.rc_slots, a.rest_clearance, rc_extra);
                 float tri_m = a.coll_tri_mat[tri * 2 + 0];
                 float true_base_m = (tri_m >= 0.0f) ? tri_m : gp.collision_margin;
                 float raw_m = fmaxf(1e-6f, true_base_m + gp.cloth_thickness * tm);
@@ -2199,7 +2425,6 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
                 float d2 = v3_len_sq(v3_sub(p, q));
                 if (d2 >= tri_rad * tri_rad) continue;
 
-                float eff_gap = sqrtf(d2) - eff_margin;
                 // Material regions cannot nominate a farther escape face on a solid.
                 int mq = solid ? -2 : ((tri_m >= 0.0f) ? (int)(tri_m * 10000.0f + 0.5f) : -1);
                 int slot = -1;
@@ -2209,49 +2434,38 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
                         break;
                     }
                 }
-                if (slot >= 0) {
-                    if (d2 < comp_d2[slot] || (d2 == comp_d2[slot] && tri < comp_tris[slot])) {
-                        comp_tris[slot] = tri;
-                        comp_d2[slot] = d2;
-                        comp_gaps[slot] = eff_gap;
-                        comp_q[slot] = q;
-                        comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
+                if (slot >= 0 && !(d2 < comp_d2[slot] || (d2 == comp_d2[slot] && tri < comp_tris[slot]))) continue;
+                float eff_gap = sqrtf(d2) - eff_margin;
+                if (slot < 0) {
+                    if (num_comps < 8) {
+                        slot = num_comps++;
+                    } else {
+                        int worst = 0;
+                        for (int s = 1; s < 8; ++s) {
+                            if (comp_gaps[s] > comp_gaps[worst]) worst = s;
+                        }
+                        if (!(eff_gap < comp_gaps[worst])) continue;
+                        slot = worst;
                     }
-                } else if (num_comps < 8) {
-                    slot = num_comps++;
                     comp_ids[slot] = cid;
                     comp_mqs[slot] = mq;
-                    comp_tris[slot] = tri;
-                    comp_d2[slot] = d2;
-                    comp_gaps[slot] = eff_gap;
-                    comp_q[slot] = q;
-                    comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
-                } else {
-                    int worst = 0;
-                    for (int s = 1; s < 8; ++s) {
-                        if (comp_gaps[s] > comp_gaps[worst]) worst = s;
-                    }
-                    if (eff_gap < comp_gaps[worst]) {
-                        comp_ids[worst] = cid;
-                        comp_mqs[worst] = mq;
-                        comp_tris[worst] = tri;
-                        comp_d2[worst] = d2;
-                        comp_gaps[worst] = eff_gap;
-                        comp_q[worst] = q;
-                        comp_u[worst] = u; comp_v[worst] = v; comp_w[worst] = w;
-                    }
                 }
+                comp_tris[slot] = tri;
+                comp_d2[slot] = d2;
+                comp_gaps[slot] = eff_gap;
+                comp_q[slot] = q;
+                comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
             } else {
                 int lc = a.bvh_left[node];
                 int rc = a.bvh_right[node];
                 float dl = point_aabb_dist_sq(p, load_v3(a.bvh_min, lc), load_v3(a.bvh_max, lc));
                 float dr = point_aabb_dist_sq(p, load_v3(a.bvh_min, rc), load_v3(a.bvh_max, rc));
-                if (dl < dr) {
-                    if (dr <= global_max_rad2 && sp < 63) stack[sp++] = rc;
-                    if (dl <= global_max_rad2 && sp < 63) stack[sp++] = lc;
-                } else {
-                    if (dl <= global_max_rad2 && sp < 63) stack[sp++] = lc;
-                    if (dr <= global_max_rad2 && sp < 63) stack[sp++] = rc;
+                const bool left_first = dl < dr;
+                if ((left_first ? dr : dl) <= global_max_rad2 && sp < 63) stack[sp++] = left_first ? rc : lc;
+                const float near_d2 = left_first ? dl : dr;
+                if (near_d2 <= global_max_rad2 && sp < 63) {
+                    next_node = left_first ? lc : rc;
+                    next_d2 = near_d2;
                 }
             }
         }
@@ -2269,14 +2483,16 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
 
     for (int k = 0; k < num_comps; ++k) {
         int tri = comp_tris[k];
+        int open_mask = a.coll_tri_open_mask[tri];
+        int cid = open_mask >> 8;
         Vec3 q = comp_q[k];
         float u = comp_u[k], v = comp_v[k], w = comp_w[k];
         float d2 = comp_d2[k];
         float dist = sqrtf(d2);
         Vec3 dvec = v3_sub(p, q);
 
-        int cid = (a.coll_tri_open_mask[tri] >> 8);
-        float rc_allow_k = load_comp_rc_allow(cid, i, a.num_verts, a.rc_slots, a.rest_clearance, tm, gp.cloth_thickness);
+        const int slot = a.rc_slots > 1 ? decode_collider_source_id(source_ids[cid]) : 0;
+        float rc_allow_k = load_comp_rc_allow(slot, i, a.num_verts, a.rc_slots, a.rest_clearance, rc_extra);
         float tri_m = a.coll_tri_mat[tri * 2 + 0];
         float true_base_m = (tri_m >= 0.0f) ? tri_m : gp.collision_margin;
         float raw_m = fmaxf(1e-6f, true_base_m + gp.cloth_thickness * tm);
@@ -2298,7 +2514,6 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
             v3_add(v3_mul(load_v3(a.coll_vel, c1), v), v3_mul(load_v3(a.coll_vel, c2), w))
         );
 
-        int open_mask = a.coll_tri_open_mask[tri];
         bool is_thin_shell = ((open_mask & 128) != 0);
 
         bool cand_ok = false;
@@ -2308,9 +2523,8 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
         Vec3 cand_n = smooth_n;
 
         if (is_open || is_thin_shell) {
-            float rim_margin = (is_thin_shell && tri_m < 0.0f) ? fminf(eff_margin, fmaxf(0.26f * avg_e, eff_margin * 0.55f)) : eff_margin;
+            float rim_margin = (is_thin_shell && tri_m < 0.0f) ? fminf(eff_margin, fmaxf(0.26f * contact_scale, eff_margin * 0.55f)) : eff_margin;
             if (dist < rim_margin * 1.6f) {
-                float rim_shift = solver_margin - rim_margin;
                 Vec3 a_prev = load_v3(a.coll_pos_prev_sub, c0);
                 Vec3 b_prev = load_v3(a.coll_pos_prev_sub, c1);
                 Vec3 c_prev = load_v3(a.coll_pos_prev_sub, c2);
@@ -2318,19 +2532,42 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
                 Vec3 dvec_prev = v3_sub(p_prev, q_prev);
                 float prev_len = v3_len(dvec_prev);
 
-                Vec3 n_rim = (dist > 0.005f * avg_e) ? v3_mul(dvec, 1.0f / dist) : smooth_n;
-                if (prev_len > 0.005f * avg_e && v3_dot(n_rim, dvec_prev) < 0.0f) {
+                Vec3 n_rim = (dist > 0.005f * contact_scale) ? v3_mul(dvec, 1.0f / dist) : smooth_n;
+                if (prev_len > 0.005f * contact_scale && v3_dot(n_rim, dvec_prev) < 0.0f) {
                     n_rim = v3_mul(dvec_prev, 1.0f / prev_len);
                 }
+                float target_gap = rim_margin;
+                if (use_strand_rest_contacts(gp)) {
+                    target_gap = fminf(target_gap, v3_dot(n_rim, dvec_prev));
+                    if (v3_dot(n_rim, dvec) >= target_gap) continue;
+                }
                 cand_ok = true;
-                cand_gap = dist - rim_margin;
-                cand_pt = v3_sub(q, v3_mul(n_rim, rim_shift));
+                cand_gap = strand ? v3_dot(n_rim, dvec) - target_gap : dist - rim_margin;
+                cand_pt = v3_sub(q, v3_mul(n_rim, solver_margin - target_gap));
                 cand_n = n_rim;
             }
         } else {
             float signed_dist = v3_dot(dvec, pseudo_n);
             float margin_shift = solver_margin - eff_margin;
-            if (signed_dist >= 0.0f) {
+            if (use_strand_rest_contacts(gp) && source_ids[cid] < 0) {
+                // An open component cannot certify an interior. Its local face
+                // may block inward travel, not project to an arbitrary exit.
+                if (signed_dist >= eff_margin) continue;
+                Vec3 pa = load_v3(a.coll_pos_prev_sub, c0);
+                Vec3 pb = load_v3(a.coll_pos_prev_sub, c1);
+                Vec3 pc = load_v3(a.coll_pos_prev_sub, c2);
+                Vec3 q_prev = v3_add(v3_mul(pa, u), v3_add(v3_mul(pb, v), v3_mul(pc, w)));
+                Vec3 prev_face_n = v3_normalize_safe(v3_cross(v3_sub(pb, pa), v3_sub(pc, pa)), face_n);
+                Vec3 prev_pseudo_n = pseudo_n;
+                transport_shortest_arc(face_n, prev_face_n, prev_pseudo_n);
+                float prev_side = v3_dot(v3_sub(p_prev, q_prev), prev_pseudo_n);
+                float target_gap = fminf(eff_margin, prev_side);
+                if (signed_dist >= target_gap) continue;
+                cand_ok = true;
+                cand_gap = signed_dist - target_gap;
+                cand_n = pseudo_n;
+                cand_pt = v3_sub(q, v3_mul(cand_n, solver_margin - target_gap));
+            } else if (signed_dist >= 0.0f) {
                 if (dist < eff_margin * 1.8f) {
                     Vec3 n_out = (dist > 1e-6f) ? v3_mul(dvec, 1.0f / dist) : smooth_n;
                     if (v3_dot(n_out, pseudo_n) < 0.1f) {
@@ -2341,9 +2578,9 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
                     cand_pt = v3_sub(q, v3_mul(n_out, margin_shift));
                     cand_n = n_out;
                 }
-            } else if ((open_mask & 64) == 0 &&
-                       (a.cloth_side[i] > 0 || !body_inside_lining_host(a, i, inside_hint, cid))) {
-                if (inside_hint >= 0 && d2 < inside_d2) {
+            } else if ((open_mask & 64) == 0 && (strand || a.cloth_side[i] > 0 ||
+                       !body_inside_lining_host(a, i, inside_hint, cid))) {
+                if ((strand || inside_hint >= 0) && d2 < inside_d2) {
                     next_inside = cid + 1;
                     inside_d2 = d2;
                 }
@@ -2353,25 +2590,35 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
                 cand_pt = v3_sub(q, v3_mul(cand_n, margin_shift));
                 Vec3 p_safe = v3_add(p_prev, v3_mul(v_coll, a.dt));
                 Vec3 back = v3_sub(p_safe, p);
-                if (v3_dot(back, pseudo_n) < -1e-5f * avg_e &&
-                    v3_len_sq(back) > fmaxf(d2, 0.16f * avg_e * avg_e)) {
+                if (v3_dot(back, pseudo_n) < -1e-5f * contact_scale &&
+                    v3_len_sq(back) > fmaxf(d2, 0.16f * contact_scale * contact_scale)) {
                     // Use the old point's nearest feature, not the current tangent plane.
                     Vec3 sq;
                     float su, sv, sw, sd2;
+                    const float near_safe = v3_len(v3_sub(p_safe, q)) * 1.05f + solver_margin;
                     int st = find_closest_collider_point_bvh(
-                        p_safe, 1e15f, cid, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
+                        p_safe, 1e15f, cid, true, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
                         a.bvh_min, a.bvh_max, a.bvh_left, a.bvh_right, a.bvh_tri,
-                        &sq, &su, &sv, &sw, &sd2
+                        &sq, &su, &sv, &sw, &sd2, near_safe
                     );
-                    Vec3 sfn, spn, ssn;
-                    int sadj;
-                    bool sopen;
-                    eval_surface_feature_normal(st, su, sv, sw, a.coll_tris, a.coll_raw_to_weld,
-                        a.coll_tri_adj, a.coll_tri_open_mask, a.coll_tri_normals, a.coll_weld_normals,
-                        &sfn, &spn, &ssn, &sadj, &sopen);
-                    if (v3_dot(v3_sub(p_safe, sq), spn) >= 0.0f) {
-                        cand_n = v3_mul(back, 1.0f / v3_len(back));
-                        cand_pt = v3_sub(p_safe, v3_mul(cand_n, solver_margin));
+                    if (st < 0 && near_safe < 1e15f) {
+                        st = find_closest_collider_point_bvh(
+                            p_safe, 1e15f, cid, true, a.coll_tris, a.coll_tri_open_mask, a.coll_pos,
+                            a.bvh_min, a.bvh_max, a.bvh_left, a.bvh_right, a.bvh_tri,
+                            &sq, &su, &sv, &sw, &sd2
+                        );
+                    }
+                    if (st >= 0) {
+                        Vec3 sfn, spn, ssn;
+                        int sadj;
+                        bool sopen;
+                        eval_surface_feature_normal(st, su, sv, sw, a.coll_tris, a.coll_raw_to_weld,
+                            a.coll_tri_adj, a.coll_tri_open_mask, a.coll_tri_normals, a.coll_weld_normals,
+                            &sfn, &spn, &ssn, &sadj, &sopen);
+                        if (v3_dot(v3_sub(p_safe, sq), spn) >= 0.0f) {
+                            cand_n = v3_mul(back, 1.0f / v3_len(back));
+                            cand_pt = v3_sub(p_safe, v3_mul(cand_n, solver_margin));
+                        }
                     }
                 }
             }
@@ -2407,7 +2654,7 @@ extern "C" __global__ void detect_body_contacts_kernel(BodyDetectArgs a, int* __
         }
     }
 
-    body_inside[i] = next_inside;
+    recovery = next_inside;
     a.contact_active[i] = best0_act;
     if (best0_act > 0) {
         store_v3(a.contact_point, i, best0_pt);
@@ -2434,8 +2681,8 @@ extern "C" __global__ void solve_body_contact_planes_kernel(BodySolveArgs a) {
     Vec3 p_prev = load_v3(a.prev_pos, i);
     float margin = fmaxf(1e-6f, gp.collision_margin + gp.cloth_thickness * a.thick_mult[i]);
     float fm = a.fric_mult[i];
-
     if (gp.enable_body_collision) {
+        const bool rest_contacts = use_strand_rest_contacts(gp);
         for (int slot = 0; slot < 2; ++slot) {
             int cidx = i + slot * a.num_verts;
             int act_code = a.contact_active[cidx];
@@ -2446,7 +2693,11 @@ extern "C" __global__ void solve_body_contact_planes_kernel(BodySolveArgs a) {
             float dist_n = v3_dot(v3_sub(p, qc), nc);
 
             if (dist_n < margin) {
-                float pen = fminf(a.max_push_iter, margin - dist_n);
+                // A plane is reused through the substep. Bound its accumulated
+                // positional correction so it cannot pull a rod apart as the
+                // stretch constraints are iterated against the frozen plane.
+                float limit = rest_contacts ? fmaxf(0.0f, 0.08f * gp.avg_edge_length - a.contact_pushed[i]) : a.max_push_iter;
+                float pen = fminf(limit, margin - dist_n);
                 p = v3_add(p, v3_mul(nc, pen));
                 a.contact_pushed[i] += pen;
 

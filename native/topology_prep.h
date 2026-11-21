@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Host Cloth Topology Preprocessor:
+// Host Cloth and Strand Topology Preprocessor:
 //   - Per-Garment Spatial UV-Seam Welding
 //   - Degree-Ordered Graph Coloring (2-Vertex Distance & 4-Vertex Dihedral Hinges)
 //   - True Out-of-Plane Dihedral Angle Bending Hinge Extraction
@@ -8,10 +8,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <queue>
 #include <string>
@@ -63,8 +65,9 @@ struct ColoredEdgeSet {
 
 struct ColoredHingeSet {
     std::vector<int> quads;              // 4 * C: (i0, i1, i2, i3)
-    std::vector<float> rest_info;        // 2 * C: (theta0, h_hinge) (released from CPU after GPU upload)
-    std::vector<float> base_comp_mult;   // C: 1.0f for mesh edges, 2.0f for paired dual quad-diagonal hinges
+    // i2 != i3: (signed theta0, lever in meters). i2 == i3: (rest chord fraction, rest deflection in meters), apex i2.
+    std::vector<float> rest_info;        // 2 * C (released from CPU after GPU upload)
+    std::vector<float> base_comp_mult;   // C: 1.0f normally, 2.0f for paired cloth hinges
     std::vector<int> color_offsets;      // num_colors + 1
     int total_constraints = 0;
     int overflow_offset = 0;
@@ -158,8 +161,7 @@ inline void build_colored_edges(
 
 struct RawDihedralHinge {
     int i0, i1, i2, i3;
-    float theta0;
-    float h_hinge;
+    float r0, r1;
     float base_comp_mult = 1.0f;
 };
 
@@ -179,18 +181,19 @@ inline void build_colored_hinges(
         deg[h.i0] += 1;
         deg[h.i1] += 1;
         deg[h.i2] += 1;
-        deg[h.i3] += 1;
+        if (h.i3 != h.i2) deg[h.i3] += 1;
     }
+    auto degree_sum = [&](const RawDihedralHinge& h) {
+        return deg[h.i0] + deg[h.i1] + deg[h.i2] + (h.i3 != h.i2 ? deg[h.i3] : 0);
+    };
     int max_deg_sum = 0;
     for (int cid = 0; cid < C; ++cid) {
-        const auto& h = raw_hinges[cid];
-        int d = deg[h.i0] + deg[h.i1] + deg[h.i2] + deg[h.i3];
+        int d = degree_sum(raw_hinges[cid]);
         if (d > max_deg_sum) max_deg_sum = d;
     }
     std::vector<int> deg_hist(static_cast<size_t>(max_deg_sum) + 2, 0);
     for (int cid = 0; cid < C; ++cid) {
-        const auto& h = raw_hinges[cid];
-        int d = deg[h.i0] + deg[h.i1] + deg[h.i2] + deg[h.i3];
+        int d = degree_sum(raw_hinges[cid]);
         deg_hist[max_deg_sum - d + 1] += 1;
     }
     for (size_t k = 1; k < deg_hist.size(); ++k) {
@@ -198,8 +201,7 @@ inline void build_colored_hinges(
     }
     std::vector<int> order(C);
     for (int cid = 0; cid < C; ++cid) {
-        const auto& h = raw_hinges[cid];
-        int d = deg[h.i0] + deg[h.i1] + deg[h.i2] + deg[h.i3];
+        int d = degree_sum(raw_hinges[cid]);
         order[deg_hist[max_deg_sum - d]++] = cid;
     }
 
@@ -236,8 +238,8 @@ inline void build_colored_hinges(
         out.quads.push_back(h.i1);
         out.quads.push_back(h.i2);
         out.quads.push_back(h.i3);
-        out.rest_info.push_back(h.theta0);
-        out.rest_info.push_back(h.h_hinge);
+        out.rest_info.push_back(h.r0);
+        out.rest_info.push_back(h.r1);
         out.base_comp_mult.push_back(h.base_comp_mult);
     };
 
@@ -260,7 +262,7 @@ struct PreparedClothTopology {
     int num_sim_verts = 0;
     int num_sim_tris = 0;
     int num_garments = 1;
-    int num_components = 1;
+    int num_components = 1; // nonnegative cloth component IDs own body-side vote rows
     float cloth_avg_edge = 0.015f;
     float cloth_max_tri_radius = 0.015f;
 
@@ -268,6 +270,7 @@ struct PreparedClothTopology {
     std::vector<int> sim_to_render_rep;
     std::vector<int> sim_garment_id;
     std::vector<int> comp_id;
+    std::vector<uint8_t> garment_is_strand;
     std::vector<float> garment_avg_edge;
     std::vector<int> garment_ref_vert;
     std::vector<float> garment_rest_vol;
@@ -284,7 +287,7 @@ struct PreparedClothTopology {
     ColoredEdgeSet sew_set;
 
     std::vector<int> sc_nbr_offsets;
-    std::vector<int> sc_nbr_ids;
+    std::vector<int> sc_nbr_ids; // Sorted 2-ring rows; a leading -1 marks a cloth point without an incident face.
     std::vector<int> tether_anchor;
     std::vector<float> tether_dist;
 };
@@ -306,14 +309,42 @@ inline bool prepare_cloth_topology(
 ) {
     out = PreparedClothTopology{};
     if (num_render_verts <= 0 || !rest_positions || num_tris <= 0 || !tri_indices) {
-        out_err = "Invalid garment mesh topology (verts or triangles empty)";
+        out_err = "Invalid garment topology (vertices or primitives empty)";
         return false;
     }
-    const size_t total_tri_idx = static_cast<size_t>(num_tris) * 3;
-    for (size_t k = 0; k < total_tri_idx; ++k) {
-        int v = tri_indices[k];
-        if (v < 0 || v >= num_render_verts) {
-            out_err = "Garment triangle vertex index out of bounds [0, num_render_verts)";
+    const int num_garments = std::max(1, num_garments_in);
+    out.num_garments = num_garments;
+    out.garment_is_strand.assign(num_garments, 0);
+    auto render_garment = [&](int r) {
+        return render_garment_ids ? std::clamp(render_garment_ids[r], 0, num_garments - 1) : 0;
+    };
+
+    // Classify raw primitives before welding. The repeated last index is reserved
+    // for strands; the face producer must submit distinct indices for a valid face.
+    std::vector<uint8_t> garment_has_faces(num_garments, 0);
+    size_t num_strand_records = 0;
+    for (int t = 0; t < num_tris; ++t) {
+        const int* raw = tri_indices + static_cast<size_t>(t) * 3;
+        for (int k = 0; k < 3; ++k) {
+            if (raw[k] < 0 || raw[k] >= num_render_verts) {
+                out_err = "Garment primitive vertex index out of bounds [0, num_render_verts)";
+                return false;
+            }
+        }
+        if (raw[0] == raw[1] || raw[2] == raw[0]) continue;
+        const int gid = render_garment(raw[0]);
+        if (raw[1] == raw[2]) {
+            if (render_garment(raw[1]) != gid) {
+                out_err = "Strand segment endpoints must belong to the same garment";
+                return false;
+            }
+            out.garment_is_strand[gid] = 1;
+            ++num_strand_records;
+        } else {
+            garment_has_faces[gid] = 1;
+        }
+        if (out.garment_is_strand[gid] && garment_has_faces[gid]) {
+            out_err = "Cloth faces and strand segments must use distinct garment IDs";
             return false;
         }
     }
@@ -328,8 +359,6 @@ inline bool prepare_cloth_topology(
         }
     }
 
-    int num_garments = std::max(1, num_garments_in);
-    out.num_garments = num_garments;
     out.render_to_sim.assign(num_render_verts, -1);
 
     // 1. Per-garment spatial UV-seam welding (never merges vertices across distinct garments)
@@ -350,7 +379,7 @@ inline bool prepare_cloth_topology(
     bool any_weld = false;
     if (garment_weld_tols) {
         for (int g = 0; g < num_garments; ++g) {
-            if (garment_weld_tols[g] > 1e-7f) {
+            if (!out.garment_is_strand[g] && garment_weld_tols[g] > 1e-7f) {
                 any_weld = true;
                 break;
             }
@@ -367,8 +396,9 @@ inline bool prepare_cloth_topology(
     out.sim_pin.reserve(num_render_verts);
 
     for (int r = 0; r < num_render_verts; ++r) {
-        int gid = render_garment_ids ? std::clamp(render_garment_ids[r], 0, num_garments - 1) : 0;
-        float tol = garment_weld_tols ? garment_weld_tols[gid] : 0.0f;
+        int gid = render_garment(r);
+        // Separate curves can have coincident roots without sharing a particle.
+        float tol = garment_weld_tols && !out.garment_is_strand[gid] ? garment_weld_tols[gid] : 0.0f;
         float px = rest_positions[r * 3 + 0];
         float py = rest_positions[r * 3 + 1];
         float pz = rest_positions[r * 3 + 2];
@@ -432,13 +462,25 @@ inline bool prepare_cloth_topology(
     int V = static_cast<int>(out.sim_to_render_rep.size());
     out.num_sim_verts = V;
 
-    // 2. Welded triangles, per-garment area-weighted masses, stretch edges & dihedral hinges
+    // 2. Welded faces and strand segments, lumped masses, stretch edges and hinges.
     out.sim_tris.reserve(static_cast<size_t>(num_tris) * 3);
+    constexpr float reference_density = 0.18f;
+    std::vector<float> area_density(num_garments, reference_density);
+    if (garment_densities) {
+        for (int g = 0; g < num_garments; ++g) {
+            const float d = garment_densities[g];
+            if (out.garment_is_strand[g] && (!(d >= 0.01f) || !std::isfinite(d))) {
+                out_err = "Strand area density must be finite and at least 0.01 kg/m^2";
+                return false;
+            }
+            area_density[g] = std::max(0.01f, d);
+        }
+    }
     std::vector<float> mass(V, 0.0f);
     for (int i = 0; i < V; ++i) {
         int gid = out.sim_garment_id[i];
-        float d = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
-        mass[i] = 1e-5f * d;
+        if (out.garment_is_strand[gid]) continue;
+        mass[i] = 1e-5f * area_density[gid];
     }
 
     struct HalfEdgeEntry {
@@ -448,7 +490,7 @@ inline bool prepare_cloth_topology(
         int dir;
     };
     std::vector<HalfEdgeEntry> raw_half_edges;
-    raw_half_edges.reserve(static_cast<size_t>(num_tris) * 3);
+    raw_half_edges.reserve(static_cast<size_t>(num_tris) * 3 - 2 * num_strand_records);
 
     auto dist3 = [&](int a, int b) -> float {
         float dx = out.sim_pos[a * 3 + 0] - out.sim_pos[b * 3 + 0];
@@ -459,11 +501,18 @@ inline bool prepare_cloth_topology(
 
     std::vector<float> tri_radii;
     tri_radii.reserve(static_cast<size_t>(num_tris));
+    std::vector<uint8_t> sc_has_face(num_strand_records > 0 ? V : 0, 0);
 
     for (int t = 0; t < num_tris; ++t) {
-        int a = out.render_to_sim[tri_indices[t * 3 + 0]];
-        int b = out.render_to_sim[tri_indices[t * 3 + 1]];
-        int c = out.render_to_sim[tri_indices[t * 3 + 2]];
+        const int* raw = tri_indices + static_cast<size_t>(t) * 3;
+        int a = out.render_to_sim[raw[0]];
+        int b = out.render_to_sim[raw[1]];
+        int c = out.render_to_sim[raw[2]];
+        if (raw[0] != raw[1] && raw[1] == raw[2]) {
+            // No opposite face. The same CSR deduplicates reversed or repeated segment records.
+            raw_half_edges.push_back(HalfEdgeEntry{std::min(a, b), std::max(a, b), -1, 0});
+            continue;
+        }
         if (a == b || b == c || c == a) continue;
         int gid = out.sim_garment_id[a];
         if (out.sim_garment_id[b] != gid || out.sim_garment_id[c] != gid) {
@@ -474,6 +523,7 @@ inline bool prepare_cloth_topology(
         out.sim_tris.push_back(a);
         out.sim_tris.push_back(b);
         out.sim_tris.push_back(c);
+        if (!sc_has_face.empty()) sc_has_face[a] = sc_has_face[b] = sc_has_face[c] = 1;
 
         float mx = (out.sim_pos[a * 3 + 0] + out.sim_pos[b * 3 + 0] + out.sim_pos[c * 3 + 0]) * (1.0f / 3.0f);
         float my = (out.sim_pos[a * 3 + 1] + out.sim_pos[b * 3 + 1] + out.sim_pos[c * 3 + 1]) * (1.0f / 3.0f);
@@ -498,8 +548,7 @@ inline bool prepare_cloth_topology(
         float cy = abz * acx - abx * acz;
         float cz = abx * acy - aby * acx;
         float area = 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
-        float density = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
-        float m_third = (area * density) / 3.0f;
+        float m_third = (area * area_density[gid]) / 3.0f;
         mass[a] += m_third;
         mass[b] += m_third;
         mass[c] += m_third;
@@ -511,22 +560,13 @@ inline bool prepare_cloth_topology(
             raw_half_edges.push_back(HalfEdgeEntry{std::min(u, v), std::max(u, v), opp, (u < v) ? 1 : -1});
         }
     }
-    out.num_sim_tris = static_cast<int>(out.sim_tris.size() / 3);
-
-    // Rest geometry statistic; the collision hash measures its reach on live positions.
-    if (!tri_radii.empty()) {
-        size_t p99_idx = std::min(tri_radii.size() - 1, (tri_radii.size() * 99) / 100);
-        std::nth_element(tri_radii.begin(), tri_radii.begin() + p99_idx, tri_radii.end());
-        out.cloth_max_tri_radius = std::max(1e-5f, tri_radii[p99_idx]);
-    }
-
     // Build flat deterministic sorted unique edges via O(V + T) CSR bucket sort (zero per-node mallocs)
     struct HalfEdgeTarget {
         int hi;
         int opp;
         int dir;
     };
-    struct UniqueMeshEdge {
+    struct UniqueStructuralEdge {
         int u;
         int v;
         int opp0;
@@ -550,8 +590,8 @@ inline bool prepare_cloth_topology(
         std::vector<int>().swap(he_write);
     }
 
-    std::vector<UniqueMeshEdge> unique_edges;
-    unique_edges.reserve(he_csr.size() / 2 + 16);
+    std::vector<UniqueStructuralEdge> unique_edges;
+    unique_edges.reserve((he_csr.size() + num_strand_records) / 2 + 16);
     std::vector<int> edge_u_offsets(static_cast<size_t>(V) + 1, 0);
     for (int u = 0; u < V; ++u) {
         edge_u_offsets[u] = static_cast<int>(unique_edges.size());
@@ -593,7 +633,7 @@ inline bool prepare_cloth_topology(
                 ++idx;
             }
             uint8_t manifold_int = (inc_cnt == 2 && opp1 >= 0 && dir_sum == 0) ? 1 : 0;
-            unique_edges.push_back(UniqueMeshEdge{u, v, opp0, opp1, manifold_int});
+            unique_edges.push_back(UniqueStructuralEdge{u, v, opp0, opp1, manifold_int});
         }
     }
     edge_u_offsets[V] = static_cast<int>(unique_edges.size());
@@ -602,7 +642,7 @@ inline bool prepare_cloth_topology(
         std::vector<int>().swap(he_offsets);
     }
 
-    auto find_mesh_edge_idx = [&](int a, int b) -> int {
+    auto find_structural_edge_idx = [&](int a, int b) -> int {
         int lo = std::min(a, b);
         int hi = std::max(a, b);
         int beg = edge_u_offsets[lo];
@@ -614,8 +654,8 @@ inline bool prepare_cloth_topology(
         }
         return -1;
     };
-    auto has_mesh_edge = [&](int a, int b) -> bool {
-        return find_mesh_edge_idx(a, b) >= 0;
+    auto has_structural_edge = [&](int a, int b) -> bool {
+        return find_structural_edge_idx(a, b) >= 0;
     };
 
     auto tri_area3 = [&](int a, int b, int c) -> float {
@@ -631,21 +671,21 @@ inline bool prepare_cloth_topology(
         return 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
     };
 
-    const size_t num_mesh_edges = unique_edges.size();
+    const size_t num_edges = unique_edges.size();
     std::vector<std::pair<int, int>> stretch_edges;
     std::vector<float> stretch_lengths;
-    stretch_edges.reserve(num_mesh_edges + num_mesh_edges / 3);
-    stretch_lengths.reserve(num_mesh_edges + num_mesh_edges / 3);
+    stretch_edges.reserve(num_edges + num_edges / 3);
+    stretch_lengths.reserve(num_edges + num_edges / 3);
 
     std::vector<RawDihedralHinge> dihedral_hinges;
-    dihedral_hinges.reserve(num_mesh_edges * 2);
+    dihedral_hinges.reserve(num_edges * 2);
 
     // Flat O(1) per-vertex linked list for shear-diagonal deduplication (replaces unordered_map)
     std::vector<int> shear_head(V, -1);
     std::vector<int> shear_next;
     std::vector<int> shear_hi;
-    shear_next.reserve(num_mesh_edges / 3 + 16);
-    shear_hi.reserve(num_mesh_edges / 3 + 16);
+    shear_next.reserve(num_edges / 3 + 16);
+    shear_hi.reserve(num_edges / 3 + 16);
 
     auto eval_rest_hinge = [&](int a, int b, int o0, int o1, float elen, float& out_cos, float& out_theta0, float& out_h) -> bool {
         float ex = out.sim_pos[b * 3 + 0] - out.sim_pos[a * 3 + 0];
@@ -671,9 +711,19 @@ inline bool prepare_cloth_topology(
         float n2z = d3x * ey - d3y * ex;
         float a2 = std::sqrt(n2x * n2x + n2y * n2y + n2z * n2z);
 
-        if (a1 <= 1e-10f || a2 <= 1e-10f) return false;
-        float h = 0.5f * ((a1 + a2) / elen);
-        if (h <= 1e-6f) return false;
+        const bool strand = out.garment_is_strand[out.sim_garment_id[a]] != 0;
+        // For osculating planes, use the smaller altitude (bounded by the shared
+        // edge) so a long outer segment cannot dominate the shorter plane's gradient.
+        float h;
+        if (strand) {
+            const float area = std::min(a1, a2);
+            if (area < 1e-18f) return false; // Same absolute floor as the device; its square stays normal.
+            h = std::min(elen, area / elen);
+        } else {
+            if (a1 <= 1e-10f || a2 <= 1e-10f) return false;
+            h = 0.5f * ((a1 + a2) / elen);
+            if (h <= 1e-6f) return false;
+        }
 
         n1x /= a1; n1y /= a1; n1z /= a1;
         n2x /= a2; n2y /= a2; n2z /= a2;
@@ -699,7 +749,7 @@ inline bool prepare_cloth_topology(
         int i2 = std::min(o0, o1);
         int i3 = std::max(o0, o1);
         float elen = dist3(i0, i1);
-        if (elen <= 1e-6f) return false;
+        if (elen <= 1e-6f && !out.garment_is_strand[out.sim_garment_id[i0]]) return false;
         float cos_h = 0.0f, th0 = 0.0f, hh = 0.0f;
         if (!eval_rest_hinge(i0, i1, i2, i3, elen, cos_h, th0, hh)) return false;
         out_h = RawDihedralHinge{i0, i1, i2, i3, th0, hh, mult};
@@ -708,8 +758,8 @@ inline bool prepare_cloth_topology(
 
     // Pass 2a: Detect split-quad internal diagonals first so both quad mass lumping
     // and perimeter rung hinges are 100% invariant to '/' vs '\' triangulation.
-    std::vector<uint8_t> is_diag_edge(num_mesh_edges, 0);
-    gpuxpbd_parallel_for_range(num_mesh_edges, 16384, [&](size_t e_beg, size_t e_end) {
+    std::vector<uint8_t> is_diag_edge(num_edges, 0);
+    gpuxpbd_parallel_for_range(num_edges, 16384, [&](size_t e_beg, size_t e_end) {
         for (size_t e_idx = e_beg; e_idx < e_end; ++e_idx) {
             const auto& ue = unique_edges[e_idx];
             if (!ue.is_manifold_interior || ue.opp0 < 0 || ue.opp1 < 0) continue;
@@ -719,45 +769,161 @@ inline bool prepare_cloth_topology(
             int s_hi = std::max(ue.opp0, ue.opp1);
             float cross_len = dist3(s_lo, s_hi);
             if (cross_len <= 1e-6f || cross_len < 0.78f * len || cross_len > 1.22f * len) continue;
-            if (has_mesh_edge(s_lo, s_hi)) continue;
+            if (has_structural_edge(s_lo, s_hi)) continue;
             float cos_t = 0.0f, th0 = 0.0f, hh = 0.0f;
             if (eval_rest_hinge(ue.u, ue.v, s_lo, s_hi, len, cos_t, th0, hh) && cos_t > 0.80f) {
                 is_diag_edge[e_idx] = 1;
             }
         }
     });
-    // A recognized split quad contributes its perimeter, independent of its split.
-    out.sc_edge_pairs.reserve(num_mesh_edges * 2);
-    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+    // One simulated curve represents a guide lock, not an individual fiber.
+    constexpr float strand_effective_width = 0.0025f;
+    constexpr float strand_min_length = 1e-8f;
+    std::vector<std::array<int, 2>> strand_neighbors(num_strand_records > 0 ? V : 0, std::array<int, 2>{-1, -1});
+    std::vector<int> coincident_parent;
+    auto coincident_root = [&](int v) {
+        while (coincident_parent[v] >= 0) {
+            const int p = coincident_parent[v];
+            if (coincident_parent[p] >= 0) coincident_parent[v] = coincident_parent[p];
+            v = p;
+        }
+        return v;
+    };
+    auto add_strand_neighbor = [&](int u, int v) {
+        auto& nbr = strand_neighbors[u];
+        if (nbr[0] < 0) nbr[0] = v;
+        else if (nbr[1] < 0) nbr[1] = v;
+        else return false;
+        return true;
+    };
+
+    // A recognized split quad contributes its perimeter; a strand contributes its capsule once.
+    out.sc_edge_pairs.reserve(num_edges * 2);
+    for (size_t e_idx = 0; e_idx < num_edges; ++e_idx) {
         if (is_diag_edge[e_idx]) continue;
-        out.sc_edge_pairs.push_back(unique_edges[e_idx].u);
-        out.sc_edge_pairs.push_back(unique_edges[e_idx].v);
+        const auto& ue = unique_edges[e_idx];
+        const int u = ue.u, v = ue.v;
+        const int gid = out.sim_garment_id[u];
+        if (!out.garment_is_strand[gid]) {
+            out.sc_edge_pairs.push_back(u);
+            out.sc_edge_pairs.push_back(v);
+            continue;
+        }
+        const float len = dist3(u, v);
+        if (!std::isfinite(len)) {
+            out_err = "Strand segment rest length must be finite";
+            return false;
+        }
+        if (!add_strand_neighbor(u, v) || !add_strand_neighbor(v, u)) {
+            out_err = "Strand vertices may have at most two structural neighbours";
+            return false;
+        }
+        if (len < strand_min_length) {
+            // Keep the link as a hard zero-rest stretch constraint, but it has no capsule or mass.
+            if (coincident_parent.empty()) coincident_parent.assign(V, -1);
+            int a = coincident_root(u), b = coincident_root(v);
+            if (a != b) {
+                if (coincident_parent[a] > coincident_parent[b]) std::swap(a, b);
+                coincident_parent[a] += coincident_parent[b];
+                coincident_parent[b] = a;
+            }
+            continue;
+        }
+        out.sc_edge_pairs.push_back(u);
+        out.sc_edge_pairs.push_back(v);
+        out.sim_tris.push_back(u);
+        out.sim_tris.push_back(v);
+        out.sim_tris.push_back(v);
+        tri_radii.push_back(0.5f * len);
+        const float half_mass = (0.5f * len) * (strand_effective_width * area_density[gid]);
+        mass[u] += half_mass;
+        mass[v] += half_mass;
     }
-    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+    out.num_sim_tris = static_cast<int>(out.sim_tris.size() / 3);
+
+    // Rest geometry statistic; the collision hash measures its reach on live positions.
+    if (!tri_radii.empty()) {
+        size_t p99_idx = std::min(tri_radii.size() - 1, (tri_radii.size() * 99) / 100);
+        std::nth_element(tri_radii.begin(), tri_radii.begin() + p99_idx, tri_radii.end());
+        out.cloth_max_tri_radius = std::max(1e-5f, tri_radii[p99_idx]);
+    }
+
+    for (size_t e_idx = 0; e_idx < num_edges; ++e_idx) {
         if (!is_diag_edge[e_idx]) continue;
         const auto& ue = unique_edges[e_idx];
         // Symmetrize lumped vertex mass across both triangulations of the quad (1/4 area per corner on rectangles)
         int i0 = ue.u, i1 = ue.v, i2 = ue.opp0, i3 = ue.opp1;
         int gid = out.sim_garment_id[i0];
-        float density = garment_densities ? std::max(0.01f, garment_densities[gid]) : 0.18f;
         float a_cur0 = tri_area3(i0, i1, i2);
         float a_cur1 = tri_area3(i0, i1, i3);
         float a_alt0 = tri_area3(i2, i3, i0);
         float a_alt1 = tri_area3(i2, i3, i1);
-        float half_d3 = (0.5f * density) * (1.0f / 3.0f);
+        float half_d3 = (0.5f * area_density[gid]) * (1.0f / 3.0f);
         mass[i0] += half_d3 * (a_alt0 - (a_cur0 + a_cur1));
         mass[i1] += half_d3 * (a_alt1 - (a_cur0 + a_cur1));
         mass[i2] += half_d3 * ((a_alt0 + a_alt1) - a_cur0);
         mass[i3] += half_d3 * ((a_alt0 + a_alt1) - a_cur1);
     }
 
+    if (!coincident_parent.empty()) {
+        // Split a coincident knot's incident mass among its copies without changing the lock's total mass.
+        std::vector<double> knot_mass(V, 0.0);
+        for (int i = 0; i < V; ++i) {
+            if (coincident_parent[i] != -1) knot_mass[coincident_root(i)] += mass[i];
+        }
+        for (int i = 0; i < V; ++i) {
+            if (coincident_parent[i] == -1) continue;
+            const int root = coincident_root(i);
+            mass[i] = static_cast<float>(knot_mass[root] / -coincident_parent[root]);
+        }
+        std::vector<int>().swap(coincident_parent);
+    }
+
     out.inv_mass.resize(V, 0.0f);
     for (int i = 0; i < V; ++i) {
-        out.inv_mass[i] = 1.0f / std::max(mass[i], 1e-7f);
+        if (out.garment_is_strand[out.sim_garment_id[i]]) {
+            if (!std::isfinite(mass[i])) {
+                out_err = "Strand vertex mass is not finite";
+                return false;
+            }
+            // A sample without incident arclength follows its input target; it is not a loose particle.
+            if (mass[i] > 0.0f) out.inv_mass[i] = 1.0f / mass[i];
+        } else {
+            out.inv_mass[i] = 1.0f / std::max(mass[i], 1e-7f);
+        }
+    }
+
+    std::vector<uint8_t> strand_has_rest_plane(strand_neighbors.size(), 0);
+    for (int v = 0; v < static_cast<int>(strand_neighbors.size()); ++v) {
+        const auto [u, w] = strand_neighbors[v];
+        if (w < 0 || has_structural_edge(u, w)) continue; // A three-edge loop is already rigid in stretch.
+        const int lo = std::min(u, w), hi = std::max(u, w);
+        const float len0 = dist3(lo, v), len1 = dist3(v, hi);
+        if (std::min(len0, len1) < strand_min_length) continue; // A coincident link defines no tangent.
+        const float t = len0 / (len0 + len1);
+        if (!(t > 0.0f && t < 1.0f)) {
+            out_err = "Strand bend rest edge length ratio is outside float precision";
+            return false;
+        }
+        float a[3], b[3];
+        float bend2 = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            a[k] = (out.sim_pos[v * 3 + k] - out.sim_pos[lo * 3 + k]) / len0;
+            b[k] = (out.sim_pos[hi * 3 + k] - out.sim_pos[v * 3 + k]) / len1;
+            const float d = a[k] - b[k];
+            bend2 += d * d;
+        }
+        const float d0 = bend2 > 1e-12f ? (t * len1) * std::sqrt(bend2) : 0.0f;
+        dihedral_hinges.push_back(RawDihedralHinge{lo, hi, v, v, t, d0});
+
+        const float nx = a[1] * b[2] - a[2] * b[1];
+        const float ny = a[2] * b[0] - a[0] * b[2];
+        const float nz = a[0] * b[1] - a[1] * b[0];
+        strand_has_rest_plane[v] = nx * nx + ny * ny + nz * nz > 1e-4f; // |sin(turn)| > 0.01
     }
 
     auto resolve_quad_rung = [&](int u, int v, int opp, int& out_qu, int& out_qv) -> bool {
-        int d_u = find_mesh_edge_idx(u, opp);
+        int d_u = find_structural_edge_idx(u, opp);
         if (d_u >= 0 && is_diag_edge[static_cast<size_t>(d_u)]) {
             const auto& de = unique_edges[static_cast<size_t>(d_u)];
             if (de.opp0 == v || de.opp1 == v) {
@@ -766,7 +932,7 @@ inline bool prepare_cloth_topology(
                 return true;
             }
         }
-        int d_v = find_mesh_edge_idx(v, opp);
+        int d_v = find_structural_edge_idx(v, opp);
         if (d_v >= 0 && is_diag_edge[static_cast<size_t>(d_v)]) {
             const auto& de = unique_edges[static_cast<size_t>(d_v)];
             if (de.opp0 == u || de.opp1 == u) {
@@ -782,14 +948,27 @@ inline bool prepare_cloth_topology(
 
     // Pass 2b: Emit stretch edges (unilateral dual diagonals on split quads, bilateral perimeter edges)
     // and triangulation-invariant dihedral hinges (paired dual-diagonal + paired perimeter rung hinges).
-    for (size_t e_idx = 0; e_idx < num_mesh_edges; ++e_idx) {
+    for (size_t e_idx = 0; e_idx < num_edges; ++e_idx) {
         const auto& ue = unique_edges[e_idx];
         int u = ue.u;
         int v = ue.v;
         float len = dist3(u, v);
+        const bool strand = out.garment_is_strand[out.sim_garment_id[u]] != 0;
         size_t mesh_stretch_idx = stretch_lengths.size();
         stretch_edges.emplace_back(u, v);
-        stretch_lengths.push_back(len);
+        stretch_lengths.push_back(strand && len < strand_min_length ? 0.0f : len);
+
+        if (strand) {
+            if (strand_has_rest_plane[u] && strand_has_rest_plane[v]) {
+                const auto [u0, u1] = strand_neighbors[u];
+                const auto [v0, v1] = strand_neighbors[v];
+                RawDihedralHinge torsion{};
+                if (make_canonical_hinge(u, v, u0 == v ? u1 : u0, v0 == u ? v1 : v0, 1.0f, torsion)) {
+                    dihedral_hinges.push_back(torsion);
+                }
+            }
+            continue;
+        }
 
         if (ue.opp0 >= 0 && ue.opp1 >= 0 && len > 1e-6f) {
             if (is_diag_edge[e_idx]) {
@@ -847,6 +1026,8 @@ inline bool prepare_cloth_topology(
         std::vector<int>().swap(shear_next);
         std::vector<int>().swap(shear_hi);
         std::vector<uint8_t>().swap(is_diag_edge);
+        std::vector<std::array<int, 2>>().swap(strand_neighbors);
+        std::vector<uint8_t>().swap(strand_has_rest_plane);
     }
 
     // Canonical O(V + C) bucket sort of stretch_edges and dihedral_hinges so constraint coloring
@@ -953,15 +1134,17 @@ inline bool prepare_cloth_topology(
     std::vector<int> g_edge_cnt(num_garments, 0);
     for (size_t k = 0; k < stretch_edges.size(); ++k) {
         double alen = static_cast<double>(std::abs(stretch_lengths[k]));
-        stretch_len_sum += alen;
         int gid = out.sim_garment_id[stretch_edges[k].first];
+        if (alen == 0.0 && out.garment_is_strand[gid]) continue;
+        stretch_len_sum += alen;
         g_edge_sum[gid] += alen;
         g_edge_cnt[gid] += 1;
     }
 
-    out.cloth_avg_edge = stretch_lengths.empty()
+    const int num_measured_edges = std::accumulate(g_edge_cnt.begin(), g_edge_cnt.end(), 0);
+    out.cloth_avg_edge = num_measured_edges == 0
         ? 0.015f
-        : static_cast<float>(stretch_len_sum / static_cast<double>(stretch_lengths.size()));
+        : static_cast<float>(stretch_len_sum / static_cast<double>(num_measured_edges));
     out.garment_avg_edge.resize(num_garments, out.cloth_avg_edge);
     for (int g = 0; g < num_garments; ++g) {
         if (g_edge_cnt[g] > 0) {
@@ -984,7 +1167,7 @@ inline bool prepare_cloth_topology(
             if (u == v) continue;
             int s_lo = std::min(u, v);
             int s_hi = std::max(u, v);
-            if (!has_mesh_edge(s_lo, s_hi)) {
+            if (!has_structural_edge(s_lo, s_hi)) {
                 bool seen = false;
                 for (int cur = sew_head[s_lo]; cur != -1; cur = sew_next[cur]) {
                     if (sew_hi[cur] == s_hi) {
@@ -1023,6 +1206,7 @@ inline bool prepare_cloth_topology(
         std::vector<int> g_edge_total(num_garments, 0);
         for (const auto& ue : unique_edges) {
             int gid = out.sim_garment_id[ue.u];
+            if (out.garment_is_strand[gid]) continue;
             g_edge_total[gid] += 1;
             if (!ue.is_manifold_interior) {
                 g_bad_edge_cnt[gid] += 1;
@@ -1079,7 +1263,7 @@ inline bool prepare_cloth_topology(
     }
     {
         std::vector<int>().swap(edge_u_offsets);
-        std::vector<UniqueMeshEdge>().swap(unique_edges);
+        std::vector<UniqueStructuralEdge>().swap(unique_edges);
     }
 
 #if defined(__APPLE__)
@@ -1135,25 +1319,33 @@ inline bool prepare_cloth_topology(
     out.comp_id.assign(V, -1);
     int num_comps = 0;
     {
+        // Strand-only components still have distinct IDs for 2-ring exclusion, but need no BVH votes.
+        int strand_comp = -2;
         std::vector<int> bfs_q;
         bfs_q.reserve(V);
         for (int start = 0; start < V; ++start) {
-            if (out.comp_id[start] >= 0) continue;
-            out.comp_id[start] = num_comps;
+            if (out.comp_id[start] != -1) continue;
+            out.comp_id[start] = 0;
             bfs_q.clear();
             bfs_q.push_back(start);
             size_t head = 0;
+            bool has_cloth = false;
             while (head < bfs_q.size()) {
                 int u = bfs_q[head++];
+                has_cloth |= !out.garment_is_strand[out.sim_garment_id[u]];
                 for (int p = ring1_off[u]; p < ring1_off[u + 1]; ++p) {
                     int nb = ring1_nbrs[p];
-                    if (out.comp_id[nb] < 0) {
-                        out.comp_id[nb] = num_comps;
+                    if (out.comp_id[nb] == -1) {
+                        out.comp_id[nb] = 0;
                         bfs_q.push_back(nb);
                     }
                 }
             }
-            num_comps += 1;
+            const int comp = has_cloth ? num_comps++ : strand_comp--;
+            for (int v : bfs_q) {
+                out.comp_id[v] = out.garment_is_strand[out.sim_garment_id[v]] && out.inv_mass[v] == 0.0f
+                    ? std::numeric_limits<int>::min() : comp;
+            }
         }
     }
     out.num_components = std::max(1, num_comps);
@@ -1183,6 +1375,9 @@ inline bool prepare_cloth_topology(
             for (size_t iv = v_beg; iv < v_end; ++iv) {
                 int i = static_cast<int>(iv);
                 int klen = 0;
+                if (!sc_has_face.empty() && !sc_has_face[iv] && !out.garment_is_strand[out.sim_garment_id[i]]) {
+                    inline_buf[klen++] = -1;
+                }
                 bool use_overflow = false;
 
                 auto push_unique = [&](int cand) {

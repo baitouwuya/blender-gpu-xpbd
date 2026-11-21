@@ -216,19 +216,20 @@ public:
         int nct = c.num_coll_tris;
         int nwv = c.num_weld_coll_verts;
         if (nv > 0 && ncv > 0 && nct > 0 && nwv > 0) {
-            ClothSidePush pc{nv, c.num_cloth_components, pack_cloth_side_pass(c.collider_component_count(), 0), c.max_coll_tri_margin};
+            ClothSidePush pc{nv, c.num_cloth_components, pack_cloth_side_pass(c.num_solid_comps, 0),
+                             c.max_coll_tri_margin, c.num_coll_comps};
             void* side_args[] = {
-                &pc.num_verts, &pc.rc_slots, &pc.pass, &pc.max_coll_margin, &state.pos.ptr,
+                &pc.num_verts, &pc.rc_slots, &pc.pass, &pc.max_coll_margin, &pc.num_coll_comps, &state.pos.ptr,
                 &coll.coll_tris.ptr, &coll.coll_raw_to_weld.ptr, &coll.coll_tri_adj.ptr, &coll.coll_tri_open_mask.ptr,
                 &coll.coll_pos.ptr, &coll.coll_tri_normals.ptr, &coll.coll_weld_normals.ptr,
                 &coll.bvh_min.ptr, &coll.bvh_max.ptr, &coll.bvh_left.ptr, &coll.bvh_right.ptr, &coll.bvh_tri.ptr,
                 &sc.comp_id.ptr, &coll.rest_clearance.ptr,
                 &state.garment_id.ptr, &state.garment_configs.ptr, &state.thick_mult.ptr, &coll.coll_tri_mat.ptr
             };
-            launch_1d(fn_init_cloth_side, c.num_cloth_components, side_args);
+            if (c.num_solid_comps != 0) launch_1d(fn_init_cloth_side, c.num_cloth_components, side_args);
             pc.rc_slots = c.collider_rc_slots();
             for (int pass_op = 1; pass_op <= 2; ++pass_op) {
-                pc.pass = pack_cloth_side_pass(c.collider_component_count(), pass_op);
+                pc.pass = pack_cloth_side_pass(c.num_solid_comps, pass_op);
                 launch_1d(fn_init_cloth_side, nv, side_args);
             }
         }
@@ -244,10 +245,6 @@ public:
     ) override {
         if (c.num_sim_tris > self_collision_max_tris) {
             g_last_error = "Cloth triangle count exceeds the self-collision scan index capacity";
-            return false;
-        }
-        if (c.collider_component_count() > max_cloth_side_packed_coll_components) {
-            g_last_error = "Collider component count exceeds the cloth-side push-constant packing limit";
             return false;
         }
         if (!g_cuda.load(g_last_error)) return false;
@@ -440,10 +437,8 @@ public:
         ok &= sc.sh_garment_padding.upload(sh_padding.data(), sh_padding.size() * sizeof(float), stream);
         ok &= sc.sh_block_sums.alloc(2048 * sizeof(int));
         ok &= sc.sh_sorted_refs.alloc(std::max(sizeof(uint32_t) * 4, self_collision_reference_bytes(c.num_sim_tris)));
-        const size_t comp_bytes = cloth_component_bytes(V, c.num_cloth_components, c.collider_component_count());
-        std::vector<int> components(comp_bytes / sizeof(int));
-        std::copy(topo.comp_id.begin(), topo.comp_id.end(), components.begin());
-        ok &= sc.comp_id.upload(components.data(), comp_bytes, stream);
+        const auto components = c.make_cloth_components(topo, coll_prep);
+        ok &= sc.comp_id.upload(components.data(), components.size() * sizeof(int), stream);
         sc.num_edges = static_cast<int>(topo.sc_edge_pairs.size() / 2);
         if (sc.num_edges > 0) ok &= sc.sc_edge_pairs.upload(topo.sc_edge_pairs.data(), topo.sc_edge_pairs.size() * sizeof(int), stream);
         ok &= sc.sc_nbr_offsets.upload(topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int), stream);
@@ -835,7 +830,7 @@ public:
 
         const SelfCollisionBounds bounds = c.self_collision_bounds();
         bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
-        int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
+        int hc = has_coll ? (c.has_varied_coll_tri_margin ? 3 : (c.num_coll_comps > 1 ? 2 : 1)) : 0;
 
         float avg_e = std::max(1e-5f, c.cloth_avg_edge);
         float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
@@ -908,7 +903,8 @@ public:
             sc_args.max_eff_diam = bounds.max_diameter;
             sc_args.inv_cell_size = SelfCollisionBounds::inter_floor;
             sc_args.query_reach = SelfCollisionBounds::intra_cap;
-            launch_typed_1d(fn_sh_solve_sc, nv, sc_args);
+            if (c.self_collision_needs_point_pass(inter_only != 0, bounds.any_inter))
+                launch_typed_1d(fn_sh_solve_sc, nv, sc_args);
 
             if (include_ee && (inter_only ? bounds.any_inter : bounds.any_intra || bounds.any_inter) && sc.num_edges > 0) {
                 sc_args.num_items = sc.num_edges;
@@ -1000,7 +996,7 @@ public:
                 det.prev_pos = state.prev_pos.ptr;
                 det.component_id = sc.comp_id.ptr;
                 det.cloth_side = sc.comp_id.ptr + static_cast<size_t>(nv) * sizeof(int);
-                det.component_votes = sc.comp_id.ptr + static_cast<size_t>(nv) * 3 * sizeof(int);
+                det.component_votes = sc.comp_id.ptr + c.cloth_component_vote_offset() * sizeof(int);
                 det.rest_clearance = coll.rest_clearance.ptr;
                 det.coll_tris = coll.coll_tris.ptr;
                 det.coll_raw_to_weld = coll.coll_raw_to_weld.ptr;
@@ -1028,7 +1024,8 @@ public:
                 det.dt = sub_dt;
                 det.cloth_avg_edge = avg_e;
                 det.max_coll_margin = c.max_coll_tri_margin;
-                det.num_coll_comps = c.collider_component_count();
+                det.num_coll_comps = c.num_coll_comps;
+                det.num_solid_comps = c.num_solid_comps;
                 CUdeviceptr inside = sc.comp_id.ptr + static_cast<size_t>(nv) * 2 * sizeof(int);
                 void* det_args[] = {&det, &inside};
                 launch_1d(fn_detect_contacts, nv, det_args);

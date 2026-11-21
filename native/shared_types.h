@@ -352,6 +352,7 @@ struct BodyDetectArgs {
     float cloth_avg_edge;
     float max_coll_margin;
     int num_coll_comps;
+    int num_solid_comps;
 };
 
 struct VolAccumArgs {

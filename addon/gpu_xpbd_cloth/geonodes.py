@@ -37,17 +37,23 @@ from .core.binding import (
     GpuXpbdGarmentConfig,
     GpuXpbdParams,
 )
+from .core.hair_guides import DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES, remove_mesh_cache_modifier
 from .core.realtime import AdaptiveStepController
+from .core.session import has_active_sessions
 from .i18n import get_ui_language, tr_iface, tr_rpt
 
 NG_CLOTH_DYNAMICS = "GPU Cloth Dynamics"
+NG_HAIR_DYNAMICS = "GPU Hair Dynamics"
+NG_HAIR_CACHE_BRIDGE = ".GPU_XPBD_Hair_Cache"
+NG_HAIR_CARRIER_DEFORM = ".GPU_XPBD_Hair_Carrier_Deform"
 NG_COLLIDER = "GPU Collider"
 NG_PIN_POSITIONS = "GPU Pin Positions"
 NATIVE_BLENDER_CLOTH_GROUP_NAMES = {"Cloth Dynamics", "Cloth Dynamics (Experimental)"}
+NATIVE_BLENDER_HAIR_GROUP_NAMES = {"Hair Dynamics", "Hair Dynamics (Experimental)"}
 NATIVE_BLENDER_COLLIDER_GROUP_NAMES = {"Collider"}
 
-GN_SCHEMA_VERSION = 4
+GN_SCHEMA_VERSION = 9
 
 ATTR_PIN = "_gpuxpbd_pin"
 ATTR_STRETCH = "_gpuxpbd_stretch"
@@ -892,7 +898,7 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     ng.links.new(_out_sock(in_err_attr, "Attribute"), _in_sock(samp_err, "Value"))
     ng.links.new(_out_sock(in_idx, "Index"), _in_sock(samp_err, "Index"))
 
-    # Fast Live/Cache True-branch: bypasses all 5 `_gpuxpbd_*` StoreNamedAttribute nodes & wildcard RemoveAttribute!
+    # A valid live/cache carrier bypasses all seven solver field stores.
     set_pos = ng.nodes.new("GeometryNodeSetPosition")
     set_pos.location = (580, 60)
     ng.links.new(gin.outputs["Geometry"], _in_sock(set_pos, "Geometry"))
@@ -913,6 +919,944 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     ng.links.new(and_2.outputs[0], _in_sock(sw_err, "Switch"))
     ng.links.new(_out_sock(samp_err, "Value"), _in_sock(sw_err, "True"))
     ng.links.new(_out_sock(sw_err, "Output"), gout.inputs["Residual Error"])
+
+    return ng
+
+
+def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
+    """Shared direct-cache and guide-skinning graph for both Curves modifiers."""
+    ng = bpy.data.node_groups.get((NG_HAIR_CARRIER_DEFORM, None))
+    if ng is not None and ng.get("gpuxpbd_schema") == GN_SCHEMA_VERSION:
+        return ng
+    if ng is None:
+        ng = bpy.data.node_groups.new(NG_HAIR_CARRIER_DEFORM, "GeometryNodeTree")
+    ng.nodes.clear()
+    mig = _NodeInterfaceMigrator(ng)
+    mig.ensure_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    mig.ensure_socket("Residual Error", in_out="OUTPUT", socket_type="NodeSocketFloat", attribute_domain="POINT")
+    mig.ensure_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    mig.ensure_socket("Rest Groom", in_out="INPUT", socket_type="NodeSocketGeometry")
+    mig.ensure_socket("Carrier", in_out="INPUT", socket_type="NodeSocketObject", force_non_field=True)
+    mig.ensure_socket("Cache Active", in_out="INPUT", socket_type="NodeSocketBool", force_non_field=True)
+
+    frame = None
+    cell = 0
+
+    def stage(label, x):
+        nonlocal frame, cell
+        frame = ng.nodes.new("NodeFrame")
+        frame.label = label
+        frame.location = (x, 0)
+        cell = 0
+
+    def node(kind, **props):
+        nonlocal cell
+        nd = ng.nodes.new(kind)
+        for key, value in props.items():
+            setattr(nd, key, value)
+        nd.parent = frame
+        nd.location = ((cell // 6) * 185, -(cell % 6) * 235)
+        cell += 1
+        return nd
+
+    def wire(dst, value):
+        if isinstance(value, bpy.types.NodeSocket):
+            ng.links.new(value, dst)
+        elif value is not None:
+            dst.default_value = value
+
+    def math_node(operation, a, b):
+        nd = node("ShaderNodeMath", operation=operation)
+        wire(nd.inputs[0], a)
+        wire(nd.inputs[1], b)
+        return nd.outputs[0]
+
+    def integer(operation, a, b=None):
+        nd = node("FunctionNodeIntegerMath", operation=operation)
+        wire(nd.inputs[0], a)
+        if b is not None:
+            wire(nd.inputs[1], b)
+        return nd.outputs[0]
+
+    def vector(operation, a, b=None):
+        nd = node("ShaderNodeVectorMath", operation=operation)
+        wire(nd.inputs[0], a)
+        wire(nd.inputs["Scale"] if operation == "SCALE" else nd.inputs[1], b)
+        return _out_sock(nd, "Value" if operation in {"LENGTH", "DISTANCE", "DOT_PRODUCT"} else "Vector")
+
+    def compare(data_type, operation, a, b):
+        nd = node("FunctionNodeCompare", data_type=data_type, operation=operation)
+        wire(_in_sock(nd, "A"), a)
+        wire(_in_sock(nd, "B"), b)
+        return nd.outputs["Result"]
+
+    def both(a, b):
+        nd = node("FunctionNodeBooleanMath", operation="AND")
+        wire(nd.inputs[0], a)
+        wire(nd.inputs[1], b)
+        return nd.outputs[0]
+
+    def switch(socket_type, condition, off, on):
+        nd = node("GeometryNodeSwitch", input_type=socket_type)
+        for key, value in (("Switch", condition), ("False", off), ("True", on)):
+            wire(_in_sock(nd, key), value)
+        return nd.outputs[0]
+
+    def named(data_type, name):
+        nd = node("GeometryNodeInputNamedAttribute", data_type=data_type)
+        nd.inputs["Name"].default_value = name
+        return _out_sock(nd, "Attribute")
+
+    def sample(geo, data_type, field, at, domain="POINT"):
+        nd = node("GeometryNodeSampleIndex", data_type=data_type, domain=domain, clamp=False)
+        for key, value in (("Geometry", geo), ("Value", field), ("Index", at)):
+            wire(_in_sock(nd, key), value)
+        return _out_sock(nd, "Value")
+
+    def capture(geo, domain, *items):
+        nd = node("GeometryNodeCaptureAttribute", domain=domain)
+        wire(nd.inputs["Geometry"], geo)
+        for data_type, label, _ in items:
+            nd.capture_items.new(data_type, label)
+        for _, label, field in items:
+            wire(nd.inputs[label], field)
+        return nd.outputs["Geometry"], tuple(nd.outputs[label] for _, label, _ in items)
+
+    def lerp(a, b, f):
+        # Same interpolation as the CPU gather, including the exactly equal case.
+        return vector("ADD", a, vector("SCALE", vector("SUBTRACT", b, a), f))
+
+    def axes(tangent, lateral):
+        nd = node("FunctionNodeAxesToRotation", primary_axis="X", secondary_axis="Y")
+        wire(nd.inputs["Primary Axis"], tangent)
+        wire(nd.inputs["Secondary Axis"], lateral)
+        return nd.outputs[0]
+
+    def align(rotation, tangent, factor=None):
+        nd = node("FunctionNodeAlignRotationToVector", axis="X", pivot_axis="AUTO")
+        wire(nd.inputs["Rotation"], rotation)
+        wire(nd.inputs["Vector"], tangent)
+        wire(nd.inputs["Factor"], factor)
+        return nd.outputs[0]
+
+    def rotate(a, by):
+        nd = node("FunctionNodeRotateRotation", rotation_space="GLOBAL")
+        wire(nd.inputs["Rotation"], a)
+        wire(nd.inputs["Rotate By"], by)
+        return nd.outputs[0]
+
+    def inverse(a):
+        nd = node("FunctionNodeInvertRotation")
+        wire(nd.inputs["Rotation"], a)
+        return nd.outputs[0]
+
+    def rotate_vector(v, r):
+        nd = node("FunctionNodeRotateVector")
+        wire(nd.inputs["Vector"], v)
+        wire(nd.inputs["Rotation"], r)
+        return nd.outputs[0]
+
+    def axis_angle(axis, angle):
+        nd = node("FunctionNodeAxisAngleToRotation")
+        wire(nd.inputs["Axis"], axis)
+        wire(nd.inputs["Angle"], angle)
+        return nd.outputs["Rotation"]
+
+    def set_position(geo, socket, value):
+        nd = node("GeometryNodeSetPosition")
+        wire(nd.inputs["Geometry"], geo)
+        wire(nd.inputs[socket], value)
+        return nd.outputs["Geometry"]
+
+    stage("Identify carrier mode", 0)
+    gin = node("NodeGroupInput")
+    rest_geo = gin.outputs["Rest Groom"]  # The exact pre-cache groom, including optional Surface deformation.
+    oi = node("GeometryNodeObjectInfo", transform_space="RELATIVE")
+    wire(oi.inputs["Object"], gin.outputs["Carrier"])
+    car_geo = oi.outputs["Geometry"]
+    rest_size = node("GeometryNodeAttributeDomainSize", component="CURVE")
+    car_size = node("GeometryNodeAttributeDomainSize", component="MESH")
+    wire(rest_size.inputs["Geometry"], rest_geo)
+    wire(car_size.inputs["Geometry"], car_geo)
+    faces, points = car_size.outputs["Face Count"], car_size.outputs["Point Count"]
+    ready = both(gin.outputs["Cache Active"], compare("INT", "GREATER_THAN", points, 0))
+    direct = both(ready, both(compare("INT", "EQUAL", faces, 0),
+                              compare("INT", "EQUAL", points, rest_size.outputs["Point Count"])))
+    k = sample(car_geo, "INT", named("INT", "_gpuxpbd_guide_k"), 0)
+    bound_points = sample(car_geo, "INT", named("INT", "_gpuxpbd_render_points"), 0)
+    proxy = both(both(ready, compare("INT", "GREATER_THAN", faces, 0)), both(compare("INT", "GREATER_EQUAL", k, 4),
+                             both(compare("INT", "EQUAL", faces, rest_size.outputs["Spline Count"]),
+                                  compare("INT", "EQUAL", bound_points, rest_size.outputs["Point Count"]))))
+    idx = node("GeometryNodeInputIndex").outputs["Index"]
+    pos = node("GeometryNodeInputPosition").outputs["Position"]
+    ratios = named("FLOAT", ATTR_STRETCH_RATIO)
+    direct_geo = set_position(gin.outputs["Geometry"], "Position", sample(car_geo, "FLOAT_VECTOR", pos, idx))
+    direct_ratio = sample(car_geo, "FLOAT", ratios, idx)
+
+    stage("Guide positions and tangents", 1050)
+    src0 = named("INT", "_gpuxpbd_src_i0")
+    src1 = named("INT", "_gpuxpbd_src_i1")
+    src_a = named("FLOAT", "_gpuxpbd_src_a")
+    p_in = lerp(sample(rest_geo, "FLOAT_VECTOR", pos, src0), sample(rest_geo, "FLOAT_VECTOR", pos, src1), src_a)
+    pos_geo, (p_in, p_live) = capture(car_geo, "POINT", ("VECTOR", "Input Position", p_in), ("VECTOR", "Live Position", pos))
+    j = integer("MODULO", idx, k)
+    root = integer("SUBTRACT", idx, j)
+    last = integer("SUBTRACT", k, 1)
+    # Widen the terminal stencil without changing the root frame or guide positions.
+    # Summing consecutive chords weights them by their lengths; both poses use the
+    # same endpoints so the tangent commutes with any rigid motion.
+    tip_base = integer("MAXIMUM", integer("SUBTRACT", last, 4), 1)
+    prev_j = integer("MAXIMUM", integer("SUBTRACT", j, 1), 0)
+    prev = integer("ADD", root, integer("MINIMUM", prev_j, tip_base))
+    nxt = integer("ADD", root, integer("MINIMUM", integer("ADD", j, 1), last))
+
+    def tangent(field):
+        return vector("NORMALIZE", vector("SUBTRACT", sample(pos_geo, "FLOAT_VECTOR", field, nxt),
+                                                       sample(pos_geo, "FLOAT_VECTOR", field, prev)))
+
+    tan_geo, (t_in, t_live) = capture(pos_geo, "POINT", ("VECTOR", "Input Tangent", tangent(p_in)),
+                                      ("VECTOR", "Live Tangent", tangent(p_live)))
+
+    stage("Root twist and local swing", 2000)
+    rt_in = sample(tan_geo, "FLOAT_VECTOR", t_in, root)
+    rt_live = sample(tan_geo, "FLOAT_VECTOR", t_live, root)
+
+    def lateral(field, ref):
+        return vector("SUBTRACT", sample(pos_geo, "FLOAT_VECTOR", field, ref),
+                                  sample(pos_geo, "FLOAT_VECTOR", field, root))
+
+    def has_direction(v):
+        return compare("FLOAT", "GREATER_THAN", vector("LENGTH", v), 0.0)
+
+    def span(t, side):
+        return vector("LENGTH", vector("CROSS_PRODUCT", t, side))
+
+    def usable_side(t, side):
+        return compare("FLOAT", "GREATER_THAN", span(t, vector("NORMALIZE", side)), 0.01)
+
+    # The nearest reference can be almost coincident or aligned with the root chord.
+    # In that case use a wider baseline between roots; choose it in the input pose
+    # so identical geometry uses identical frames and live roll cannot change the choice.
+    near_ref = named("INT", "_gpuxpbd_ref_root")
+    half = integer("MULTIPLY", integer("DIVIDE", points, integer("MULTIPLY", k, 2)), k)
+    wide_ref = integer("MODULO", integer("ADD", root, half), points)
+    wide_in = lateral(p_in, wide_ref)
+    use_wide = both(usable_side(rt_in, wide_in), compare(
+        "FLOAT", "LESS_THAN", span(rt_in, lateral(p_in, near_ref)), math_node("MULTIPLY", span(rt_in, wide_in), 0.0625)
+    ))
+    ref = switch("INT", use_wide, near_ref, wide_ref)
+    side_in, side_live = lateral(p_in, ref), lateral(p_live, ref)
+    frame_in, frame_live = axes(rt_in, side_in), axes(rt_live, side_live)
+    root_has_twist = both(usable_side(rt_in, side_in), usable_side(rt_live, side_live))
+    oriented = switch("ROTATION", root_has_twist, align(frame_in, rt_live), frame_live)
+    rt_changed = compare("FLOAT", "GREATER_THAN", vector("DISTANCE", rt_in, rt_live), 0.0)
+    side_changed = compare("FLOAT", "GREATER_THAN", vector("DISTANCE", side_in, side_live), 0.0)
+    root_changed = switch("BOOLEAN", rt_changed, both(root_has_twist, side_changed), True)
+    root_rot = switch("ROTATION", both(root_changed, both(has_direction(rt_in), has_direction(rt_live))),
+                      None, rotate(inverse(frame_in), oriented))
+    # The shortest swing has no stable axis at a half-turn. Fade over a wide
+    # angular range so a fast fold cannot abruptly switch the donor's rotation.
+    frame_j = align(frame_in, t_in)
+    t_transport = rotate_vector(t_in, root_rot)
+    confidence = node("ShaderNodeMapRange", interpolation_type="SMOOTHSTEP", clamp=True)
+    wire(confidence.inputs["Value"], vector("DOT_PRODUCT", t_transport, t_live))
+    confidence.inputs["From Min"].default_value = -1.0
+    confidence.inputs["From Max"].default_value = 1.0
+    aligned = align(rotate(frame_j, root_rot), t_live, confidence.outputs["Result"])
+    mismatch = vector("DISTANCE", t_transport, t_live)
+    bend = both(both(has_direction(t_in), has_direction(t_live)), compare("FLOAT", "GREATER_THAN", mismatch, 1e-6))
+    rotation = switch("ROTATION", bend, root_rot, rotate(inverse(frame_j), aligned))
+    kin_geo, (delta, rotation) = capture(tan_geo, "POINT", ("VECTOR", "Guide Displacement", vector("SUBTRACT", p_live, p_in)),
+                                         ("ROTATION", "Guide Rotation", rotation))
+
+    stage("Guide rotation arcs", 3850)
+    # Blender's rotation Mix recovers a tiny relative angle with acos(w); a rounded w can
+    # create a much larger turn. Compute shortest arcs with atan2 once on the guide mesh.
+    q_delta = rotate(inverse(rotation), sample(kin_geo, "QUATERNION", rotation, nxt))
+    split = node("FunctionNodeRotationToQuaternion")
+    wire(split.inputs["Rotation"], q_delta)
+    imag = node("ShaderNodeCombineXYZ")
+    for axis in "XYZ":
+        wire(imag.inputs[axis], split.outputs[axis])
+    w = split.outputs["W"]
+    v = imag.outputs["Vector"]
+    sign = switch("FLOAT", compare("FLOAT", "LESS_THAN", w, 0.0), 1.0, -1.0)
+    theta = math_node("MULTIPLY", 2.0, math_node("ARCTAN2", vector("LENGTH", v), math_node("ABSOLUTE", w, None)))
+    kin_geo, (arc_axis, arc_angle) = capture(kin_geo, "POINT", ("VECTOR", "Arc Axis", vector("SCALE", v, sign)),
+                                            ("FLOAT", "Arc Angle", theta))
+
+    stage("Curve bindings and point parameter", 4450)
+    cp = node("GeometryNodePointsOfCurve")
+    wire(cp.inputs["Curve Index"], idx)
+    bindings = []
+    for g in range(3):
+        bindings.extend((("INT", f"Guide {g}", sample(car_geo, "INT", named("INT", f"_gpuxpbd_g{g}"), idx, "FACE")),
+                         ("FLOAT", f"Weight {g}", sample(car_geo, "FLOAT", named("FLOAT", f"_gpuxpbd_w{g}"), idx, "FACE"))))
+    skin_geo, (*donors, total) = capture(rest_geo, "CURVE", *bindings, ("INT", "Curve Point Count", cp.outputs["Total"]))
+    point_of_curve = node("GeometryNodeCurveOfPoint")
+    wire(point_of_curve.inputs["Point Index"], idx)
+    u = math_node("DIVIDE", point_of_curve.outputs["Index in Curve"], integer("MAXIMUM", integer("SUBTRACT", total, 1), 1))
+    s = math_node("MULTIPLY", u, last)
+    j0 = integer("MINIMUM", math_node("FLOOR", s, None), integer("SUBTRACT", k, 2))
+    mix = math_node("SUBTRACT", s, j0)
+
+    offset = None
+    for g in range(3):
+        stage(f"Interpolate guide {g + 1}", 5500 + g * 1050)
+        base, weight = donors[g * 2:g * 2 + 2]
+        a = integer("ADD", base, j0)
+        b = integer("ADD", a, 1)
+        if g == 0:
+            proxy_ratio = sample(car_geo, "FLOAT", ratios, a)
+        p = lerp(sample(kin_geo, "FLOAT_VECTOR", p_in, a), sample(kin_geo, "FLOAT_VECTOR", p_in, b), mix)
+        d = lerp(sample(kin_geo, "FLOAT_VECTOR", delta, a), sample(kin_geo, "FLOAT_VECTOR", delta, b), mix)
+        r = rotate(sample(kin_geo, "QUATERNION", rotation, a),
+                   axis_angle(sample(kin_geo, "FLOAT_VECTOR", arc_axis, a),
+                              math_node("MULTIPLY", mix, sample(kin_geo, "FLOAT", arc_angle, a))))
+        rel = vector("SUBTRACT", pos, p)
+        # Blend displacements, not absolute positions: the rest state writes a zero offset.
+        rotated = vector("SUBTRACT", rotate_vector(rel, r), rel)
+        weighted = vector("SCALE", vector("ADD", d, rotated), weight)
+        offset = weighted if offset is None else vector("ADD", offset, weighted)
+
+    stage("Cache output", 8650)
+    skinned = set_position(skin_geo, "Offset", offset)
+    gout = node("NodeGroupOutput")
+    wire(gout.inputs["Geometry"], switch("GEOMETRY", proxy, switch("GEOMETRY", direct, rest_geo, direct_geo), skinned))
+    wire(gout.inputs["Residual Error"], switch("FLOAT", proxy, switch("FLOAT", direct, 1.0, direct_ratio), proxy_ratio))
+    ng["gpuxpbd_schema"] = GN_SCHEMA_VERSION
+    return ng
+
+
+def ensure_gpu_hair_dynamics_group() -> bpy.types.NodeTree:
+    """Creates or migrates the shared `GPU Hair Dynamics` GeometryNodeTree for Blender 5.3+ Curves."""
+    existing = bpy.data.node_groups.get(NG_HAIR_DYNAMICS)
+    if (
+        existing is not None
+        and existing.bl_idname == "GeometryNodeTree"
+        and (existing.get("gpuxpbd_schema") == GN_SCHEMA_VERSION or not existing.is_editable)
+    ):
+        return existing
+
+    ng = existing if existing is not None else bpy.data.node_groups.new(NG_HAIR_DYNAMICS, "GeometryNodeTree")
+    ng.nodes.clear()
+    mig = _NodeInterfaceMigrator(ng)
+    ng["gpuxpbd_schema"] = GN_SCHEMA_VERSION
+    ng["gpuxpbd_kind"] = "HAIR_DYNAMICS"
+    _SOCKET_ID_CACHE.clear()
+    _OUT_SOCKET_ID_CACHE.clear()
+    ng.is_modifier = True
+    if hasattr(ng, "is_type_curve"):
+        ng.is_type_curve = True
+    if hasattr(ng, "is_type_mesh"):
+        ng.is_type_mesh = False
+    ng.description = "Simulate dynamic 3D hair, fur, and curve strands on GPU (CUDA / Metal / Vulkan) via XPBD"
+
+    # Outputs
+    mig.ensure_socket(
+        "Geometry",
+        in_out="OUTPUT",
+        socket_type="NodeSocketGeometry",
+        description="The simulated hair curves",
+    )
+    mig.ensure_socket(
+        "Residual Error",
+        in_out="OUTPUT",
+        socket_type="NodeSocketFloat",
+        description="Per-point maximum segment stretch ratio (1.0 = rest length, > 1.0 = stretched)",
+        default_value=1.0,
+        attribute_domain="POINT",
+    )
+
+    # Top-level Inputs
+    mig.ensure_socket(
+        "Geometry",
+        in_out="INPUT",
+        socket_type="NodeSocketGeometry",
+        description="Input hair curves (sculpted groom or procedural Interpolate / Frizz output)",
+    )
+    mig.ensure_socket(
+        "Pin Group",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Optional extra per-point pin weight [0..1] in addition to automatic scalp root pinning",
+        subtype="FACTOR",
+        default_value=0.0,
+        min_value=0.0,
+        max_value=1.0,
+        attribute_domain="POINT",
+    )
+    mig.ensure_socket(
+        "Invert Pin Group",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Invert optional Pin Group weights",
+        default_value=False,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Stretchiness",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Axial hair strand elasticity (0 = inextensible keratin strand, higher = stretchy)",
+        default_value=0.01,
+        min_value=0.0,
+        max_value=10.0,
+        attribute_domain="POINT",
+    )
+    mig.ensure_socket(
+        "Bendiness",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Hair bending and curl softness (0 = stiff fur/bristles, higher = flowing silky hair)",
+        default_value=0.35,
+        min_value=0.0,
+        max_value=10.0,
+        attribute_domain="POINT",
+    )
+    mig.ensure_socket(
+        "Root Stiffness",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="How strongly hair roots hold their groomed scalp departure angle and rotate with head motion",
+        subtype="FACTOR",
+        default_value=0.72,
+        min_value=0.0,
+        max_value=1.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Shape Retention",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Gentle compliant attraction toward the posed rest groom silhouette along each strand",
+        subtype="FACTOR",
+        default_value=0.06,
+        min_value=0.0,
+        max_value=1.0,
+        force_non_field=True,
+    )
+
+    # [Panel] Solver
+    p_solver = mig.ensure_panel(
+        "Solver",
+        description="GPU XPBD hair rod solver quality and root attachment settings",
+        default_closed=False,
+    )
+    mig.ensure_socket(
+        "Substeps",
+        in_out="INPUT",
+        socket_type="NodeSocketInt",
+        description="GPU simulation substeps per frame",
+        parent=p_solver,
+        default_value=12,
+        min_value=1,
+        max_value=128,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Constraint Steps",
+        in_out="INPUT",
+        socket_type="NodeSocketInt",
+        description="Graph-colored Gauss-Seidel constraint iterations per substep",
+        parent=p_solver,
+        default_value=3,
+        min_value=1,
+        max_value=32,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "SOR Relaxation",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Successive Over-Relaxation factor for parallel Gauss-Seidel stretch solver",
+        parent=p_solver,
+        default_value=1.05,
+        min_value=0.5,
+        max_value=1.35,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Self-Coll Stride",
+        in_out="INPUT",
+        socket_type="NodeSocketInt",
+        description="Run hair-to-hair and hair-to-cloth collision every N substeps",
+        parent=p_solver,
+        default_value=1,
+        min_value=1,
+        max_value=8,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Live Timeline",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Automatically simulate on GPU during timeline playback (Spacebar) when unbaked",
+        parent=p_solver,
+        default_value=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Realtime Adaptive",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Automatically scale preview substeps during live playback to maintain Target FPS",
+        parent=p_solver,
+        default_value=False,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Pinned Root Points",
+        in_out="INPUT",
+        socket_type="NodeSocketInt",
+        description="Number of kinematically locked root points per hair strand (1 = scalp root point)",
+        parent=p_solver,
+        default_value=1,
+        min_value=1,
+        max_value=6,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Deform on Surface",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Automatically deform rest hair curves with their attached animated/skinned Surface mesh",
+        parent=p_solver,
+        default_value=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Guide Proxy", in_out="INPUT", socket_type="NodeSocketBool", parent=p_solver,
+        default_value=True, force_non_field=True,
+        description="Simulate a representative set of guides when the groom exceeds the guide budget",
+    )
+    mig.ensure_socket(
+        "Max Guide Curves", in_out="INPUT", socket_type="NodeSocketInt", parent=p_solver,
+        default_value=DEFAULT_MAX_GUIDES, min_value=64, max_value=32768, force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Points per Guide", in_out="INPUT", socket_type="NodeSocketInt", parent=p_solver,
+        default_value=DEFAULT_GUIDE_POINTS, min_value=4, max_value=64, force_non_field=True,
+    )
+
+    # [Panel] Structure
+    p_struct = mig.ensure_panel(
+        "Structure",
+        description="Physical mass, root-to-tip taper, friction, collision radius, and length scale",
+        default_closed=False,
+    )
+    mig.ensure_socket(
+        "Mass",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Hair strand density scale (supports per-point Field)",
+        parent=p_struct,
+        default_value=0.16,
+        min_value=0.01,
+        max_value=5.0,
+        attribute_domain="POINT",
+        force_non_field=False,
+    )
+    mig.ensure_socket(
+        "Tip Taper",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Natural mass and collision radius taper from root (1.0) toward tip (1.0 - Tip Taper)",
+        parent=p_struct,
+        subtype="FACTOR",
+        default_value=0.60,
+        min_value=0.0,
+        max_value=0.95,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Friction",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Coulomb friction coefficient against body, cloth, and adjacent hair locks",
+        parent=p_struct,
+        default_value=0.20,
+        min_value=0.0,
+        max_value=2.0,
+        attribute_domain="POINT",
+        force_non_field=False,
+    )
+    mig.ensure_socket(
+        "Collision Radius",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Hair capsule collision radius for hair-hair and hair-cloth contacts",
+        parent=p_struct,
+        subtype="DISTANCE",
+        default_value=0.0018,
+        min_value=0.0002,
+        max_value=0.05,
+        attribute_domain="POINT",
+        force_non_field=False,
+    )
+    mig.ensure_socket(
+        "Shrink",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Rest segment length multiplier (< 1.0 shortens, > 1.0 lengthens)",
+        parent=p_struct,
+        default_value=1.0,
+        min_value=0.25,
+        max_value=2.0,
+        attribute_domain="POINT",
+        force_non_field=False,
+    )
+
+    # [Panel] Damping
+    p_damp = mig.ensure_panel(
+        "Damping",
+        description="Velocity and constraint-space Rayleigh damping for smooth hair motion",
+        default_closed=True,
+    )
+    mig.ensure_socket(
+        "Linear Damping",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Global velocity energy damping rate (1/s)",
+        parent=p_damp,
+        default_value=1.35,
+        min_value=0.0,
+        max_value=20.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Constraint Damping",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="XPBD constraint-space Rayleigh damping (damps internal elastic & bend oscillations without slowing free-fall)",
+        parent=p_damp,
+        default_value=0.15,
+        min_value=0.0,
+        max_value=10.0,
+        force_non_field=True,
+    )
+
+    # [Panel] Gravity
+    p_grav = mig.ensure_panel(
+        "Gravity",
+        description="World-space gravity force",
+        default_closed=True,
+    )
+    mig.ensure_socket(
+        "Gravity",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Enable gravity acceleration",
+        parent=p_grav,
+        default_value=True,
+        is_panel_toggle=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Gravity Vector",
+        in_out="INPUT",
+        socket_type="NodeSocketVector",
+        description="World-space gravity vector (m/s²)",
+        parent=p_grav,
+        default_value=(0.0, 0.0, -9.81),
+        force_non_field=True,
+    )
+
+    # [Panel] Wind
+    p_wind = mig.ensure_panel(
+        "Wind",
+        description="Cylindrical hair cross-flow drag and tangential flutter forces",
+        default_closed=True,
+    )
+    mig.ensure_socket(
+        "Wind",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Enable aerodynamic wind forces on hair strands",
+        parent=p_wind,
+        default_value=False,
+        is_panel_toggle=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Wind Velocity",
+        in_out="INPUT",
+        socket_type="NodeSocketVector",
+        description="World-space wind velocity vector (m/s)",
+        parent=p_wind,
+        default_value=(2.5, 0.5, 0.2),
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Air Drag",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Aerodynamic cross-flow drag coefficient on hair strands",
+        parent=p_wind,
+        default_value=0.60,
+        min_value=0.0,
+        max_value=5.0,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Air Lift",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Aerodynamic tangential flutter coefficient along hair strands",
+        parent=p_wind,
+        default_value=0.14,
+        min_value=0.0,
+        max_value=2.0,
+        force_non_field=True,
+    )
+
+    # [Panel] Effectors
+    p_eff = mig.ensure_panel(
+        "Effectors",
+        description="Surface collision, hair-cloth co-simulation, force field effectors, and ground plane",
+        default_closed=False,
+    )
+    mig.ensure_socket(
+        "Self Collision",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Enable GPU spatial-hash hair-to-hair and hair-to-cloth co-simulation contacts",
+        parent=p_eff,
+        default_value=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Surface Collision",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Collide hair strands against the attached Surface mesh and scene obstacle meshes",
+        parent=p_eff,
+        default_value=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Body Collider",
+        in_out="INPUT",
+        socket_type="NodeSocketObject",
+        description="Optional additional collision body mesh (attached Curves.surface is included automatically)",
+        parent=p_eff,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Effectors Collection",
+        in_out="INPUT",
+        socket_type="NodeSocketCollection",
+        description="Collection containing collider meshes and/or Force Field effectors",
+        parent=p_eff,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Body Margin",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="Outer contact clearance distance from scalp and body collider surfaces",
+        parent=p_eff,
+        subtype="DISTANCE",
+        default_value=0.004,
+        min_value=0.0002,
+        max_value=0.1,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Ground Plane",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Collide with an infinite horizontal floor plane",
+        parent=p_eff,
+        default_value=False,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "Ground Z",
+        in_out="INPUT",
+        socket_type="NodeSocketFloat",
+        description="World Z height of the infinite floor plane",
+        parent=p_eff,
+        subtype="DISTANCE",
+        default_value=0.0,
+        force_non_field=True,
+    )
+
+    # [Panel] Internal GPU Cache Carrier
+    p_internal = mig.ensure_panel(
+        "GPU Cache Carrier",
+        description="Internal GPU solver cache bridge (managed automatically)",
+        default_closed=True,
+    )
+    mig.ensure_socket(
+        "_Cache Active",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        description="Internal toggle set automatically when live GPU timeline or .pc2 cache is active",
+        parent=p_internal,
+        default_value=False,
+        hide_in_modifier=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "_Cache Carrier",
+        in_out="INPUT",
+        socket_type="NodeSocketObject",
+        description="Internal hidden mesh object streaming GPU simulated positions into Curves",
+        parent=p_internal,
+        hide_in_modifier=True,
+        force_non_field=True,
+    )
+
+    # Build Internal Graph
+    gin = ng.nodes.new("NodeGroupInput")
+    gin.location = (-1350, 0)
+    gout = ng.nodes.new("NodeGroupOutput")
+    gout.location = (1220, 0)
+
+    # Optional Surface Deformation for upstream rest groom sampling
+    deform_surf = ng.nodes.new("GeometryNodeDeformCurvesOnSurface")
+    deform_surf.location = (-930, 100)
+    ng.links.new(gin.outputs["Geometry"], _in_sock(deform_surf, "Curves"))
+
+    sw_surf = ng.nodes.new("GeometryNodeSwitch")
+    sw_surf.input_type = "GEOMETRY"
+    sw_surf.location = (-720, 140)
+    ng.links.new(gin.outputs["Deform on Surface"], _in_sock(sw_surf, "Switch"))
+    ng.links.new(gin.outputs["Geometry"], _in_sock(sw_surf, "False"))
+    ng.links.new(_out_sock(deform_surf, "Curves"), _in_sock(sw_surf, "True"))
+
+    # Pin clamp + optional inversion
+    clamp_pin = ng.nodes.new("ShaderNodeClamp")
+    clamp_pin.location = (-900, -180)
+    inv_math = ng.nodes.new("ShaderNodeMath")
+    inv_math.operation = "SUBTRACT"
+    inv_math.inputs[0].default_value = 1.0
+    inv_math.location = (-720, -260)
+    sw_pin = ng.nodes.new("GeometryNodeSwitch")
+    sw_pin.input_type = "FLOAT"
+    sw_pin.location = (-540, -180)
+
+    ng.links.new(gin.outputs["Pin Group"], clamp_pin.inputs["Value"])
+    ng.links.new(clamp_pin.outputs["Result"], inv_math.inputs[1])
+    ng.links.new(gin.outputs["Invert Pin Group"], _in_sock(sw_pin, "Switch"))
+    ng.links.new(clamp_pin.outputs["Result"], _in_sock(sw_pin, "False"))
+    ng.links.new(inv_math.outputs["Value"], _in_sock(sw_pin, "True"))
+
+    field_specs = [
+        (ATTR_PIN, _out_sock(sw_pin, "Output")),
+        (ATTR_STRETCH, gin.outputs["Stretchiness"]),
+        (ATTR_BEND, gin.outputs["Bendiness"]),
+        (ATTR_FRICTION, gin.outputs["Friction"]),
+        (ATTR_RADIUS, gin.outputs["Collision Radius"]),
+        (ATTR_MASS, gin.outputs["Mass"]),
+        (ATTR_SHRINK, gin.outputs["Shrink"]),
+    ]
+    pre_attr_geo = _out_sock(sw_surf, "Output")
+    prev_geo = pre_attr_geo
+    for idx, (attr_name, val_sock) in enumerate(field_specs):
+        st_node = ng.nodes.new("GeometryNodeStoreNamedAttribute")
+        st_node.domain = "POINT"
+        st_node.data_type = "FLOAT"
+        st_node.location = (-320 + idx * 160, 120)
+        _in_sock(st_node, "Name").default_value = attr_name
+        ng.links.new(prev_geo, _in_sock(st_node, "Geometry"))
+        ng.links.new(val_sock, _in_sock(st_node, "Value"))
+        prev_geo = _out_sock(st_node, "Geometry")
+
+    # These private fields are only needed for CPU topology extraction with the cache off.
+    sw_fields = ng.nodes.new("GeometryNodeSwitch")
+    sw_fields.input_type = "GEOMETRY"
+    sw_fields.location = (830, 120)
+    ng.links.new(gin.outputs["_Cache Active"], _in_sock(sw_fields, "Switch"))
+    ng.links.new(prev_geo, _in_sock(sw_fields, "False"))
+    ng.links.new(pre_attr_geo, _in_sock(sw_fields, "True"))
+
+    deform = ng.nodes.new("GeometryNodeGroup")
+    deform.node_tree = _build_hair_carrier_deform_subgraph()
+    deform.location = (1020, 60)
+    ng.links.new(gin.outputs["Geometry"], deform.inputs["Geometry"])
+    ng.links.new(_out_sock(sw_fields, "Output"), deform.inputs["Rest Groom"])
+    ng.links.new(gin.outputs["_Cache Carrier"], deform.inputs["Carrier"])
+    ng.links.new(gin.outputs["_Cache Active"], deform.inputs["Cache Active"])
+    ng.links.new(deform.outputs["Geometry"], gout.inputs["Geometry"])
+    ng.links.new(deform.outputs["Residual Error"], gout.inputs["Residual Error"])
+
+    return ng
+
+
+def ensure_gpu_hair_cache_bridge_group() -> bpy.types.NodeTree:
+    """Internal lightweight Curves cache & surface-follow bridge for N-Panel `role == 'HAIR'` objects."""
+    existing = bpy.data.node_groups.get(NG_HAIR_CACHE_BRIDGE)
+    if (
+        existing is not None
+        and existing.bl_idname == "GeometryNodeTree"
+        and existing.get("gpuxpbd_schema") == GN_SCHEMA_VERSION
+    ):
+        return existing
+
+    ng = existing if existing is not None else bpy.data.node_groups.new(NG_HAIR_CACHE_BRIDGE, "GeometryNodeTree")
+    ng.nodes.clear()
+    mig = _NodeInterfaceMigrator(ng)
+    ng["gpuxpbd_schema"] = GN_SCHEMA_VERSION
+    ng["gpuxpbd_kind"] = "HAIR_CACHE_BRIDGE"
+    _SOCKET_ID_CACHE.clear()
+    _OUT_SOCKET_ID_CACHE.clear()
+    ng.is_modifier = False
+    if hasattr(ng, "is_type_curve"):
+        ng.is_type_curve = True
+    ng.description = "Internal GPU XPBD Curves cache & surface deformation bridge"
+
+    mig.ensure_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    mig.ensure_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    mig.ensure_socket(
+        "_Deform on Surface",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        default_value=True,
+        hide_in_modifier=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "_Cache Active",
+        in_out="INPUT",
+        socket_type="NodeSocketBool",
+        default_value=False,
+        hide_in_modifier=True,
+        force_non_field=True,
+    )
+    mig.ensure_socket(
+        "_Cache Carrier",
+        in_out="INPUT",
+        socket_type="NodeSocketObject",
+        hide_in_modifier=True,
+        force_non_field=True,
+    )
+
+    gin = ng.nodes.new("NodeGroupInput")
+    gin.location = (-780, 0)
+    gout = ng.nodes.new("NodeGroupOutput")
+    gout.location = (680, 0)
+
+    deform_surf = ng.nodes.new("GeometryNodeDeformCurvesOnSurface")
+    deform_surf.location = (-360, 40)
+    ng.links.new(gin.outputs["Geometry"], _in_sock(deform_surf, "Curves"))
+
+    sw_surf = ng.nodes.new("GeometryNodeSwitch")
+    sw_surf.input_type = "GEOMETRY"
+    sw_surf.location = (-150, 80)
+    ng.links.new(gin.outputs["_Deform on Surface"], _in_sock(sw_surf, "Switch"))
+    ng.links.new(gin.outputs["Geometry"], _in_sock(sw_surf, "False"))
+    ng.links.new(_out_sock(deform_surf, "Curves"), _in_sock(sw_surf, "True"))
+
+    deform = ng.nodes.new("GeometryNodeGroup")
+    deform.node_tree = _build_hair_carrier_deform_subgraph()
+    deform.location = (230, 40)
+    ng.links.new(gin.outputs["Geometry"], deform.inputs["Geometry"])
+    ng.links.new(sw_surf.outputs[0], deform.inputs["Rest Groom"])
+    ng.links.new(gin.outputs["_Cache Carrier"], deform.inputs["Carrier"])
+    ng.links.new(gin.outputs["_Cache Active"], deform.inputs["Cache Active"])
+    ng.links.new(deform.outputs["Geometry"], gout.inputs["Geometry"])
 
     return ng
 
@@ -1141,15 +2085,194 @@ def _is_gpu_cloth_tree(ng: Optional[bpy.types.NodeTree]) -> bool:
     return ng.name == NG_CLOTH_DYNAMICS or ng.get("gpuxpbd_kind") == "CLOTH_DYNAMICS"
 
 
+def _is_gpu_hair_tree(ng: Optional[bpy.types.NodeTree]) -> bool:
+    if ng is None or not _is_alive(ng) or ng.bl_idname != "GeometryNodeTree":
+        return False
+    return ng.name == NG_HAIR_DYNAMICS or ng.get("gpuxpbd_kind") == "HAIR_DYNAMICS"
+
+
+def is_hair_cache_bridge_tree(ng: Optional[bpy.types.NodeTree]) -> bool:
+    if ng is None or not _is_alive(ng) or ng.bl_idname != "GeometryNodeTree":
+        return False
+    return ng.name == NG_HAIR_CACHE_BRIDGE or ng.get("gpuxpbd_kind") == "HAIR_CACHE_BRIDGE"
+
+
 def _is_gpu_collider_tree(ng: Optional[bpy.types.NodeTree]) -> bool:
     if ng is None or not _is_alive(ng) or ng.bl_idname != "GeometryNodeTree":
         return False
     return ng.name == NG_COLLIDER or ng.get("gpuxpbd_kind") == "COLLIDER"
 
 
+def _set_mod_socket_val(mod: bpy.types.NodesModifier, ng: bpy.types.NodeTree, socket_name: str, value) -> None:
+    sid = _socket_id_map(ng).get(socket_name)
+    if not sid:
+        return
+    ins = getattr(mod.properties, "inputs", None)
+    slot = getattr(ins, sid, None) if ins is not None else None
+    if slot is not None and hasattr(slot, "value"):
+        slot.value = value
+
+
+def _get_mod_socket_val(mod: bpy.types.NodesModifier, ng: bpy.types.NodeTree, socket_name: str, fallback=None):
+    sid = _socket_id_map(ng).get(socket_name)
+    if not sid:
+        return fallback
+    ins = getattr(mod.properties, "inputs", None)
+    slot = getattr(ins, sid, None) if ins is not None else None
+    if slot is not None and hasattr(slot, "value"):
+        return slot.value
+    return fallback
+
+
+def has_upstream_surface_deform(curves_obj: bpy.types.Object, before_mod=None) -> bool:
+    """Look for Surface Deform connected to the upstream geometry output, including nested groups."""
+    def sources(inputs):
+        return (link.from_socket for sock in inputs for link in sock.links if link.is_valid and not link.is_muted)
+
+    def group_has_deform(tree, identifier=None):
+        output = next((n for n in tree.nodes if n.type == "GROUP_OUTPUT" and n.is_active_output), None)
+        if output is None:
+            return False
+        geom = [sock for sock in output.inputs if sock.type == "GEOMETRY" and (identifier is None or sock.identifier == identifier)]
+        pending = list(sources(geom[:1]))
+        seen = set()
+        while pending:
+            sock = pending.pop()
+            if sock in seen:
+                continue
+            seen.add(sock)
+            nd = sock.node
+            if nd.mute:
+                pending.extend(sources(link.from_socket for link in nd.internal_links if link.to_socket == sock))
+                continue
+            if nd.bl_idname == "GeometryNodeDeformCurvesOnSurface":
+                return True
+            if nd.type == "GROUP" and nd.node_tree is not None and group_has_deform(nd.node_tree, sock.identifier):
+                return True
+            if nd.bl_idname == "GeometryNodeSwitch":
+                condition = _in_sock(nd, "Switch")
+                if not condition.is_linked:
+                    pending.extend(sources([_in_sock(nd, "True" if condition.default_value else "False")]))
+                continue  # A linked switch is not proof its deformed branch is active.
+            pending.extend(sources(s for s in nd.inputs if s.enabled and (s.type == "GEOMETRY" or nd.type == "REROUTE")))
+        return False
+
+    for mod in curves_obj.modifiers:
+        if mod == before_mod:
+            break
+        if mod.show_viewport and mod.type == "NODES" and mod.node_group is not None:
+            if not is_hair_cache_bridge_tree(mod.node_group) and group_has_deform(mod.node_group):
+                return True
+    return False
+
+
+def ensure_curves_cache_modifier(
+    curves_obj: bpy.types.Object,
+    carrier_obj: Optional[bpy.types.Object] = None,
+    active: bool = False,
+    deform_on_surface: Optional[bool] = None,
+) -> bpy.types.NodesModifier:
+    """Creates or updates the internal `GPU_XPBD_Cache` GN bridge modifier on N-Panel `CURVES` objects."""
+    ng = ensure_gpu_hair_cache_bridge_group()
+    mod = curves_obj.modifiers.get(CACHE_MODIFIER_NAME)
+    if mod is not None and mod.type != "NODES":
+        curves_obj.modifiers.remove(mod)
+        mod = None
+    if mod is None:
+        mod = curves_obj.modifiers.new(CACHE_MODIFIER_NAME, "NODES")
+    mod.node_group = ng
+    mod.show_viewport = True
+    mod.show_render = True
+
+    # Ensure cache bridge sits at the end of the Curves modifier stack (after Interpolate / Frizz)
+    mods_list = list(curves_obj.modifiers)
+    cur_idx = mods_list.index(mod)
+    if cur_idx < len(mods_list) - 1:
+        try:
+            curves_obj.modifiers.move(cur_idx, len(mods_list) - 1)
+        except Exception:
+            pass
+
+    if deform_on_surface is None:
+        cfg = getattr(curves_obj, "gpuxpbd", None)
+        deform_on_surface = getattr(cfg, "hair_deform_on_surface", True)
+    _set_mod_socket_val(mod, ng, "_Deform on Surface", bool(deform_on_surface) and not has_upstream_surface_deform(curves_obj, mod))
+    _set_mod_socket_val(mod, ng, "_Cache Active", bool(active))
+    if carrier_obj is not None:
+        _set_mod_socket_val(mod, ng, "_Cache Carrier", carrier_obj)
+    curves_obj.update_tag()
+    return mod
+
+
+def get_curves_cache_carrier(curves_obj: Optional[bpy.types.Object]) -> Optional[bpy.types.Object]:
+    if curves_obj is None or not _is_alive(curves_obj) or curves_obj.type != "CURVES":
+        return None
+    mod = curves_obj.modifiers.get(CACHE_MODIFIER_NAME)
+    if mod is None or mod.type != "NODES":
+        return None
+    ng = getattr(mod, "node_group", None)
+    if not is_hair_cache_bridge_tree(ng):
+        return None
+    car = _get_mod_socket_val(mod, ng, "_Cache Carrier", None)
+    return car if (car is not None and _is_alive(car) and car.type == "MESH") else None
+
+
+def set_curves_cache_active(
+    curves_obj: Optional[bpy.types.Object],
+    active: bool,
+    deform_on_surface: Optional[bool] = None,
+) -> None:
+    if curves_obj is None or not _is_alive(curves_obj) or curves_obj.type != "CURVES":
+        return
+    mod = curves_obj.modifiers.get(CACHE_MODIFIER_NAME)
+    if mod is None or mod.type != "NODES":
+        return
+    ng = getattr(mod, "node_group", None)
+    if not is_hair_cache_bridge_tree(ng):
+        return
+    if deform_on_surface is not None:
+        _set_mod_socket_val(mod, ng, "_Deform on Surface", bool(deform_on_surface))
+    _set_mod_socket_val(mod, ng, "_Cache Active", bool(active))
+    curves_obj.update_tag()
+
+
+def has_baked_curves_cache(curves_obj: Optional[bpy.types.Object]) -> bool:
+    if curves_obj is None or not _is_alive(curves_obj) or curves_obj.type != "CURVES":
+        return False
+    mod = curves_obj.modifiers.get(CACHE_MODIFIER_NAME)
+    if mod is None or mod.type != "NODES" or not mod.show_viewport:
+        return False
+    ng = getattr(mod, "node_group", None)
+    if not is_hair_cache_bridge_tree(ng):
+        return False
+    if not bool(_get_mod_socket_val(mod, ng, "_Cache Active", False)):
+        return False
+    car = get_curves_cache_carrier(curves_obj)
+    if car is None:
+        return False
+    cmod = car.modifiers.get(CACHE_MODIFIER_NAME)
+    return bool(cmod is not None and cmod.type == "MESH_CACHE" and cmod.show_viewport)
+
+
+def remove_curves_cache_modifier(curves_obj: Optional[bpy.types.Object], delete_file: bool = False) -> None:
+    if curves_obj is None or not _is_alive(curves_obj) or curves_obj.type != "CURVES":
+        return
+    car = get_curves_cache_carrier(curves_obj)
+    if car is None:
+        cand = bpy.data.objects.get(f"{CARRIER_OBJ_PREFIX}{curves_obj.name}")
+        if cand is not None and cand.type == "MESH" and is_internal_carrier(cand):
+            car = cand
+    if car is not None:
+        remove_mesh_cache_modifier(car, delete_file=delete_file)
+    mod = curves_obj.modifiers.get(CACHE_MODIFIER_NAME)
+    if mod is not None and mod.type == "NODES" and is_hair_cache_bridge_tree(getattr(mod, "node_group", None)):
+        curves_obj.modifiers.remove(mod)
+        curves_obj.update_tag()
+
+
 @dataclass
 class GnClothBinding:
-    """Represents an active `GPU Cloth Dynamics` modifier or inner node on a Mesh object."""
+    """Represents an active `GPU Cloth Dynamics` or `GPU Hair Dynamics` modifier / inner node."""
 
     obj: bpy.types.Object
     modifier: bpy.types.NodesModifier
@@ -1159,6 +2282,17 @@ class GnClothBinding:
     @property
     def is_top_level_modifier(self) -> bool:
         return self.inner_node is None
+
+    @property
+    def is_hair(self) -> bool:
+        return _is_gpu_hair_tree(self.cloth_group)
+
+    def hair_guide_options(self) -> Tuple[bool, int, int]:
+        return (
+            bool(self.get_value("Guide Proxy", "Guide Proxy" in _socket_id_map(self.cloth_group))),
+            max(64, min(32768, int(self.get_value("Max Guide Curves", DEFAULT_MAX_GUIDES)))),
+            max(4, min(64, int(self.get_value("Points per Guide", DEFAULT_GUIDE_POINTS)))),
+        )
 
     def get_value(self, socket_name: str, fallback=None):
         if self.is_top_level_modifier:
@@ -1238,36 +2372,35 @@ class GnClothBinding:
         car = self.get_value("_Cache Carrier", None)
         return car if (car is not None and _is_alive(car) and car.type == "MESH") else None
 
-    def is_baked_pc2_active(self) -> bool:
+    def has_baked_pc2_modifier(self) -> bool:
         car = self.get_carrier_object()
         if car is None:
             return False
         cmod = car.modifiers.get(CACHE_MODIFIER_NAME)
-        return bool(
-            cmod is not None
-            and cmod.type == "MESH_CACHE"
-            and cmod.show_viewport
-            and bool(self.get_value("_Cache Active", False))
-        )
+        return bool(cmod is not None and cmod.type == "MESH_CACHE" and cmod.show_viewport)
+
+    def is_baked_pc2_active(self) -> bool:
+        return self.has_baked_pc2_modifier() and bool(self.get_value("_Cache Active", False))
 
 
 def find_gn_cloth_binding(obj: Optional[bpy.types.Object]) -> Optional[GnClothBinding]:
-    """Finds the active `GPU Cloth Dynamics` modifier or inner node on `obj`, if any."""
-    if obj is None or not _is_alive(obj) or obj.type != "MESH" or is_internal_carrier(obj):
+    """Finds the active `GPU Cloth Dynamics` (on MESH) or `GPU Hair Dynamics` (on CURVES) modifier/node."""
+    if obj is None or not _is_alive(obj) or obj.type not in ("MESH", "CURVES") or is_internal_carrier(obj):
         return None
+    matcher = _is_gpu_hair_tree if obj.type == "CURVES" else _is_gpu_cloth_tree
     for mod in obj.modifiers:
         if mod.type != "NODES" or not mod.show_viewport:
             continue
         ng = getattr(mod, "node_group", None)
-        if ng is None:
+        if ng is None or is_hair_cache_bridge_tree(ng):
             continue
-        if _is_gpu_cloth_tree(ng):
+        if matcher(ng):
             return GnClothBinding(obj=obj, modifier=mod, cloth_group=ng, inner_node=None)
         for node in ng.nodes:
             if (
                 node.bl_idname == "GeometryNodeGroup"
                 and not node.mute
-                and _is_gpu_cloth_tree(getattr(node, "node_tree", None))
+                and matcher(getattr(node, "node_tree", None))
             ):
                 return GnClothBinding(obj=obj, modifier=mod, cloth_group=node.node_tree, inner_node=node)
     return None
@@ -1275,6 +2408,11 @@ def find_gn_cloth_binding(obj: Optional[bpy.types.Object]) -> Optional[GnClothBi
 
 def has_active_gn_cloth(obj: Optional[bpy.types.Object]) -> bool:
     return find_gn_cloth_binding(obj) is not None
+
+
+def has_active_gn_hair(obj: Optional[bpy.types.Object]) -> bool:
+    b = find_gn_cloth_binding(obj)
+    return bool(b is not None and b.is_hair)
 
 
 def has_active_gn_collider(obj: Optional[bpy.types.Object]) -> bool:
@@ -1384,6 +2522,17 @@ def find_native_blender_cloth_gn_modifier(obj: Optional[bpy.types.Object]) -> Op
     for mod in obj.modifiers:
         if mod.type == "NODES" and getattr(mod, "node_group", None) is not None:
             if mod.node_group.name in NATIVE_BLENDER_CLOTH_GROUP_NAMES:
+                return mod
+    return None
+
+
+def find_native_blender_hair_gn_modifier(obj: Optional[bpy.types.Object]) -> Optional[bpy.types.NodesModifier]:
+    """Detects Blender 5.3's built-in CPU `Hair Dynamics` Geometry Nodes modifier on `CURVES`."""
+    if obj is None or not _is_alive(obj) or obj.type != "CURVES":
+        return None
+    for mod in obj.modifiers:
+        if mod.type == "NODES" and getattr(mod, "node_group", None) is not None:
+            if mod.node_group.name in NATIVE_BLENDER_HAIR_GROUP_NAMES:
                 return mod
     return None
 
@@ -1500,12 +2649,16 @@ def ensure_gn_carrier_object(
     rest_world_pos: np.ndarray,
     triangles: np.ndarray,
     binding: Optional[GnClothBinding] = None,
+    guide_binding: Optional[HairGuideBinding] = None,
 ) -> bpy.types.Object:
-    """Creates or updates the hidden world-space carrier Mesh feeding `GPU Cloth Dynamics`."""
+    """Creates or updates the hidden world-space carrier Mesh feeding GPU Cloth / Hair Dynamics."""
     if binding is None:
         binding = find_gn_cloth_binding(cloth_obj)
     nv = int(rest_world_pos.shape[0])
-    carrier = binding.get_carrier_object() if binding is not None else None
+    gb = guide_binding
+    nt = gb.num_render_curves if gb is not None else (0 if cloth_obj.type == "CURVES" else int(triangles.shape[0]))
+    signature = gb.signature if gb is not None else None
+    carrier = binding.get_carrier_object() if binding is not None else get_curves_cache_carrier(cloth_obj)
     cname = f"{CARRIER_OBJ_PREFIX}{cloth_obj.name}"
     if carrier is None:
         existing = scene.objects.get(cname) or bpy.data.objects.get(cname)
@@ -1518,18 +2671,34 @@ def ensure_gn_carrier_object(
         carrier is None
         or not isinstance(carrier.data, bpy.types.Mesh)
         or len(carrier.data.vertices) != nv
+        or len(carrier.data.polygons) != nt
+        or carrier.data.get("gpuxpbd_guide_sig") != signature
     )
     if need_rebuild:
         new_mesh = bpy.data.meshes.new(f"{cname}_mesh")
         new_mesh.vertices.add(nv)
         new_mesh.vertices.foreach_set("co", np.ascontiguousarray(rest_world_pos, dtype=np.float32).ravel())
-        nt = int(triangles.shape[0])
         if nt > 0:
+            # In proxy mode FACE rows store per-curve bindings, not simulated topology.
+            loops = np.tile(np.arange(3, dtype=np.int32), nt) if gb is not None else np.ascontiguousarray(triangles, dtype=np.int32).ravel()
             new_mesh.loops.add(nt * 3)
-            new_mesh.loops.foreach_set("vertex_index", np.ascontiguousarray(triangles, dtype=np.int32).ravel())
+            new_mesh.loops.foreach_set("vertex_index", loops)
             new_mesh.polygons.add(nt)
             new_mesh.polygons.foreach_set("loop_start", np.arange(0, nt * 3, 3, dtype=np.int32))
             new_mesh.polygons.foreach_set("loop_total", np.full(nt, 3, dtype=np.int32))
+        if gb is not None:
+            attributes = (
+                ("src_i0", "INT", "POINT", gb.src_i0), ("src_i1", "INT", "POINT", gb.src_i1),
+                ("src_a", "FLOAT", "POINT", gb.src_alpha), ("ref_root", "INT", "POINT", gb.ref_root_vert),
+                ("guide_k", "INT", "POINT", np.full(nv, gb.guide_points, dtype=np.int32)),
+                ("render_points", "INT", "POINT", np.full(nv, gb.num_render_points, dtype=np.int32)),
+                ("g0", "INT", "FACE", gb.curve_g0), ("g1", "INT", "FACE", gb.curve_g1),
+                ("g2", "INT", "FACE", gb.curve_g2), ("w0", "FLOAT", "FACE", gb.curve_w0),
+                ("w1", "FLOAT", "FACE", gb.curve_w1), ("w2", "FLOAT", "FACE", gb.curve_w2),
+            )
+            for name, data_type, domain, values in attributes:
+                new_mesh.attributes.new(f"_gpuxpbd_{name}", data_type, domain).data.foreach_set("value", values)
+            new_mesh["gpuxpbd_guide_sig"] = signature
         if binding is not None and binding.needs_residual_error():
             attr = new_mesh.attributes.new(ATTR_STRETCH_RATIO, "FLOAT", "POINT")
             attr.data.foreach_set("value", np.ones(nv, dtype=np.float32))
@@ -1864,6 +3033,16 @@ class GnClothResolvedSettings:
     volume_scale: float = 1.0
     volume_compliance: float = 1e-4
     air_lift: float = 0.10
+    enable_body_collision: bool = True
+    is_hair: bool = False
+    hair_root_stiffness: float = 0.72
+    hair_root_pin_points: int = 1
+    hair_shape_retention: float = 0.06
+    hair_tip_taper: float = 0.60
+    hair_deform_on_surface: bool = True
+    hair_use_guide_proxy: bool = True
+    hair_max_guide_curves: int = DEFAULT_MAX_GUIDES
+    hair_guide_points: int = DEFAULT_GUIDE_POINTS
     stretch_comp_mult: Optional[np.ndarray] = None
     bend_comp_mult: Optional[np.ndarray] = None
     friction_mult: Optional[np.ndarray] = None
@@ -1899,7 +3078,7 @@ class GnClothResolvedSettings:
         p.self_collision_interval = self.self_collision_interval
         p.cloth_thickness = self.cloth_thickness
         p.self_friction = self.friction
-        p.enable_body_collision = 1
+        p.enable_body_collision = 1 if self.enable_body_collision else 0
         p.collision_margin = self.collision_margin
         p.body_friction = self.friction
         p.enable_ground = 1 if self.enable_ground else 0
@@ -1938,7 +3117,7 @@ class GnClothResolvedSettings:
         gc.collide_other_garments = 1 if self.enable_self_collision else 0
         gc.cloth_thickness = self.cloth_thickness
         gc.self_friction = self.friction
-        gc.enable_body_collision = 1
+        gc.enable_body_collision = 1 if self.enable_body_collision else 0
         gc.collision_margin = self.collision_margin
         gc.body_friction = self.friction
         gc.enable_ground = 1 if self.enable_ground else 0
@@ -1962,28 +3141,56 @@ def resolve_gn_cloth_settings(
     field_shrink: Optional[np.ndarray] = None,
 ) -> GnClothResolvedSettings:
     """Reads all scalar & Field sockets (plus uniform Wind effectors) from a `GnClothBinding`."""
-    substeps = max(1, int(binding.get_value("Substeps", 16)))
+    is_hair = binding.is_hair
+    h_proxy, h_max_guides, h_guide_points = binding.hair_guide_options() if is_hair else (True, DEFAULT_MAX_GUIDES, DEFAULT_GUIDE_POINTS)
+    substeps = max(1, int(binding.get_value("Substeps", 12 if is_hair else 16)))
     iters = max(1, int(binding.get_value("Constraint Steps", 3)))
     sor_omega = float(np.clip(float(binding.get_value("SOR Relaxation", 1.05)), 0.5, 1.35))
     sc_stride = max(1, int(binding.get_value("Self-Coll Stride", 1)))
     live_tl = bool(binding.get_value("Live Timeline", True))
     rt_adapt = bool(binding.get_value("Realtime Adaptive", False))
-    weld = bool(binding.get_value("Weld UV Seams", True))
-    sew = bool(binding.get_value("Sewing Springs", True))
-    sew_comp = max(0.0, float(binding.get_value("Sewing Compliance", 1e-5)))
-    sew_gap = float(np.clip(float(binding.get_value("Seam Gap Scale", 0.0)), 0.0, 1.0))
-    pin_comp = max(0.0, float(binding.get_value("Soft Pin Compliance", 1e-5)))
-    use_teth = bool(binding.get_value("LRA Tethers", True))
-    teth_max = max(1.0, float(binding.get_value("Max Geodesic Stretch", 1.06)))
-    teth_stiff = float(np.clip(float(binding.get_value("Tether Stiffness", 0.85)), 0.0, 1.0))
 
-    use_press = bool(binding.get_value("Pressure", False))
-    press_val = float(binding.get_value("Pressure Strength", 0.0))
-    vol_scale = max(0.1, float(binding.get_value("Target Volume Scale", 1.0)))
-    vol_comp = max(0.0, float(binding.get_value("Volume Compliance", 1e-4)))
+    if is_hair:
+        weld = False
+        sew = False
+        sew_comp = 1e-5
+        sew_gap = 0.0
+        pin_comp = 0.05
+        use_teth = True
+        teth_max = 1.03
+        teth_stiff = 0.90
+        use_press = False
+        press_val = 0.0
+        vol_scale = 1.0
+        vol_comp = 1e-4
+        body_coll_on = bool(binding.get_value("Surface Collision", True))
+        h_root_stiff = float(np.clip(float(binding.get_value("Root Stiffness", 0.72)), 0.0, 1.0))
+        h_root_pins = max(1, int(binding.get_value("Pinned Root Points", 1)))
+        h_shape_ret = float(np.clip(float(binding.get_value("Shape Retention", 0.06)), 0.0, 1.0))
+        h_tip_taper = float(np.clip(float(binding.get_value("Tip Taper", 0.60)), 0.0, 0.95))
+        h_deform_surf = bool(binding.get_value("Deform on Surface", True))
+    else:
+        weld = bool(binding.get_value("Weld UV Seams", True))
+        sew = bool(binding.get_value("Sewing Springs", True))
+        sew_comp = max(0.0, float(binding.get_value("Sewing Compliance", 1e-5)))
+        sew_gap = float(np.clip(float(binding.get_value("Seam Gap Scale", 0.0)), 0.0, 1.0))
+        pin_comp = max(0.0, float(binding.get_value("Soft Pin Compliance", 1e-5)))
+        use_teth = bool(binding.get_value("LRA Tethers", True))
+        teth_max = max(1.0, float(binding.get_value("Max Geodesic Stretch", 1.06)))
+        teth_stiff = float(np.clip(float(binding.get_value("Tether Stiffness", 0.85)), 0.0, 1.0))
+        use_press = bool(binding.get_value("Pressure", False))
+        press_val = float(binding.get_value("Pressure Strength", 0.0))
+        vol_scale = max(0.1, float(binding.get_value("Target Volume Scale", 1.0)))
+        vol_comp = max(0.0, float(binding.get_value("Volume Compliance", 1e-4)))
+        body_coll_on = True
+        h_root_stiff = 0.72
+        h_root_pins = 1
+        h_shape_ret = 0.06
+        h_tip_taper = 0.60
+        h_deform_surf = True
 
-    damping = max(0.0, float(binding.get_value("Linear Damping", 1.4)))
-    cdamping = max(0.0, float(binding.get_value("Constraint Damping", 0.0)))
+    damping = max(0.0, float(binding.get_value("Linear Damping", 1.35 if is_hair else 1.4)))
+    cdamping = max(0.0, float(binding.get_value("Constraint Damping", 0.15 if is_hair else 0.0)))
 
     use_grav = bool(binding.get_value("Gravity", True))
     gvec_raw = binding.get_value("Gravity Vector", (0.0, 0.0, -9.81))
@@ -1992,17 +3199,17 @@ def resolve_gn_cloth_settings(
     use_wind = bool(binding.get_value("Wind", False))
     wvec_raw = binding.get_value("Wind Velocity", (2.5, 0.5, 0.2))
     wx, wy, wz = float(wvec_raw[0]), float(wvec_raw[1]), float(wvec_raw[2])
-    air_drag = max(0.0, float(binding.get_value("Air Drag", 0.45)))
-    air_lift = max(0.0, float(binding.get_value("Air Lift", 0.10)))
+    air_drag = max(0.0, float(binding.get_value("Air Drag", 0.60 if is_hair else 0.45)))
+    air_lift = max(0.0, float(binding.get_value("Air Lift", 0.14 if is_hair else 0.10)))
 
     self_coll = bool(binding.get_value("Self Collision", True))
     body_obj = binding.get_value("Body Collider", None)
     eff_col = binding.get_value("Effectors Collection", None)
-    margin = max(0.0002, float(binding.get_value("Body Margin", 0.008)))
+    margin = max(0.0002, float(binding.get_value("Body Margin", 0.004 if is_hair else 0.008)))
     use_ground = bool(binding.get_value("Ground Plane", False))
     ground_z = float(binding.get_value("Ground Z", 0.0))
 
-    # Accumulate uniform WIND Force Field effectors (no spatial falloff/noise) into triangle-normal wind_vel
+    # Accumulate uniform WIND Force Field effectors (no spatial falloff/noise) into wind_vel
     if eff_col is not None and _is_alive(eff_col):
         ext_wx, ext_wy, ext_wz = 0.0, 0.0, 0.0
         found_wind_effector = False
@@ -2033,7 +3240,7 @@ def resolve_gn_cloth_settings(
         assert isinstance(comp_arr, np.ndarray)
         s_base, s_mult = split_field_to_base_and_mult(comp_arr, 1e-6)
     else:
-        s_base = float(stretchiness_to_compliance(float(binding.get_value("Stretchiness", 0.02))))
+        s_base = float(stretchiness_to_compliance(float(binding.get_value("Stretchiness", 0.01 if is_hair else 0.02))))
         s_mult = None
 
     if field_bend is not None and field_bend.size > 0:
@@ -2041,21 +3248,22 @@ def resolve_gn_cloth_settings(
         assert isinstance(b_arr, np.ndarray)
         b_base, b_mult = split_field_to_base_and_mult(b_arr, 1e-5)
     else:
-        b_base = float(bendiness_to_compliance(float(binding.get_value("Bendiness", 0.28))))
+        b_base = float(bendiness_to_compliance(float(binding.get_value("Bendiness", 0.35 if is_hair else 0.28))))
         b_mult = None
 
     if field_friction is not None and field_friction.size > 0:
         f_arr = np.maximum(field_friction, 0.0).astype(np.float32)
         f_base, f_mult = split_field_to_base_and_mult(f_arr, 1e-4)
     else:
-        f_base = max(0.0, float(binding.get_value("Friction", 0.38)))
+        f_base = max(0.0, float(binding.get_value("Friction", 0.20 if is_hair else 0.38)))
         f_mult = None
 
+    rad_floor = 0.0002 if is_hair else 0.0003
     if field_radius is not None and field_radius.size > 0:
-        r_arr = np.maximum(field_radius, 0.0003).astype(np.float32)
-        r_base, r_mult = split_field_to_base_and_mult(r_arr, 0.0003)
+        r_arr = np.maximum(field_radius, rad_floor).astype(np.float32)
+        r_base, r_mult = split_field_to_base_and_mult(r_arr, rad_floor)
     else:
-        r_base = max(0.0003, float(binding.get_value("Collision Radius", 0.0035)))
+        r_base = max(rad_floor, float(binding.get_value("Collision Radius", 0.0018 if is_hair else 0.0035)))
         r_mult = None
 
     if field_mass is not None and field_mass.size > 0:
@@ -2063,7 +3271,7 @@ def resolve_gn_cloth_settings(
         mass_base, mass_mult = split_field_to_base_and_mult(m_arr, 0.01)
         mass_base = max(0.01, mass_base)
     else:
-        mass_base = max(0.01, float(binding.get_value("Mass", 0.18)))
+        mass_base = max(0.01, float(binding.get_value("Mass", 0.16 if is_hair else 0.18)))
         mass_mult = None
 
     if field_shrink is not None and field_shrink.size > 0:
@@ -2118,6 +3326,16 @@ def resolve_gn_cloth_settings(
         volume_scale=vol_scale,
         volume_compliance=vol_comp,
         air_lift=air_lift,
+        enable_body_collision=body_coll_on,
+        is_hair=is_hair,
+        hair_root_stiffness=h_root_stiff,
+        hair_root_pin_points=h_root_pins,
+        hair_shape_retention=h_shape_ret,
+        hair_tip_taper=h_tip_taper,
+        hair_deform_on_surface=h_deform_surf,
+        hair_use_guide_proxy=h_proxy,
+        hair_max_guide_curves=h_max_guides,
+        hair_guide_points=h_guide_points,
         stretch_comp_mult=s_mult,
         bend_comp_mult=b_mult,
         friction_mult=f_mult,
@@ -2145,6 +3363,7 @@ class _GnTimelineRuntime:
     rest_comb: np.ndarray
     pin_buf: np.ndarray
     base_locals: List[np.ndarray]
+    guide_bindings: List[Optional[HairGuideBinding]]
     has_pre_deformers: List[bool]
     last_cloth_mws: List[Optional[np.ndarray]]
     initial_resolved: List[GnClothResolvedSettings]
@@ -2179,14 +3398,14 @@ def close_gn_timeline_session() -> None:
 def _discover_live_gn_garments(scene: bpy.types.Scene) -> List[Tuple[bpy.types.Object, GnClothBinding]]:
     items: List[Tuple[bpy.types.Object, GnClothBinding]] = []
     for ob in scene.objects:
-        if ob is None or ob.type != "MESH" or ob.hide_get() or is_internal_carrier(ob):
+        if ob is None or ob.type not in ("MESH", "CURVES") or ob.hide_get() or is_internal_carrier(ob):
             continue
         b = find_gn_cloth_binding(ob)
         if b is None:
             continue
         if not bool(b.get_value("Live Timeline", True)):
             continue
-        if b.is_baked_pc2_active():
+        if b.has_baked_pc2_modifier():
             continue
         items.append((ob, b))
     items.sort(key=lambda pair: (pair[0].name, pair[0].as_pointer()))
@@ -2221,11 +3440,12 @@ def _build_timeline_runtime(
     garment_ptrs = {g.as_pointer() for g in garments}
     coll_seen = set()
     coll_objs: List[bpy.types.Object] = []
-    for g in garments:
-        for co in gather_collider_objects(scene, g):
-            if co.as_pointer() not in garment_ptrs and co.as_pointer() not in coll_seen:
-                coll_seen.add(co.as_pointer())
-                coll_objs.append(co)
+    for g, rs in zip(garments, resolved):
+        if rs.enable_body_collision:
+            for co in gather_collider_objects(scene, g):
+                if co.as_pointer() not in garment_ptrs and co.as_pointer() not in coll_seen:
+                    coll_seen.add(co.as_pointer())
+                    coll_objs.append(co)
     coll_objs.sort(key=lambda o: (o.name, o.as_pointer()))
     cset = build_collider_set(coll_objs, depsgraph)
 
@@ -2254,7 +3474,7 @@ def _build_timeline_runtime(
         slices.append((v_off, v_off + nv))
         v_off += nv
 
-        car = ensure_gn_carrier_object(scene, g, cd.rest_world_pos, cd.triangles, binding=b)
+        car = ensure_gn_carrier_object(scene, g, cd.rest_world_pos, cd.triangles, binding=b, guide_binding=cd.guide_binding)
         remove_mesh_cache_modifier(car, delete_file=False)
         init_ratios = np.ones(nv, dtype=np.float32) if b.needs_residual_error() else None
         update_gn_carrier_frame(car, cd.rest_world_pos, init_ratios)
@@ -2276,11 +3496,11 @@ def _build_timeline_runtime(
     comb_gids = np.ascontiguousarray(np.concatenate(gid_chunks), dtype=np.int32)
 
     def _concat_mult(attr_name: str) -> Optional[np.ndarray]:
-        if not any(getattr(rs, attr_name) is not None for rs in resolved):
+        if not any(getattr(cd, attr_name) is not None for cd in cloth_datas):
             return None
         out = np.ones(v_off, dtype=np.float32)
-        for (r0, r1), rs in zip(slices, resolved):
-            m = getattr(rs, attr_name)
+        for (r0, r1), cd in zip(slices, cloth_datas):
+            m = getattr(cd, attr_name)
             if m is not None and m.shape[0] == (r1 - r0):
                 out[r0:r1] = m
         return out
@@ -2331,7 +3551,7 @@ def _build_timeline_runtime(
         g.gpuxpbd.stat_colors = st.num_stretch_colors
 
     max_v = max(
-        max((cd.base_local_pos.shape[0] for cd in cloth_datas), default=0),
+        max((cd.sample_point_count for cd in cloth_datas if cd.has_pre_deformers), default=0),
         max(cset.vert_counts, default=0),
     )
 
@@ -2347,6 +3567,7 @@ def _build_timeline_runtime(
         rest_comb=comb_rest,
         pin_buf=comb_rest.copy(),
         base_locals=[cd.base_local_pos for cd in cloth_datas],
+        guide_bindings=[cd.guide_binding for cd in cloth_datas],
         has_pre_deformers=[cd.has_pre_deformers for cd in cloth_datas],
         last_cloth_mws=last_cloth_mws,
         initial_resolved=resolved,
@@ -2398,7 +3619,7 @@ def _sync_live_gn_scalars(rt: _GnTimelineRuntime, scene: bpy.types.Scene, bindin
 def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
     """Drives real-time GPU simulation automatically when playing the timeline (`Spacebar`)."""
     global _TIMELINE_RUNTIME, _IN_TIMELINE_HANDLER
-    if _IN_TIMELINE_HANDLER or not _is_alive(scene):
+    if _IN_TIMELINE_HANDLER or has_active_sessions() or not _is_alive(scene):
         return
     scfg = getattr(scene, "gpuxpbd", None)
     if scfg is None or scfg.bake_running or scfg.live_running:
@@ -2411,13 +3632,14 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
         return
 
     _IN_TIMELINE_HANDLER = True
-    try:
-        from .core.extractor import (
-            ColliderSet,
-            sample_cloth_skinned_world_positions_ex,
-            update_collider_world_verts_ex,
-        )
+    from .core.extractor import (
+        ColliderSet,
+        HairGuideTopologyError,
+        sample_cloth_skinned_world_positions_ex,
+        update_collider_world_verts_ex,
+    )
 
+    try:
         t_frame_start = time.perf_counter()
         cur_frame = int(scene.frame_current)
         f_start = int(scene.frame_start)
@@ -2432,6 +3654,13 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
             and all(_is_alive(g) for g in rt.garment_objs)
             and all(_is_alive(c) for c in rt.carriers)
             and all(_is_alive(co) for co in rt.coll_objs)
+            and all(
+                not b.is_hair or (
+                    b.hair_guide_options() == (rs.hair_use_guide_proxy, rs.hair_max_guide_curves, rs.hair_guide_points)
+                    and bool(b.get_value("Deform on Surface", True)) == rs.hair_deform_on_surface
+                )
+                for b, rs in zip(bindings, rt.initial_resolved)
+            )
         )
 
         # At or before start frame: initialize or reset to rest pose
@@ -2457,6 +3686,7 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                             scratch_1d=rt.scratch_1d,
                             ignore_gn_carrier=True,
                             last_mw=None,
+                            guide_binding=rt.guide_bindings[gi],
                         )
                         if not pre:
                             rt.last_cloth_mws[gi] = np.asarray(
@@ -2510,6 +3740,7 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                         scratch_1d=rt.scratch_1d,
                         ignore_gn_carrier=True,
                         last_mw=rt.last_cloth_mws[gi],
+                        guide_binding=rt.guide_bindings[gi],
                     )
                     if moved:
                         any_pins_moved = True
@@ -2525,6 +3756,7 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                     scratch_1d=rt.scratch_1d,
                     ignore_gn_carrier=True,
                     last_mw=rt.last_cloth_mws[gi],
+                    guide_binding=rt.guide_bindings[gi],
                 )
                 if moved:
                     any_pins_moved = True
@@ -2562,6 +3794,11 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
         target_fps = int(getattr(scfg, "realtime_target_fps", 30))
         rt.adaptive_ctrl.record_frame_ms(total_frame_ms, adaptive_on, target_fps)
         rt.last_frame = cur_frame
+    except HairGuideTopologyError as exc:
+        print(f"GPU XPBD: {exc}")
+        close_gn_timeline_session()
+        for _, binding in pairs:
+            binding.ensure_cache_active(False)
     except Exception:
         close_gn_timeline_session()
     finally:
@@ -2575,6 +3812,7 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
 
 NODE_TYPE_ITEMS = [
     ("CLOTH_DYNAMICS", "GPU Cloth Dynamics", "Add GPU XPBD Cloth Dynamics simulation node"),
+    ("HAIR_DYNAMICS", "GPU Hair Dynamics", "Add GPU XPBD Hair & Fur Curves simulation node"),
     ("COLLIDER", "GPU Collider", "Add GPU Collider obstacle marker node"),
     ("PIN_POSITIONS", "GPU Pin Positions", "Add procedural Pin Group selection / proximity falloff node"),
 ]
@@ -2583,7 +3821,7 @@ NODE_TYPE_ITEMS = [
 class GPUXPBD_OT_add_gn_node(bpy.types.Operator):
     bl_idname = "gpuxpbd.add_gn_node"
     bl_label = "Add GPU Cloth Geometry Node"
-    bl_description = "Insert a GPU XPBD Cloth node group into the active Geometry Nodes tree"
+    bl_description = "Insert a GPU XPBD Cloth or Hair node group into the active Geometry Nodes tree"
     bl_options = {"REGISTER", "UNDO"}
 
     node_type: EnumProperty(
@@ -2604,7 +3842,9 @@ class GPUXPBD_OT_add_gn_node(bpy.types.Operator):
 
     def _insert_node(self, context) -> Optional[bpy.types.Node]:
         tree: bpy.types.NodeTree = context.space_data.edit_tree
-        if self.node_type == "COLLIDER":
+        if self.node_type == "HAIR_DYNAMICS":
+            ng = ensure_gpu_hair_dynamics_group()
+        elif self.node_type == "COLLIDER":
             ng = ensure_gpu_collider_group()
         elif self.node_type == "PIN_POSITIONS":
             ng = ensure_gpu_pin_positions_group()
@@ -2624,11 +3864,14 @@ class GPUXPBD_OT_add_gn_node(bpy.types.Operator):
         tree.nodes.active = node
 
         ob = context.active_object
-        if ob is not None and ob.type == "MESH" and getattr(ob, "gpuxpbd", None) is not None:
-            if self.node_type == "CLOTH_DYNAMICS" and ob.gpuxpbd.role == "NONE":
-                ob.gpuxpbd.role = "CLOTH"
-            elif self.node_type == "COLLIDER" and ob.gpuxpbd.role == "NONE":
-                ob.gpuxpbd.role = "COLLIDER"
+        if ob is not None and getattr(ob, "gpuxpbd", None) is not None:
+            if ob.type == "CURVES" and self.node_type == "HAIR_DYNAMICS" and ob.gpuxpbd.role == "NONE":
+                ob.gpuxpbd.role = "HAIR"
+            elif ob.type == "MESH":
+                if self.node_type == "CLOTH_DYNAMICS" and ob.gpuxpbd.role == "NONE":
+                    ob.gpuxpbd.role = "CLOTH"
+                elif self.node_type == "COLLIDER" and ob.gpuxpbd.role == "NONE":
+                    ob.gpuxpbd.role = "COLLIDER"
         return node
 
     def execute(self, context):
@@ -2646,14 +3889,15 @@ class GPUXPBD_OT_add_gn_node(bpy.types.Operator):
 class GPUXPBD_OT_add_gn_modifier(bpy.types.Operator):
     bl_idname = "gpuxpbd.add_gn_modifier"
     bl_label = "Add GPU Cloth Node Modifier"
-    bl_description = "Attach a GPU Cloth Dynamics or GPU Collider Geometry Nodes modifier (like native XPBD)"
+    bl_description = "Attach a GPU Cloth Dynamics, GPU Hair Dynamics, or GPU Collider Geometry Nodes modifier"
     bl_options = {"REGISTER", "UNDO"}
 
     modifier_kind: EnumProperty(
         name="Modifier Kind",
         items=[
             ("CLOTH", "GPU Cloth Dynamics", "Simulate this mesh on GPU with Geometry Nodes Field support"),
-            ("COLLIDER", "GPU Collider", "Mark this mesh as a collision obstacle for GPU Cloth Dynamics"),
+            ("HAIR", "GPU Hair Dynamics", "Simulate these hair/fur curves on GPU with Geometry Nodes Field support"),
+            ("COLLIDER", "GPU Collider", "Mark this mesh as a collision obstacle for GPU Cloth & Hair Dynamics"),
         ],
         default="CLOTH",
     )
@@ -2661,11 +3905,30 @@ class GPUXPBD_OT_add_gn_modifier(bpy.types.Operator):
     @classmethod
     def poll(cls, context) -> bool:
         ob = context.active_object
-        return ob is not None and ob.type == "MESH"
+        return ob is not None and ob.type in ("MESH", "CURVES")
 
     def execute(self, context):
         ob = context.active_object
         close_gn_timeline_session()
+
+        if ob.type == "CURVES" or self.modifier_kind == "HAIR":
+            if ob.type != "CURVES":
+                self.report({"ERROR"}, tr_rpt("GPU Hair Dynamics requires a Curves object"))
+                return {"CANCELLED"}
+            remove_curves_cache_modifier(ob, delete_file=False)
+            ng = ensure_gpu_hair_dynamics_group()
+            mod = ob.modifiers.new(NG_HAIR_DYNAMICS, "NODES")
+            mod.node_group = ng
+            ob.gpuxpbd.role = "HAIR"
+            b = GnClothBinding(obj=ob, modifier=mod, cloth_group=ng, inner_node=None)
+            if has_upstream_surface_deform(ob, mod):
+                b.set_value("Deform on Surface", False)
+            if ob.gpuxpbd.collider_object is not None:
+                b.set_value("Body Collider", ob.gpuxpbd.collider_object)
+            if ob.gpuxpbd.collider_collection is not None:
+                b.set_value("Effectors Collection", ob.gpuxpbd.collider_collection)
+            self.report({"INFO"}, tr_rpt("Added '{mod}' Geometry Nodes modifier to '{name}'").format(mod=mod.name, name=ob.name))
+            return {"FINISHED"}
 
         if self.modifier_kind == "COLLIDER":
             ng = ensure_gpu_collider_group()
@@ -2719,7 +3982,7 @@ class GPUXPBD_OT_add_gn_modifier(bpy.types.Operator):
 class GPUXPBD_OT_reset_gn_timeline(bpy.types.Operator):
     bl_idname = "gpuxpbd.reset_gn_timeline"
     bl_label = "Reset GPU Node Simulation"
-    bl_description = "Reset Geometry Nodes live timeline cloth simulation back to rest pose"
+    bl_description = "Reset Geometry Nodes live timeline simulation back to rest pose"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -2795,11 +4058,22 @@ class GPUXPBD_OT_convert_native_cloth_gn(bpy.types.Operator):
                     copied_values[sname] = val
 
         dst_ng = ensure_gpu_cloth_dynamics_group()
-        src_mod.node_group = dst_ng
-        src_mod.name = NG_CLOTH_DYNAMICS
+        src_idx = list(ob.modifiers).index(src_mod)
+        show_vp, show_rd = src_mod.show_viewport, src_mod.show_render
+        ob.modifiers.remove(src_mod)
+        dst_mod = ob.modifiers.new(NG_CLOTH_DYNAMICS, "NODES")
+        dst_mod.node_group = dst_ng
+        dst_mod.show_viewport = show_vp
+        dst_mod.show_render = show_rd
+        cur_idx = list(ob.modifiers).index(dst_mod)
+        if cur_idx != src_idx:
+            try:
+                ob.modifiers.move(cur_idx, src_idx)
+            except Exception:
+                pass
         ob.gpuxpbd.role = "CLOTH"
 
-        b = GnClothBinding(obj=ob, modifier=src_mod, cloth_group=dst_ng, inner_node=None)
+        b = GnClothBinding(obj=ob, modifier=dst_mod, cloth_group=dst_ng, inner_node=None)
         for sname, val in copied_values.items():
             try:
                 b.set_value(sname, val)
@@ -2819,6 +4093,145 @@ class GPUXPBD_OT_convert_native_cloth_gn(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class GPUXPBD_OT_convert_native_hair_gn(bpy.types.Operator):
+    bl_idname = "gpuxpbd.convert_native_hair_gn"
+    bl_label = "Switch Native Hair Dynamics to GPU"
+    bl_description = "Upgrade Blender's native CPU Hair Dynamics modifier on these curves to GPU Hair Dynamics while preserving physical parameters"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context) -> bool:
+        return find_native_blender_hair_gn_modifier(context.active_object) is not None
+
+    def execute(self, context):
+        ob = context.active_object
+        src_mod = find_native_blender_hair_gn_modifier(ob)
+        if src_mod is None or src_mod.node_group is None:
+            return {"CANCELLED"}
+
+        close_gn_timeline_session()
+        remove_curves_cache_modifier(ob, delete_file=False)
+        src_map = _socket_id_map(src_mod.node_group)
+        src_ins = getattr(src_mod.properties, "inputs", None)
+
+        copied_values: Dict[str, object] = {}
+        copied_attrs: Dict[str, str] = {}
+        direct_map = {
+            "Pin Group": "Pin Group",
+            "Invert Pin Group": "Invert Pin Group",
+            "Stretchiness": "Stretchiness",
+            "Bendiness": "Bendiness",
+            "Substeps": "Substeps",
+            "Friction": "Friction",
+            "Surface Friction": "Friction",
+            "Collision Radius": "Collision Radius",
+            "Radius": "Collision Radius",
+            "Linear Damping": "Linear Damping",
+            "Linear": "Linear Damping",
+            "Deforming": "Deform on Surface",
+            "Self Collision": "Self Collision",
+            "Effectors Collection": "Effectors Collection",
+        }
+        if src_ins is not None:
+            for src_name, dst_name in direct_map.items():
+                sid = src_map.get(src_name)
+                slot = getattr(src_ins, sid, None) if sid else None
+                if slot is None:
+                    continue
+                if getattr(slot, "type", "") == "ATTRIBUTE":
+                    aname = str(getattr(slot, "attribute_name", "") or "")
+                    if aname:
+                        copied_attrs[dst_name] = aname
+                elif hasattr(slot, "value"):
+                    val = slot.value
+                    if isinstance(val, bpy.types.bpy_prop_array):
+                        val = tuple(val)
+                    copied_values.setdefault(dst_name, val)
+
+            cs_sid = src_map.get("Constraint Steps")
+            cs_slot = getattr(src_ins, cs_sid, None) if cs_sid else None
+            if cs_slot is not None and hasattr(cs_slot, "value"):
+                copied_values["Constraint Steps"] = max(2, min(8, int(round(float(cs_slot.value) / 4.0))))
+
+            m_sid = src_map.get("Mass")
+            m_slot = getattr(src_ins, m_sid, None) if m_sid else None
+            if m_slot is not None:
+                if getattr(m_slot, "type", "") == "ATTRIBUTE":
+                    aname = str(getattr(m_slot, "attribute_name", "") or "")
+                    if aname:
+                        copied_attrs["Mass"] = aname
+                elif hasattr(m_slot, "value"):
+                    mval = float(m_slot.value)
+                    copied_values["Mass"] = float(np.clip(mval * 16.0 if mval < 0.05 else mval, 0.05, 5.0))
+
+            rb_sid = src_map.get("Root Bendiness")
+            rb_slot = getattr(src_ins, rb_sid, None) if rb_sid else None
+            if rb_slot is not None and hasattr(rb_slot, "value"):
+                copied_values["Root Stiffness"] = float(np.clip(1.0 - float(rb_slot.value), 0.0, 1.0))
+
+            ang_sid = src_map.get("Angular")
+            ang_slot = getattr(src_ins, ang_sid, None) if ang_sid else None
+            if ang_slot is not None and hasattr(ang_slot, "value"):
+                copied_values["Constraint Damping"] = float(np.clip(float(ang_slot.value) * 0.12, 0.0, 10.0))
+
+            sc_sid = src_map.get("Surface Collision")
+            sc_slot = getattr(src_ins, sc_sid, None) if sc_sid else None
+            has_surf_mesh = getattr(ob.data, "surface", None) is not None
+            if has_surf_mesh:
+                copied_values["Surface Collision"] = True
+            elif sc_slot is not None and hasattr(sc_slot, "value"):
+                copied_values["Surface Collision"] = bool(sc_slot.value)
+
+            gv_sid = src_map.get("Gravity")
+            gv_slot = getattr(src_ins, gv_sid, None) if gv_sid else None
+            if gv_slot is not None and hasattr(gv_slot, "value"):
+                gval = gv_slot.value
+                if hasattr(gval, "__len__") and len(gval) == 3:
+                    gtup = (float(gval[0]), float(gval[1]), float(gval[2]))
+                    copied_values["Gravity Vector"] = gtup
+                    copied_values["Gravity"] = bool((gtup[0] ** 2 + gtup[1] ** 2 + gtup[2] ** 2) > 1e-10)
+                else:
+                    copied_values["Gravity"] = bool(gval)
+
+        dst_ng = ensure_gpu_hair_dynamics_group()
+        src_idx = list(ob.modifiers).index(src_mod)
+        if has_upstream_surface_deform(ob, src_mod):
+            copied_values["Deform on Surface"] = False
+            copied_attrs.pop("Deform on Surface", None)
+        show_vp, show_rd = src_mod.show_viewport, src_mod.show_render
+        ob.modifiers.remove(src_mod)
+        dst_mod = ob.modifiers.new(NG_HAIR_DYNAMICS, "NODES")
+        dst_mod.node_group = dst_ng
+        dst_mod.show_viewport = show_vp
+        dst_mod.show_render = show_rd
+        cur_idx = list(ob.modifiers).index(dst_mod)
+        if cur_idx != src_idx:
+            try:
+                ob.modifiers.move(cur_idx, src_idx)
+            except Exception:
+                pass
+        ob.gpuxpbd.role = "HAIR"
+
+        b = GnClothBinding(obj=ob, modifier=dst_mod, cloth_group=dst_ng, inner_node=None)
+        for sname, val in copied_values.items():
+            try:
+                b.set_value(sname, val)
+            except Exception:
+                pass
+        for sname, aname in copied_attrs.items():
+            try:
+                b.set_attribute_binding(sname, aname)
+            except Exception:
+                pass
+
+        context.view_layer.update()
+        self.report(
+            {"INFO"},
+            tr_rpt("Upgraded native Hair Dynamics on '{name}' to GPU Hair Dynamics").format(name=ob.name),
+        )
+        return {"FINISHED"}
+
+
 def _draw_gn_simulation_menu(self, context) -> None:
     space = getattr(context, "space_data", None)
     if space is None or getattr(space, "tree_type", "") != "GeometryNodeTree":
@@ -2828,17 +4241,29 @@ def _draw_gn_simulation_menu(self, context) -> None:
     explicit = get_ui_language() != "AUTO"
     for code, label, _desc in NODE_TYPE_ITEMS:
         txt = tr_iface(label) if explicit else label
-        op = layout.operator("gpuxpbd.add_gn_node", text=txt, translate=not explicit, icon="MOD_CLOTH" if code == "CLOTH_DYNAMICS" else "NONE")
+        if code == "CLOTH_DYNAMICS":
+            ico = "MOD_CLOTH"
+        elif code == "HAIR_DYNAMICS":
+            ico = "CURVES_DATA"
+        else:
+            ico = "NONE"
+        op = layout.operator("gpuxpbd.add_gn_node", text=txt, translate=not explicit, icon=ico)
         op.node_type = code
 
 
 def _draw_modifier_physics_menu(self, context) -> None:
     ob = getattr(context, "object", None) or getattr(context, "active_object", None)
-    if ob is None or ob.type != "MESH":
+    if ob is None or ob.type not in ("MESH", "CURVES"):
         return
     layout = self.layout
     layout.separator()
     explicit = get_ui_language() != "AUTO"
+    if ob.type == "CURVES":
+        txt_hair = tr_iface("GPU Hair Dynamics") if explicit else "GPU Hair Dynamics"
+        op_h = layout.operator("gpuxpbd.add_gn_modifier", text=txt_hair, translate=not explicit, icon="CURVES_DATA")
+        op_h.modifier_kind = "HAIR"
+        return
+
     txt_cloth = tr_iface("GPU Cloth Dynamics") if explicit else "GPU Cloth Dynamics"
     op_c = layout.operator("gpuxpbd.add_gn_modifier", text=txt_cloth, translate=not explicit, icon="GEOMETRY_NODES")
     op_c.modifier_kind = "CLOTH"
@@ -2853,7 +4278,24 @@ GEONODES_CLASSES = (
     GPUXPBD_OT_add_gn_modifier,
     GPUXPBD_OT_reset_gn_timeline,
     GPUXPBD_OT_convert_native_cloth_gn,
+    GPUXPBD_OT_convert_native_hair_gn,
 )
+
+
+@persistent
+def _migrate_saved_hair_dynamics(_filepath=None) -> None:
+    for name, kind, ensure in (
+        (NG_HAIR_DYNAMICS, "HAIR_DYNAMICS", ensure_gpu_hair_dynamics_group),
+        (NG_HAIR_CACHE_BRIDGE, "HAIR_CACHE_BRIDGE", ensure_gpu_hair_cache_bridge_group),
+    ):
+        group = bpy.data.node_groups.get(name)
+        if (
+            group is not None
+            and group.is_editable
+            and group.get("gpuxpbd_kind") == kind
+            and group.get("gpuxpbd_schema", 0) < GN_SCHEMA_VERSION
+        ):
+            ensure()
 
 
 def register_geonodes() -> None:
@@ -2867,11 +4309,20 @@ def register_geonodes() -> None:
         bpy.types.OBJECT_MT_modifier_add_physics.append(_draw_modifier_physics_menu)
     if on_gn_frame_change_post not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(on_gn_frame_change_post)
+    if _migrate_saved_hair_dynamics not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_migrate_saved_hair_dynamics)
+    # Enabling the add-on also needs to migrate the current file, once bpy.data is accessible.
+    if not bpy.app.timers.is_registered(_migrate_saved_hair_dynamics):
+        bpy.app.timers.register(_migrate_saved_hair_dynamics)
 
 
 def unregister_geonodes() -> None:
     if on_gn_frame_change_post in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(on_gn_frame_change_post)
+    if _migrate_saved_hair_dynamics in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_migrate_saved_hair_dynamics)
+    if bpy.app.timers.is_registered(_migrate_saved_hair_dynamics):
+        bpy.app.timers.unregister(_migrate_saved_hair_dynamics)
     close_gn_timeline_session()
     if hasattr(bpy.types, "OBJECT_MT_modifier_add_physics"):
         try:

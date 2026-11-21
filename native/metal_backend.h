@@ -180,8 +180,8 @@ struct MetalSharedRuntime {
             {g_msl_build_coll_leaves,      8,  8, 256},
             {g_msl_norm_coll,              2,  4, 256},
             {g_msl_refit_bvh_level,        5,  8, 256},
-            {g_msl_init_cloth_side,       19, 16, 256},
-            {g_msl_detect_contacts,       28, 28, 256},
+            {g_msl_init_cloth_side,       19, sizeof(ClothSidePush), 256},
+            {g_msl_detect_contacts,       28, sizeof(DetectContactsPush), 256},
             {g_msl_aerodynamics,           6,  4, 256},
             {g_msl_predict,               15, 16, 256},
             {g_apple_msl_solve_dist_gs,    9, 24, 256},
@@ -605,12 +605,15 @@ public:
     }
 
     void encode_cloth_side(MtlEncoderTracker& trk, const SolverCommon& c) {
-        ClothSidePush pc{c.num_sim_verts, c.num_cloth_components, pack_cloth_side_pass(c.collider_component_count(), 0), c.max_coll_tri_margin};
-        enc_dispatch_1d(trk, bs_init_side, c.num_cloth_components, &pc);
-        enc_barrier(trk);
+        ClothSidePush pc{c.num_sim_verts, c.num_cloth_components, pack_cloth_side_pass(c.num_solid_comps, 0),
+                         c.max_coll_tri_margin, c.num_coll_comps};
+        if (c.num_solid_comps != 0) {
+            enc_dispatch_1d(trk, bs_init_side, c.num_cloth_components, &pc);
+            enc_barrier(trk);
+        }
         pc.rc_slots = c.collider_rc_slots();
         for (int pass_op = 1; pass_op <= 2; ++pass_op) {
-            pc.pass = pack_cloth_side_pass(c.collider_component_count(), pass_op);
+            pc.pass = pack_cloth_side_pass(c.num_solid_comps, pass_op);
             enc_dispatch_1d(trk, bs_init_side, c.num_sim_verts, &pc);
             enc_barrier(trk);
         }
@@ -734,10 +737,6 @@ public:
                 g_last_error = "Cloth triangle count exceeds the self-collision scan index capacity";
                 return false;
             }
-            if (c.collider_component_count() > max_cloth_side_packed_coll_components) {
-                g_last_error = "Collider component count exceeds the cloth-side push-constant packing limit";
-                return false;
-            }
             if (!g_mtl.ensure_ready(g_last_error)) return false;
 
             int V = c.num_sim_verts;
@@ -814,7 +813,8 @@ public:
             reg_buf(sh_garment_padding, 2 * static_cast<size_t>(c.num_garments) * sizeof(float));
             reg_buf(sh_block_sums, 2048 * sizeof(int));
             reg_buf(sh_sorted_refs, self_collision_reference_bytes(c.num_sim_tris));
-            reg_buf(comp_id, cloth_component_bytes(V, c.num_cloth_components, c.collider_component_count()));
+            const auto components = c.make_cloth_components(topo, coll_prep);
+            reg_buf(comp_id, components.size() * sizeof(int));
             num_sc_edges = static_cast<int>(topo.sc_edge_pairs.size() / 2);
             reg_buf(sc_edge_pairs, topo.sc_edge_pairs.size() * sizeof(int));
             reg_buf(sc_nbr_offsets, static_cast<size_t>(V + 1) * sizeof(int));
@@ -938,7 +938,7 @@ public:
             copy_to(bend_rest_info, c.bend_set.rest_info.data(), nb * 2 * sizeof(float));
             copy_to(bend_comp_mult, c.bend_set.base_comp_mult.data(), nb * sizeof(float));
 
-            copy_to(comp_id, topo.comp_id.data(), si1);
+            copy_to(comp_id, components.data(), components.size() * sizeof(int));
             copy_to(sc_edge_pairs, topo.sc_edge_pairs.data(), topo.sc_edge_pairs.size() * sizeof(int));
             copy_to(sc_nbr_offsets, topo.sc_nbr_offsets.data(), static_cast<size_t>(V + 1) * sizeof(int));
             copy_to(sc_nbr_ids, topo.sc_nbr_ids.data(), topo.sc_nbr_ids.size() * sizeof(int));
@@ -1334,7 +1334,7 @@ public:
 
             const SelfCollisionBounds bounds = c.self_collision_bounds();
             bool has_coll = (any_body_cfg && ncv > 0 && nct > 0 && nwv > 0);
-            int hc = has_coll ? ((c.num_coll_comps > 1 || c.has_varied_coll_tri_margin) ? 2 : 1) : 0;
+            int hc = has_coll ? (c.has_varied_coll_tri_margin ? 3 : (c.num_coll_comps > 1 ? 2 : 1)) : 0;
 
             float avg_e = std::max(1e-5f, c.cloth_avg_edge);
             float max_push_iter = std::min(avg_e * 0.95f, std::max(avg_e * 0.26f, std::max(avg_e * 0.60f, max_margin_ref * 0.80f)));
@@ -1371,9 +1371,10 @@ public:
 
                 SelfCollisionSolvePush pc_sc{nv, inter_only, sh_table_mask, SelfCollisionBounds::intra_floor,
                     bounds.max_diameter, SelfCollisionBounds::inter_floor, SelfCollisionBounds::intra_cap};
-                enc_dispatch_1d(trk, bs_sh_solve_sc, nv, &pc_sc);
+                const bool point_pass = c.self_collision_needs_point_pass(inter_only != 0, bounds.any_inter);
+                if (point_pass) enc_dispatch_1d(trk, bs_sh_solve_sc, nv, &pc_sc);
                 if (include_ee && (inter_only ? bounds.any_inter : bounds.any_intra || bounds.any_inter) && num_sc_edges > 0) {
-                    enc_barrier(trk);
+                    if (point_pass) enc_barrier(trk);
                     pc_sc.num_items = num_sc_edges;
                     enc_dispatch_1d(trk, bs_sh_solve_ee, num_sc_edges, &pc_sc);
                 }
@@ -1437,8 +1438,8 @@ public:
                 }
 
                 if (has_coll || any_ground) {
-                    struct { int nv, hc, rcs; float dt, cae, mcm; int ncc; } pc_det{
-                        nv, hc, c.collider_rc_slots(), sub_dt, avg_e, c.max_coll_tri_margin, c.collider_component_count()
+                    DetectContactsPush pc_det{
+                        nv, hc, c.collider_rc_slots(), sub_dt, avg_e, c.max_coll_tri_margin, c.num_coll_comps, c.num_solid_comps
                     };
                     enc_dispatch_1d(trk, bs_detect_contacts, nv, &pc_det);
                     enc_barrier(trk);

@@ -1,4 +1,4 @@
-# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料与流体求解器扩展 (v0.2.4)
+# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料、毛发与流体求解器扩展 (v0.2.5)
 
 专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
 - **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
@@ -30,7 +30,7 @@
 5. **单次整帧命令提交（CUDA `CUgraphExec` + Vulkan 可复用 `VkCommandBuffer`）与零分配热路径**
    - CUDA 路径自动将整帧所有子步捕获为单个 `CUgraphExec` 实例配合 `cuMemAllocHost` 页锁定异步 DMA；Vulkan 路径采用双 Arena 显存池化与常驻映射 Staging 缓冲区录制单次提交 `VkCommandBuffer`，配合 Python 侧 `memoryview` 零拷贝落盘与 `StructRNA` / `load_pre` 全生命周期守护。
 6. **非破坏性 Blender 5.3 工作流与视口实时交互加速**
-   - **原版风格几何节点工作流（`GPU Cloth Dynamics` / `GPU Collider` / `GPU Pin Positions`）**：与原生 `Cloth Dynamics` 操作一致，支持 `Spacebar` 时间轴自动 GPU 实时解算、无损增量迁移 `Schema v4` 图结构、7 路逐顶点 Field 输入（`Pin Group` / `Stretchiness` / `Bendiness` / `Friction` / `Collision Radius` / `Mass` / `Shrink`）、逐碰撞体独立 `Margin` 与 `Friction` 覆盖、完整开放的缝合/LRA/气压/约束阻尼高级接口、GPU 直接写出并按需读取逐顶点 `Residual Error`（拉伸比场），以及静止/刚体碰撞体免 `to_mesh()` / 免 BVH 重拟合极速路径。
+   - **原版风格几何节点工作流（`GPU Cloth Dynamics` / `GPU Hair Dynamics` / `GPU Collider` / `GPU Pin Positions`）**：与原生 `Cloth Dynamics` / `Hair Curves` 操作一致，支持 `Spacebar` 时间轴自动 GPU 实时解算、无损增量迁移 `Schema v9` 图结构、7 路逐顶点 Field 输入（`Pin Group` / `Stretchiness` / `Bendiness` / `Friction` / `Collision Radius` / `Mass` / `Shrink`）、高密度毛发 `Guide-Proxy` 分层 FPS 采样 + $k=3$ 平滑切线蒙皮（支持与服装、角色网格双向联算及刚体弦旋转不变横向阻尼防抖）、逐碰撞体独立 `Margin` 与 `Friction` 覆盖、完整开放的缝合/LRA/气压/约束阻尼高级接口、GPU 直接写出并按需读取逐顶点 `Residual Error`（拉伸比场），以及静止/刚体碰撞体免 `to_mesh()` / 免 BVH 重拟合极速路径。
    - **高速时间轴烘焙（Bake GPU Cache `.pc2`）**：流式写出二进制 `.pc2` 点缓存并自动挂载原生 C++ `MESH_CACHE` 修改器，智能插入在 `ARMATURE` 之后、`SOLIDIFY` / `SUBSURF` 之前。
    - **视口实时交互试穿与 3D 抓拽塑形（Live Drape + `Ctrl+LMB` Grab + 自适应帧率）**：基于 `GPU_Live_Drape` 形态键以 60Hz 驱动视口交互悬垂，支持按住 `Ctrl + 鼠标左键` 在 3D 视口直接射线拾取抓拽布料整理褶皱（滚轮实时调节笔刷半径，抓拽中仍遵守角色碰撞防穿模）、可选迟滞防抖**实时自适应帧率（Adaptive Realtime FPS）**，并可一键保存当前帧形态键（`To Shape Key`）。
    - 内置 6 组标定面料预设：**丝绸轻纱 (`SILK`)**、**日常棉质 (`COTTON`)**、**百褶裙/制服呢 (`PLEATED_UNIFORM`)**、**牛仔/厚外套 (`DENIM_COAT`)**、**弹力针织 (`KNIT_STRETCH`)**、**皮革/重披风 (`LEATHER`)**。
@@ -52,6 +52,7 @@
 | 超大规模高精度布料（25 万顶点） | 250,000 顶点 / 498,002 三角面 / ~150 万约束 + 动态角色 BVH + 自碰撞 + 风场 | `8 Substeps × 2 GS` | **14.43 ms** | **69 FPS** | C++ 拓扑初始化仅 `136 ms` |
 | 百万顶点极限布料（100 万顶点） | 1,000,000 顶点 / 1,996,002 三角面 / ~998 万约束（Pure `8×2`） | `8 Substeps × 2 GS` | **25.57 ms** | **39 FPS** | 峰值吞吐 **6.24 GCPS** |
 | 三百万顶点超极限布料（300 万顶点） | 3,003,289 顶点 / 5,999,648 三角面 / ~3,000 万约束（Pure / Full `8×2`） | `8 Substeps × 2 GS` | **138.3 / 384.0 ms** | **7.2 / 2.6 FPS** | 双后端峰值拉伸精确一致 (`1.803x`) |
+| 高密度角色波波头毛发 (`Curves` 62k 根 / 198.4 万点) | 1,536 导发 (`18,432` 点) + 66,583 面蒙皮角色/服装 BVH + 胶囊自碰撞 | `12 Substeps × 4 GS` | **25.82 ms** | **38.7 FPS** | 180 帧烘焙仅 **`6.47 s`**，拉伸 `1.10x`，`0` 世界抖动点 |
 | CUDA Liquid v3 满容量海啸 | 276,136 / 300,000 活跃粒子 + 16 个 6-DOF 刚体 + 16 排液口 + 静态 BVH | `5 Substeps × 3 PBF` | **42.91 ms** | **23.3 FPS** | 显存 `+374 MB` / `32.2 M` 子步/秒 |
 
 ---
@@ -99,6 +100,7 @@ gpu-xpbd-cloth/
 │       │   └── zh_hans.py           # 简体中文完整词条字典（覆盖全部面板、属性、工具提示与自检报告）
 │       ├── core/
 │       │   ├── binding.py           # 跨平台 ctypes 绑定、ABI 校验与多后端会话封装
+│       │   ├── hair_guides.py       # 高密度 Curves 毛发分层 FPS 导发采样与 k=3 最近邻绑定生成
 │       │   ├── fluid_binding.py     # CUDA Liquid v3 ctypes 绑定与零拷贝步进封装
 │       │   ├── fluid_scene.py       # 液体域体素采样、多发射源/排液口采样与 6-DOF 关键帧写回
 │       │   ├── mac_adapter.py       # 跨平台动态库命名与 macOS MoltenVK / Metal 适配入口
@@ -112,9 +114,11 @@ gpu-xpbd-cloth/
 │           ├── gpu_xpbd_fluid.dll   # Windows CUDA 液体原生动态库（Fluid ABI v3）
 │           └── libgpu_xpbd.dylib    # macOS arm64 原生动态库（Metal + Vulkan）
 └── tests/
-    ├── test_blender53_e2e.py                      # 19 阶段 Blender 5.3 主端到端测试
-    ├── test_cloth_coarse_and_penetration_e2e.py   # 3 阶段初始深穿插/口袋内衬、粗网格自碰撞与跨尺度哈希测试
-    └── test_cuda_liquid_e2e.py                    # 10 阶段 CUDA Liquid v3 全链路端到端测试
+    ├── test_blender53_e2e.py                       # 19 阶段 Blender 5.3 主端到端测试
+    ├── test_cloth_coarse_and_penetration_e2e.py    # 3 阶段初始深穿插/口袋内衬、粗网格自碰撞与跨尺度哈希测试
+    ├── test_collider_component_partition_e2e.py    # 闭合碰撞组件分区与多宿主毛发内衬掩码端到端测试
+    ├── test_hair_e2e.py                            # 毛发 Curves 导发蒙皮、双向布发联算、Schema 9 与防抖端到端测试
+    └── test_cuda_liquid_e2e.py                     # 10 阶段 CUDA Liquid v3 全链路端到端测试
 ```
 
 ---
@@ -132,7 +136,7 @@ python build.py --package
 命令行一键安装并启用：
 
 ```powershell
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.4-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-0.2.5-windows_x64.zip"
 ```
 
 或在 Blender 5.3 界面打开 **Edit > Preferences > Get Extensions > 右上角下拉菜单 > Install from Disk...** 选择 `.zip` 包。

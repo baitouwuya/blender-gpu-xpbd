@@ -57,6 +57,14 @@ struct GarmentConfig {
     float rest_volume;
 };
 
+bool is_strand_garment(GarmentConfig gp) {
+    return floatBitsToUint(gp.rest_volume) == 0xb3800000u;
+}
+
+bool use_strand_rest_contacts(GarmentConfig gp) {
+    return is_strand_garment(gp) && gp.hard_pin_mode != 0;
+}
+
 // 16 scalar 4-byte fields (64 bytes) — 100% identical binary layout to C++ GpuXpbdForceEffector
 struct ForceEffector {
     int kind;
@@ -83,6 +91,17 @@ struct ForceEffector {
 vec3 v3_normalize_safe(vec3 a, vec3 fallback) {
     float l2 = dot(a, a);
     return (l2 > 1e-18) ? (a * inversesqrt(l2)) : fallback;
+}
+
+bool transport_shortest_arc(vec3 before, vec3 after, inout vec3 q) {
+    float a2 = dot(before, before), b2 = dot(after, after);
+    if (min(a2, b2) <= 1e-16) return false;
+    vec3 a = before * inversesqrt(a2), b = after * inversesqrt(b2);
+    float c = dot(a, b);
+    if (c < -0.999) return false;
+    vec3 axis = cross(a, b), first = cross(axis, q);
+    q += first + cross(axis, first) / (1.0 + c);
+    return true;
 }
 
 int sc_hash_coord(ivec3 cell, int level, int table_mask) {
@@ -219,7 +238,7 @@ vec3 closest_point_on_triangle(vec3 p, vec3 a, vec3 b, vec3 c, out float out_u, 
 
 bool eval_dihedral_hinge(
     vec3 p0, vec3 p1, vec3 p2, vec3 p3,
-    float theta0, float h_hinge,
+    float theta0, float h_hinge, bool strand,
     out float out_C,
     out vec3 out_g0, out vec3 out_g1, out vec3 out_g2, out vec3 out_g3
 ) {
@@ -228,7 +247,7 @@ bool eval_dihedral_hinge(
 
     vec3 e = p1 - p0;
     float elen2 = dot(e, e);
-    if (elen2 < 1e-14) return false;
+    if (elen2 < (strand ? 1e-16 : 1e-14)) return false;
     float inv_elen = inversesqrt(elen2);
     float elen = elen2 * inv_elen;
     vec3 ehat = e * inv_elen;
@@ -241,7 +260,8 @@ bool eval_dihedral_hinge(
     float a1 = length(raw_n1);
     float a2 = length(raw_n2);
     float min_area = 0.05 * elen * h_hinge;
-    if (a1 < min_area || a2 < min_area || a1 < 1e-12 || a2 < 1e-12) return false;
+    float area_floor = strand ? 1e-18 : 1e-12;
+    if (a1 < min_area || a2 < min_area || a1 < area_floor || a2 < area_floor) return false;
 
     vec3 n1 = raw_n1 / a1;
     vec3 n2 = raw_n2 / a2;
@@ -252,21 +272,24 @@ bool eval_dihedral_hinge(
 
     float dtheta = theta - theta0;
     if (dtheta > 3.14159265) dtheta -= 6.28318530;
-    else if (dtheta < -3.14159265) dtheta += 6.28318530;
+    else if (dtheta < -3.14159265 || (strand && dtheta == -3.14159265)) dtheta += 6.28318530;
 
     float abs_dt = abs(dtheta);
     float elen_taper = clamp((elen - 0.35 * h_hinge) / max(1e-6, 0.45 * h_hinge), 0.0, 1.0);
-    float taper = clamp((3.10 - abs_dt) * 2.0, 0.0, 1.0) * elen_taper;
+    float taper = strand ? 1.0 : clamp((3.10 - abs_dt) * 2.0, 0.0, 1.0) * elen_taper;
     if (taper <= 1e-5) return false;
 
     out_C = h_hinge * dtheta * taper;
 
     float inv_elen2 = inv_elen * inv_elen;
-    float s2 = clamp(dot(d2, e) * inv_elen2, -1.0, 2.0);
-    float s3 = clamp(dot(d3, e) * inv_elen2, -1.0, 2.0);
-
-    float k2 = min(3.0, (h_hinge * elen) / a1);
-    float k3 = min(3.0, (h_hinge * elen) / a2);
+    float s2 = dot(d2, e) * inv_elen2, s3 = dot(d3, e) * inv_elen2;
+    float k2 = (h_hinge * elen) / a1, k3 = (h_hinge * elen) / a2;
+    if (!strand) {
+        s2 = clamp(s2, -1.0, 2.0);
+        s3 = clamp(s3, -1.0, 2.0);
+        k2 = min(3.0, k2);
+        k3 = min(3.0, k3);
+    }
 
     vec3 g2 = n1 * (-k2);
     vec3 g3 = n2 * (-k3);
@@ -474,6 +497,7 @@ layout(push_constant) uniform PC {
     int rc_slots;
     int pass;
     float max_coll_margin;
+    int num_coll_comps;
 } pc;
 layout(std430, binding = 0) readonly buffer B0 { float pos[]; };
 layout(std430, binding = 1) readonly buffer B_CT { int coll_tris[]; };
@@ -504,6 +528,7 @@ layout(push_constant) uniform PC {
     float cloth_avg_edge;
     float max_coll_margin;
     int num_coll_comps;
+    int num_solid_comps;
 } pc;
 layout(std430, binding = 0) readonly buffer B0 { int garment_id[]; };
 layout(std430, binding = 1) readonly buffer B1 { GarmentConfig garments[]; };
@@ -609,31 +634,59 @@ void eval_surface_feature_normal(
     out_pseudo_n = nf;
 }
 
+const int BODY_LINING_VOTE = 1;
+int decode_collider_source_id(int id) { return id < 0 ? ~id : id; }
+
+int collider_source_id_offset(int num_solid_comps) {
+    return (4 + num_solid_comps / 32) * pc.num_verts;
+}
+
+bool strand_has_body_host(int host_code, int cid, int i, int num_solid_comps) {
+    if (cid < 0 || cid >= num_solid_comps) return false;
+    // Unsigned negation also handles the overflow-only marker INT_MIN.
+    if (cid < 31) return ((0u - uint(host_code)) & (1u << uint(cid))) != 0u;
+    int bit = cid - 31;
+    uint word = uint(components[(4 + bit / 32) * pc.num_verts + i]);
+    return (word & (1u << uint(bit % 32))) != 0u;
+}
+
+// Internal bvh_tri payload layout is defined in collider_bvh.h.
+const uint BVH_HOMOGENEOUS = 1u << 30;
+const uint BVH_QUERY_ELIGIBLE = 1u << 29;
+const uint BVH_ANY_NON_SOLID = 1u << 28;
+const uint BVH_ANY_SOLID = 1u << 27;
+const uint BVH_CID_MASK = (1u << 27) - 1u;
+
 int find_closest_collider_point_bvh(
-    vec3 p, float max_search_dist, int solid_cid,
+    vec3 p, float max_search_dist, int cid, bool solid_only, float probe_dist,
     out vec3 out_q, out float out_u, out float out_v, out float out_w, out float out_dist_sq
 ) {
-    float best_d2 = max_search_dist * max_search_dist;
+    bool probing = probe_dist > 0.0 && probe_dist < max_search_dist;
+    float max_d2 = max_search_dist * max_search_dist;
+    float best_d2 = probing ? probe_dist * probe_dist : max_d2;
     int best_tri = -1;
     vec3 best_q = p;
+    uint cid_bit = cid < 0 ? 0u : 1u << (cid % 30);
     float bu = 1.0, bv = 0.0, bw = 0.0;
 
     int stack[64];
     int sp = 0;
-    if (point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) <= best_d2) {
-        stack[sp++] = 0;
-    }
+    int next_node = point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) <= best_d2 ? 0 : -1;
 
-    while (sp > 0) {
-        int node = stack[--sp];
-        if (point_aabb_dist_sq(p, load_bvh_min(node), load_bvh_max(node)) > best_d2) {
-            continue;
+    while (next_node >= 0 || sp > 0) {
+        int node;
+        if (next_node >= 0) {
+            node = next_node;
+            next_node = -1;
+        } else {
+            node = stack[--sp];
+            if (point_aabb_dist_sq(p, load_bvh_min(node), load_bvh_max(node)) > best_d2) continue;
         }
         int tri = bvh_tri[node];
         if (tri >= 0) {
-            if (solid_cid != -2) {
+            if (cid >= 0) {
                 int mask = coll_tri_open_mask[tri];
-                if ((mask & 192) != 0 || (solid_cid >= 0 && (mask >> 8) != solid_cid)) continue;
+                if ((mask >> 8) != cid || (solid_only && (mask & 192) != 0)) continue;
             }
             vec3 a = load_coll_pos(coll_tris[tri * 3 + 0]);
             vec3 b = load_coll_pos(coll_tris[tri * 3 + 1]);
@@ -649,17 +702,29 @@ int find_closest_collider_point_bvh(
                 bu = u; bv = v; bw = w;
             }
         } else {
+            if (cid_bit != 0u) {
+                uint payload = uint(~tri);
+                if ((payload & BVH_HOMOGENEOUS) != 0u) {
+                    if ((payload & BVH_CID_MASK) != uint(cid) ||
+                        (payload & BVH_QUERY_ELIGIBLE) == 0u || (solid_only && (payload & BVH_ANY_SOLID) == 0u)) continue;
+                } else if ((payload & cid_bit) == 0u) continue;
+            }
             int lc = bvh_left[node];
             int rc = bvh_right[node];
             float dl = point_aabb_dist_sq(p, load_bvh_min(lc), load_bvh_max(lc));
             float dr = point_aabb_dist_sq(p, load_bvh_min(rc), load_bvh_max(rc));
-            if (dl < dr) {
-                if (dr <= best_d2 && sp < 63) stack[sp++] = rc;
-                if (dl <= best_d2 && sp < 63) stack[sp++] = lc;
-            } else {
-                if (dl <= best_d2 && sp < 63) stack[sp++] = lc;
-                if (dr <= best_d2 && sp < 63) stack[sp++] = rc;
+            bool left_first = dl < dr;
+            // Admit the deferred child first as before, including at the stack cap.
+            // The immediate child's bound cannot go stale before its visit.
+            // Until the probe hits, keep the wide search's deferred stack pressure.
+            // A wide-search hit outside the probe could only free more stack slots.
+            float admit_d2 = probing && best_tri < 0 ? max_d2 : best_d2;
+            if ((left_first ? dr : dl) <= admit_d2 && sp < 63) stack[sp++] = left_first ? rc : lc;
+            if (probing && sp == 63) {
+                best_tri = -1; // Retry without the probe if the stack cap could affect the result.
+                break;
             }
+            if ((left_first ? dl : dr) <= best_d2 && sp < 63) next_node = left_first ? lc : rc;
         }
     }
 
@@ -678,41 +743,45 @@ void main() {
     int i = int(gl_GlobalInvocationID.x);
     uint pass_code = uint(pc.pass);
     int pass_op = int(pass_code & 3u);
-    int num_coll_comps = max(1, int(pass_code >> 2));
-    int votes = 3 * pc.num_verts;
+    int num_solid_comps = int(pass_code >> 2);
+    int overflow_words = num_solid_comps / 32;
+    int overflow = 4 * pc.num_verts;
+    int source_ids = collider_source_id_offset(num_solid_comps);
+    int votes = source_ids + pc.num_coll_comps;
     if (pass_op == 0) {
         if (i < pc.rc_slots) {
-            for (int cid = 0; cid < num_coll_comps; ++cid) components[votes + i * num_coll_comps + cid] = 1;
+            for (int cid = 0; cid < num_solid_comps; ++cid) components[votes + i * num_solid_comps + cid] = BODY_LINING_VOTE;
         }
         return;
     }
     if (i >= pc.num_verts) return;
-    int ci = components[i];
+    GarmentConfig gp = garments[garment_id[i]];
+    bool strand = is_strand_garment(gp);
     if (pass_op == 2) {
-        int vote_base = votes + ci * num_coll_comps;
+        if (strand) return; // Strand hosts are classified per vertex in pass 1.
+        int vote_base = votes + components[i] * num_solid_comps;
         uint lining_mask = 0u;
         bool has_lining_host = false;
-        for (int cid = 0; cid < num_coll_comps; ++cid) {
-            if (components[vote_base + cid] != 0) {
+        for (int cid = 0; cid < num_solid_comps; ++cid) {
+            if ((components[vote_base + cid] & BODY_LINING_VOTE) != 0) {
                 has_lining_host = true;
                 if (cid < 31) lining_mask |= 1u << uint(cid);
             }
         }
         components[pc.num_verts + i] = has_lining_host ? 0 : 1;
         if (has_lining_host) {
-            components[2 * pc.num_verts + i] = (num_coll_comps > 31)
+            components[2 * pc.num_verts + i] = (num_solid_comps > 31)
                 ? (-2147483647 - 1)
                 : -int(lining_mask);
         }
         return;
     }
 
-    int gid = garment_id[i];
-    GarmentConfig gp = garments[gid];
     float tm = thick_mult[i];
     float avg_e = max(1e-5, gp.avg_edge_length);
-    float min_rc = 0.13 * avg_e;
-    float rc_pad = 0.033 * avg_e;
+    float contact_scale = strand ? min(avg_e, max(1e-6, gp.cloth_thickness * tm)) : avg_e;
+    float min_rc = strand ? 1e-6 : 0.13 * avg_e;
+    float rc_pad = 0.033 * contact_scale;
     float max_base_m = max(gp.collision_margin, pc.max_coll_margin);
     float max_raw_m = max(1e-6, max_base_m + gp.cloth_thickness * tm);
     float init_search = max(avg_e * 17.0, max_raw_m + avg_e);
@@ -720,7 +789,7 @@ void main() {
     vec3 p = vec3(pos[i * 3 + 0], pos[i * 3 + 1], pos[i * 3 + 2]);
     vec3 q;
     float u, v, w, d2;
-    int tri = find_closest_collider_point_bvh(p, init_search, -2, q, u, v, w, d2);
+    int tri = find_closest_collider_point_bvh(p, init_search, -1, false, 0.0, q, u, v, w, d2);
     float fall_rc = max(avg_e * 65.0, max_raw_m * 4.0);
     int n_rc = (pc.rc_slots > 1) ? pc.rc_slots : 1;
     for (int s = 0; s < n_rc; ++s) {
@@ -728,34 +797,62 @@ void main() {
     }
     int best_inside_cid = -1;
     float best_inside_d2 = 1e30;
-    int vote_base = votes + ci * num_coll_comps;
-    if (point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) == 0.0) {
-        for (int cid = 0; cid < num_coll_comps; ++cid) {
+    uint lining_mask = 0u;
+    bool has_overflow_host = false;
+    float strand_depth = min(1e-3, max(2e-4, 0.10 * avg_e));
+    if (strand) {
+        for (int w = 0; w < overflow_words; ++w) components[overflow + w * pc.num_verts + i] = 0;
+    }
+    if (num_solid_comps > 0 && point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) == 0.0) {
+        for (int cid = 0; cid < num_solid_comps; ++cid) {
+            if (use_strand_rest_contacts(gp) && components[source_ids + cid] < 0) continue;
             vec3 sq;
             float su, sv, sw, sd2;
-            int solid = find_closest_collider_point_bvh(p, 1e15, cid, sq, su, sv, sw, sd2);
+            // Closed-component embedding uses the actual nearest face, including crevices.
+            bool can_host = strand && components[source_ids + cid] >= 0;
+            int solid = find_closest_collider_point_bvh(p, 1e15, cid, !can_host, 0.0, sq, su, sv, sw, sd2);
             bool deep_inside = false;
             if (solid >= 0) {
-            vec3 fn, pn, sn;
-            int adj;
-            bool is_open;
-            eval_surface_feature_normal(solid, su, sv, sw, fn, pn, sn, adj, is_open);
-            float signed_dist = dot(p - sq, pn);
-            if (!is_open && signed_dist < 0.0) {
-                if (sd2 < best_inside_d2) {
-                    best_inside_d2 = sd2;
-                    best_inside_cid = cid;
+                vec3 fn, pn, sn;
+                int adj;
+                bool is_open;
+                eval_surface_feature_normal(solid, su, sv, sw, fn, pn, sn, adj, is_open);
+                float signed_dist = dot(p - sq, pn);
+                if (!is_open && signed_dist < 0.0) {
+                    if (can_host && signed_dist < -strand_depth) {
+                        if (cid < 31) {
+                            lining_mask |= 1u << uint(cid);
+                        } else {
+                            int bit = cid - 31;
+                            int idx = overflow + (bit / 32) * pc.num_verts + i;
+                            components[idx] = int(uint(components[idx]) | (1u << uint(bit % 32)));
+                            has_overflow_host = true;
+                        }
+                    } else if ((sd2 < best_inside_d2 || (sd2 == best_inside_d2 && best_inside_cid >= 0 &&
+                               decode_collider_source_id(components[source_ids + cid]) <
+                               decode_collider_source_id(components[source_ids + best_inside_cid]))) &&
+                               (!can_host || (coll_tri_open_mask[solid] & 192) == 0)) {
+                        best_inside_d2 = sd2;
+                        best_inside_cid = cid;
+                    }
+                    deep_inside = signed_dist < -0.20 * avg_e;
                 }
-                deep_inside = signed_dist < -0.20 * avg_e;
             }
-            }
-            if (!deep_inside) atomicExchange(components[vote_base + cid], 0);
+            if (!strand && !deep_inside) atomicAnd(components[votes + components[i] * num_solid_comps + cid], ~BODY_LINING_VOTE);
         }
-    } else {
-        for (int cid = 0; cid < num_coll_comps; ++cid) atomicExchange(components[vote_base + cid], 0);
+    } else if (!strand) {
+        int vote_base = votes + components[i] * num_solid_comps;
+        for (int cid = 0; cid < num_solid_comps; ++cid) atomicAnd(components[vote_base + cid], ~BODY_LINING_VOTE);
     }
-    components[2 * pc.num_verts + i] = (best_inside_cid >= 0) ? (best_inside_cid + 1) : 0;
-    if (tri < 0) return;
+    int recovery_hint = best_inside_cid + 1;
+    bool strand_lining = lining_mask != 0u || has_overflow_host;
+    if (strand) components[pc.num_verts + i] = strand_lining ? 0 : 1;
+    int host_code = strand_lining
+        ? (lining_mask != 0u ? -int(lining_mask) : (-2147483647 - 1))
+        : recovery_hint;
+    components[2 * pc.num_verts + i] = host_code;
+    if (strand_lining) components[3 * pc.num_verts + i] = recovery_hint;
+    if (tri < 0 || (strand_lining && pc.num_coll_comps == 1)) return;
 
     vec3 face_n, pseudo_n, smooth_n;
     int adj_tri;
@@ -764,16 +861,16 @@ void main() {
 
     bool is_thin_shell = ((coll_tri_open_mask[tri] & 128) != 0);
 
-    if (n_rc == 1 && pc.max_coll_margin <= 0.0) {
+    if (n_rc == 1 && pc.max_coll_margin <= 0.0 && !strand_lining) {
         float best_rc = fall_rc;
         float d0 = sqrt(d2);
         if (is_open || is_thin_shell) {
-            if (d0 > 0.10 * avg_e) {
+            if (strand || d0 > 0.10 * avg_e) {
                 best_rc = max(min_rc, d0 - rc_pad);
             }
         } else {
             float s0 = dot(p - q, pseudo_n);
-            if (s0 > 0.065 * avg_e) {
+            if (strand ? s0 >= 0.0 : s0 > 0.065 * avg_e) {
                 best_rc = max(min_rc, d0 - rc_pad);
             }
         }
@@ -804,6 +901,8 @@ void main() {
             }
             int ltri = bvh_tri[node];
             if (ltri >= 0) {
+                int cid = coll_tri_open_mask[ltri] >> 8;
+                if (strand_lining && strand_has_body_host(host_code, cid, i, num_solid_comps)) continue;
                 float tri_m = coll_tri_mat[ltri * 2 + 0];
                 float base_m = (tri_m >= 0.0) ? tri_m : gp.collision_margin;
                 float raw_m = max(1e-6, base_m + gp.cloth_thickness * tm);
@@ -818,7 +917,6 @@ void main() {
                 if (ld2 >= lim_d * lim_d) continue;
 
                 float lgap = sqrt(ld2) - raw_m;
-                int cid = (coll_tri_open_mask[ltri] >> 8);
                 int mq = (tri_m >= 0.0) ? int(tri_m * 10000.0 + 0.5) : -1;
                 int slot = -1;
                 for (int s = 0; s < rc_n; ++s) {
@@ -858,7 +956,7 @@ void main() {
 
         for (int k = 0; k < rc_n; ++k) {
             int cid = rc_cids[k];
-            int dst_slot = (n_rc > 1) ? cid : 0;
+            int dst_slot = (n_rc > 1) ? decode_collider_source_id(components[source_ids + cid]) : 0;
             if (dst_slot < 0 || dst_slot >= n_rc) continue;
 
             int ltri = rc_tris[k];
@@ -871,12 +969,12 @@ void main() {
             bool lthin = ((coll_tri_open_mask[ltri] & 128) != 0);
             float cand_rc = fall_rc;
             if (lopen || lthin) {
-                if (ld0 > 0.10 * avg_e) {
+                if (strand || ld0 > 0.10 * avg_e) {
                     cand_rc = max(min_rc, ld0 - rc_pad);
                 }
             } else {
                 float ls = dot(p - lq, lpn);
-                if (ls > 0.065 * avg_e) {
+                if (strand ? ls >= 0.0 : ls > 0.065 * avg_e) {
                     cand_rc = max(min_rc, ld0 - rc_pad);
                 }
             }
@@ -906,22 +1004,23 @@ void store_contact(int cidx, int act_code, vec3 cp, vec3 cn, vec3 cv) {
     contact_vel[o + 0] = cv.x; contact_vel[o + 1] = cv.y; contact_vel[o + 2] = cv.z;
 }
 
-float load_comp_rc_allow(int cid, int vert_idx, float tm, float cloth_thickness) {
+float load_comp_rc_allow(int cid, int vert_idx, float rc_extra) {
     float base_rc = 1e6;
     if (pc.rc_slots <= 1) {
         base_rc = rest_clearance[vert_idx];
-    } else if (cid >= 0 && cid < pc.rc_slots) {
-        base_rc = rest_clearance[cid * pc.num_verts + vert_idx];
+    } else if (cid >= 0 && cid < pc.num_coll_comps) {
+        int slot = decode_collider_source_id(components[collider_source_id_offset(pc.num_solid_comps) + cid]);
+        if (slot < pc.rc_slots) base_rc = rest_clearance[slot * pc.num_verts + vert_idx];
     }
-    return (tm > 1.001) ? (base_rc + cloth_thickness * (tm - 1.0)) : base_rc;
+    return base_rc + rc_extra;
 }
 
 bool body_inside_lining_host(int vert_idx, int inside_hint, int collider_cid) {
-    if (inside_hint >= 0 || collider_cid < 0 || collider_cid >= pc.num_coll_comps) return false;
+    if (inside_hint >= 0 || collider_cid < 0 || collider_cid >= pc.num_solid_comps) return false;
     if (inside_hint == (-2147483647 - 1)) {
         int cloth_cid = components[vert_idx];
-        int votes = 3 * pc.num_verts;
-        return components[votes + cloth_cid * pc.num_coll_comps + collider_cid] != 0;
+        int votes = collider_source_id_offset(pc.num_solid_comps) + pc.num_coll_comps;
+        return (components[votes + cloth_cid * pc.num_solid_comps + collider_cid] & BODY_LINING_VOTE) != 0;
     }
     if (collider_cid >= 31) return false;
     uint host_mask = uint(-inside_hint);
@@ -936,7 +1035,11 @@ void main() {
     int i1 = pc.num_verts + i;
     int gid = garment_id[i];
     GarmentConfig gp = garments[gid];
-    if (pc.has_collider_bvh == 0 || gp.enable_body_collision == 0 || inv_mass_eff[i] <= 0.0) {
+    bool strand = is_strand_garment(gp);
+    int inside_hint = components[2 * pc.num_verts + i];
+    bool strand_lining = strand && inside_hint < 0;
+    if (pc.has_collider_bvh == 0 || gp.enable_body_collision == 0 || inv_mass_eff[i] <= 0.0 ||
+        (strand_lining && pc.num_coll_comps == 1)) {
         contact_active[i] = 0;
         contact_active[i1] = 0;
         return;
@@ -947,11 +1050,14 @@ void main() {
     vec3 p_prev = vec3(prev_pos[po + 0], prev_pos[po + 1], prev_pos[po + 2]);
     float tm = thick_mult[i];
     float avg_e = max(1e-5, gp.avg_edge_length);
+    float contact_scale = strand ? min(avg_e, max(1e-6, gp.cloth_thickness * tm)) : avg_e;
+    float rc_extra = (!strand && tm > 1.001) ? gp.cloth_thickness * (tm - 1.0) : 0.0;
     float solver_margin = max(1e-6, gp.collision_margin + gp.cloth_thickness * tm);
     float step_move = length(p - p_prev);
     float lookahead = max(step_move, min(avg_e * 2.7, max(avg_e, step_move * 2.0 + avg_e * 0.8)));
-    int inside_hint = components[2 * pc.num_verts + i];
-    int next_inside = min(0, inside_hint);
+    int recovery_idx = (strand_lining ? 3 : 2) * pc.num_verts + i;
+    int recovery_hint = strand_lining ? components[recovery_idx] : inside_hint;
+    int next_inside = strand_lining ? 0 : min(0, inside_hint);
     float inside_d2 = 1e30;
 
     int comp_ids[8] = int[8](-1, -1, -1, -1, -1, -1, -1, -1);
@@ -967,18 +1073,25 @@ void main() {
 
     // Only a tracked interior needs a nearest-solid query beyond the lookahead.
     int tracked_cid = -1;
-    if (inside_hint > 0 && point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) == 0.0) {
-        int tri = find_closest_collider_point_bvh(p, 1e15, inside_hint - 1,
+    if (recovery_hint > 0 && recovery_hint <= pc.num_solid_comps &&
+        point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) == 0.0) {
+        int cid = recovery_hint - 1;
+        float near_rad = max(solver_margin * 2.5 + lookahead, avg_e * 4.0);
+        int tri = find_closest_collider_point_bvh(p, 1e15, cid, true, near_rad,
             comp_q[0], comp_u[0], comp_v[0], comp_w[0], comp_d2[0]);
+        if (tri < 0 && near_rad < 1e15) {
+            tri = find_closest_collider_point_bvh(p, 1e15, cid, true, 0.0,
+                comp_q[0], comp_u[0], comp_v[0], comp_w[0], comp_d2[0]);
+        }
         if (tri >= 0) {
-            tracked_cid = inside_hint - 1;
+            tracked_cid = cid;
             comp_tris[0] = tri;
             comp_gaps[0] = -1e30;
             num_comps = 1;
         }
     }
     if (pc.has_collider_bvh == 1 && num_comps == 0) {
-        float rc_allow0 = load_comp_rc_allow(0, i, tm, gp.cloth_thickness);
+        float rc_allow0 = load_comp_rc_allow(0, i, rc_extra);
         float tri0_m = coll_tri_mat[0];
         float base0_m = (tri0_m >= 0.0) ? tri0_m : gp.collision_margin;
         float raw0_m = max(1e-6, base0_m + gp.cloth_thickness * tm);
@@ -986,7 +1099,7 @@ void main() {
         float single_rad = (tri0_m >= 0.0) ? max(eff0_m * 1.8, eff0_m + lookahead) : (eff0_m + lookahead);
         vec3 q0;
         float u0, v0, w0, d2_0;
-        int tri0 = find_closest_collider_point_bvh(p, single_rad, -2, q0, u0, v0, w0, d2_0);
+        int tri0 = find_closest_collider_point_bvh(p, single_rad, -1, false, 0.0, q0, u0, v0, w0, d2_0);
         if (tri0 >= 0) {
             comp_tris[0] = tri0;
             comp_d2[0] = d2_0;
@@ -999,26 +1112,45 @@ void main() {
         float max_raw_m = max(1e-6, search_base_m + gp.cloth_thickness * tm);
         float global_max_rad = max(max_raw_m * 1.8, max_raw_m + lookahead);
         float global_max_rad2 = global_max_rad * global_max_rad;
+        // Mode 2 excludes a mix of default and custom margins, not all-custom input.
+        bool tighten = pc.has_collider_bvh == 2 && coll_tri_mat[0] < 0.0;
 
         int stack[64];
         int sp = 0;
-        if (point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0)) <= global_max_rad2) {
-            stack[sp++] = 0;
-        }
+        float next_d2 = point_aabb_dist_sq(p, load_bvh_min(0), load_bvh_max(0));
+        int next_node = next_d2 <= global_max_rad2 ? 0 : -1;
 
-        while (sp > 0) {
-            int node = stack[--sp];
-            if (point_aabb_dist_sq(p, load_bvh_min(node), load_bvh_max(node)) > global_max_rad2) {
-                continue;
-            }
+        while (next_node >= 0 || sp > 0) {
+            bool deferred = next_node < 0;
+            int node = deferred ? stack[--sp] : next_node;
+            next_node = -1;
 
             int tri = bvh_tri[node];
+            int mask = tri >= 0 ? coll_tri_open_mask[tri] : 0;
+            uint payload = uint(~tri);
+            int cid = tri >= 0 ? mask >> 8 :
+                ((payload & BVH_HOMOGENEOUS) != 0u ? int(payload & BVH_CID_MASK) : -1);
+            // Preserve stack admission; a deferred node's matching slot can change before its visit.
+            if (cid >= 0 && (cid == tracked_cid ||
+                (strand_lining && strand_has_body_host(inside_hint, cid, i, pc.num_solid_comps)))) continue;
+            const uint surface_bits = BVH_ANY_SOLID | BVH_ANY_NON_SOLID;
+            if (tighten && tri < 0 && cid >= 0 && (payload & surface_bits) != surface_bits) {
+                int mq = (payload & BVH_ANY_SOLID) != 0u ? -2 : -1;
+                int slot = -1;
+                for (int s = 0; s < num_comps; ++s) {
+                    if (comp_ids[s] == cid && comp_mqs[s] == mq) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot >= 0) {
+                    float node_d2 = deferred ? point_aabb_dist_sq(p, load_bvh_min(node), load_bvh_max(node)) : next_d2;
+                    if (node_d2 > comp_d2[slot]) continue;
+                }
+            }
             if (tri >= 0) {
-                int mask = coll_tri_open_mask[tri];
-                int cid = mask >> 8;
-                if (cid == tracked_cid) continue;
                 bool solid = (mask & 192) == 0;
-                float rc_allow_c = load_comp_rc_allow(cid, i, tm, gp.cloth_thickness);
+                float rc_allow_c = load_comp_rc_allow(cid, i, rc_extra);
                 float tri_m = coll_tri_mat[tri * 2 + 0];
                 float true_base_m = (tri_m >= 0.0) ? tri_m : gp.collision_margin;
                 float raw_m = max(1e-6, true_base_m + gp.cloth_thickness * tm);
@@ -1036,7 +1168,6 @@ void main() {
                 float d2 = dot(dvec_l, dvec_l);
                 if (d2 >= tri_rad * tri_rad) continue;
 
-                float eff_gap = sqrt(d2) - eff_margin;
                 // Material regions cannot nominate a farther escape face on a solid.
                 int mq = solid ? -2 : ((tri_m >= 0.0) ? int(tri_m * 10000.0 + 0.5) : -1);
                 int slot = -1;
@@ -1046,49 +1177,38 @@ void main() {
                         break;
                     }
                 }
-                if (slot >= 0) {
-                    if (d2 < comp_d2[slot] || (d2 == comp_d2[slot] && tri < comp_tris[slot])) {
-                        comp_tris[slot] = tri;
-                        comp_d2[slot] = d2;
-                        comp_gaps[slot] = eff_gap;
-                        comp_q[slot] = q;
-                        comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
+                if (slot >= 0 && !(d2 < comp_d2[slot] || (d2 == comp_d2[slot] && tri < comp_tris[slot]))) continue;
+                float eff_gap = sqrt(d2) - eff_margin;
+                if (slot < 0) {
+                    if (num_comps < 8) {
+                        slot = num_comps++;
+                    } else {
+                        int worst = 0;
+                        for (int s = 1; s < 8; ++s) {
+                            if (comp_gaps[s] > comp_gaps[worst]) worst = s;
+                        }
+                        if (!(eff_gap < comp_gaps[worst])) continue;
+                        slot = worst;
                     }
-                } else if (num_comps < 8) {
-                    slot = num_comps++;
                     comp_ids[slot] = cid;
                     comp_mqs[slot] = mq;
-                    comp_tris[slot] = tri;
-                    comp_d2[slot] = d2;
-                    comp_gaps[slot] = eff_gap;
-                    comp_q[slot] = q;
-                    comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
-                } else {
-                    int worst = 0;
-                    for (int s = 1; s < 8; ++s) {
-                        if (comp_gaps[s] > comp_gaps[worst]) worst = s;
-                    }
-                    if (eff_gap < comp_gaps[worst]) {
-                        comp_ids[worst] = cid;
-                        comp_mqs[worst] = mq;
-                        comp_tris[worst] = tri;
-                        comp_d2[worst] = d2;
-                        comp_gaps[worst] = eff_gap;
-                        comp_q[worst] = q;
-                        comp_u[worst] = u; comp_v[worst] = v; comp_w[worst] = w;
-                    }
                 }
+                comp_tris[slot] = tri;
+                comp_d2[slot] = d2;
+                comp_gaps[slot] = eff_gap;
+                comp_q[slot] = q;
+                comp_u[slot] = u; comp_v[slot] = v; comp_w[slot] = w;
             } else {
                 int lc = bvh_left[node];
                 int rc = bvh_right[node];
                 float dl = point_aabb_dist_sq(p, load_bvh_min(lc), load_bvh_max(lc));
                 float dr = point_aabb_dist_sq(p, load_bvh_min(rc), load_bvh_max(rc));
-                if (dl < dr) {
-                    if (dr <= global_max_rad2 && sp < 63) stack[sp++] = rc;
-                    if (dl <= global_max_rad2 && sp < 63) stack[sp++] = lc;
-                } else {
-                    if (dl <= global_max_rad2 && sp < 63) stack[sp++] = lc;
-                    if (dr <= global_max_rad2 && sp < 63) stack[sp++] = rc;
+                bool left_first = dl < dr;
+                if ((left_first ? dr : dl) <= global_max_rad2 && sp < 63) stack[sp++] = left_first ? rc : lc;
+                float near_d2 = left_first ? dl : dr;
+                if (near_d2 <= global_max_rad2 && sp < 63) {
+                    next_node = left_first ? lc : rc;
+                    next_d2 = near_d2;
                 }
             }
         }
@@ -1106,14 +1226,15 @@ void main() {
 
     for (int k = 0; k < num_comps; ++k) {
         int tri = comp_tris[k];
+        int open_mask = coll_tri_open_mask[tri];
+        int cid = open_mask >> 8;
         vec3 q = comp_q[k];
         float u = comp_u[k], v = comp_v[k], w = comp_w[k];
         float d2 = comp_d2[k];
         float dist = sqrt(d2);
         vec3 dvec = p - q;
 
-        int cid = (coll_tri_open_mask[tri] >> 8);
-        float rc_allow_k = load_comp_rc_allow(cid, i, tm, gp.cloth_thickness);
+        float rc_allow_k = load_comp_rc_allow(cid, i, rc_extra);
         float tri_m = coll_tri_mat[tri * 2 + 0];
         float true_base_m = (tri_m >= 0.0) ? tri_m : gp.collision_margin;
         float raw_m = max(1e-6, true_base_m + gp.cloth_thickness * tm);
@@ -1131,7 +1252,6 @@ void main() {
                       vec3(coll_vel[c1 * 3 + 0], coll_vel[c1 * 3 + 1], coll_vel[c1 * 3 + 2]) * v +
                       vec3(coll_vel[c2 * 3 + 0], coll_vel[c2 * 3 + 1], coll_vel[c2 * 3 + 2]) * w;
 
-        int open_mask = coll_tri_open_mask[tri];
         bool is_thin_shell = ((open_mask & 128) != 0);
 
         bool cand_ok = false;
@@ -1141,9 +1261,8 @@ void main() {
         vec3 cand_n = smooth_n;
 
         if (is_open || is_thin_shell) {
-            float rim_margin = (is_thin_shell && tri_m < 0.0) ? min(eff_margin, max(0.26 * avg_e, eff_margin * 0.55)) : eff_margin;
+            float rim_margin = (is_thin_shell && tri_m < 0.0) ? min(eff_margin, max(0.26 * contact_scale, eff_margin * 0.55)) : eff_margin;
             if (dist < rim_margin * 1.6) {
-                float rim_shift = solver_margin - rim_margin;
                 vec3 a_prev = vec3(coll_pos_prev_sub[c0 * 3 + 0], coll_pos_prev_sub[c0 * 3 + 1], coll_pos_prev_sub[c0 * 3 + 2]);
                 vec3 b_prev = vec3(coll_pos_prev_sub[c1 * 3 + 0], coll_pos_prev_sub[c1 * 3 + 1], coll_pos_prev_sub[c1 * 3 + 2]);
                 vec3 c_prev = vec3(coll_pos_prev_sub[c2 * 3 + 0], coll_pos_prev_sub[c2 * 3 + 1], coll_pos_prev_sub[c2 * 3 + 2]);
@@ -1151,19 +1270,39 @@ void main() {
                 vec3 dvec_prev = p_prev - q_prev;
                 float prev_len = length(dvec_prev);
 
-                vec3 n_rim = (dist > 0.005 * avg_e) ? (dvec / dist) : smooth_n;
-                if (prev_len > 0.005 * avg_e && dot(n_rim, dvec_prev) < 0.0) {
+                vec3 n_rim = (dist > 0.005 * contact_scale) ? (dvec / dist) : smooth_n;
+                if (prev_len > 0.005 * contact_scale && dot(n_rim, dvec_prev) < 0.0) {
                     n_rim = dvec_prev / prev_len;
                 }
+                float target_gap = rim_margin;
+                if (use_strand_rest_contacts(gp)) {
+                    target_gap = min(target_gap, dot(n_rim, dvec_prev));
+                    if (dot(n_rim, dvec) >= target_gap) continue;
+                }
                 cand_ok = true;
-                cand_gap = dist - rim_margin;
-                cand_pt = q - n_rim * rim_shift;
+                cand_gap = strand ? dot(n_rim, dvec) - target_gap : dist - rim_margin;
+                cand_pt = q - n_rim * (solver_margin - target_gap);
                 cand_n = n_rim;
             }
         } else {
             float signed_dist = dot(dvec, pseudo_n);
             float margin_shift = solver_margin - eff_margin;
-            if (signed_dist >= 0.0) {
+            if (use_strand_rest_contacts(gp) && components[collider_source_id_offset(pc.num_solid_comps) + cid] < 0) {
+                if (signed_dist >= eff_margin) continue;
+                vec3 pa = vec3(coll_pos_prev_sub[c0 * 3 + 0], coll_pos_prev_sub[c0 * 3 + 1], coll_pos_prev_sub[c0 * 3 + 2]);
+                vec3 pb = vec3(coll_pos_prev_sub[c1 * 3 + 0], coll_pos_prev_sub[c1 * 3 + 1], coll_pos_prev_sub[c1 * 3 + 2]);
+                vec3 pcv = vec3(coll_pos_prev_sub[c2 * 3 + 0], coll_pos_prev_sub[c2 * 3 + 1], coll_pos_prev_sub[c2 * 3 + 2]);
+                vec3 q_prev = pa * u + pb * v + pcv * w;
+                vec3 old_n = v3_normalize_safe(cross(pb - pa, pcv - pa), face_n);
+                vec3 prev_n = pseudo_n;
+                transport_shortest_arc(face_n, old_n, prev_n);
+                float target_gap = min(eff_margin, dot(p_prev - q_prev, prev_n));
+                if (signed_dist >= target_gap) continue;
+                cand_ok = true;
+                cand_gap = signed_dist - target_gap;
+                cand_n = pseudo_n;
+                cand_pt = q - cand_n * (solver_margin - target_gap);
+            } else if (signed_dist >= 0.0) {
                 if (dist < eff_margin * 1.8) {
                     vec3 n_out = (dist > 1e-6) ? (dvec / dist) : smooth_n;
                     if (dot(n_out, pseudo_n) < 0.1) n_out = smooth_n;
@@ -1172,9 +1311,9 @@ void main() {
                     cand_pt = q - n_out * margin_shift;
                     cand_n = n_out;
                 }
-            } else if ((open_mask & 64) == 0 &&
-                       (components[pc.num_verts + i] > 0 || !body_inside_lining_host(i, inside_hint, cid))) {
-                if (inside_hint >= 0 && d2 < inside_d2) {
+            } else if ((open_mask & 64) == 0 && (strand || components[pc.num_verts + i] > 0 ||
+                       !body_inside_lining_host(i, inside_hint, cid))) {
+                if ((strand || inside_hint >= 0) && d2 < inside_d2) {
                     next_inside = cid + 1;
                     inside_d2 = d2;
                 }
@@ -1184,18 +1323,24 @@ void main() {
                 cand_pt = q - cand_n * margin_shift;
                 vec3 p_safe = p_prev + v_coll * pc.dt;
                 vec3 back = p_safe - p;
-                if (dot(back, pseudo_n) < -1e-5 * avg_e && dot(back, back) > max(d2, 0.16 * avg_e * avg_e)) {
+                if (dot(back, pseudo_n) < -1e-5 * contact_scale && dot(back, back) > max(d2, 0.16 * contact_scale * contact_scale)) {
                     // Use the old point's nearest feature, not the current tangent plane.
                     vec3 sq;
                     float su, sv, sw, sd2;
-                    int st = find_closest_collider_point_bvh(p_safe, 1e15, cid, sq, su, sv, sw, sd2);
-                    vec3 sfn, spn, ssn;
-                    int sadj;
-                    bool sopen;
-                    eval_surface_feature_normal(st, su, sv, sw, sfn, spn, ssn, sadj, sopen);
-                    if (dot(p_safe - sq, spn) >= 0.0) {
-                        cand_n = back / length(back);
-                        cand_pt = p_safe - cand_n * solver_margin;
+                    float near_safe = length(p_safe - q) * 1.05 + solver_margin;
+                    int st = find_closest_collider_point_bvh(p_safe, 1e15, cid, true, near_safe, sq, su, sv, sw, sd2);
+                    if (st < 0 && near_safe < 1e15) {
+                        st = find_closest_collider_point_bvh(p_safe, 1e15, cid, true, 0.0, sq, su, sv, sw, sd2);
+                    }
+                    if (st >= 0) {
+                        vec3 sfn, spn, ssn;
+                        int sadj;
+                        bool sopen;
+                        eval_surface_feature_normal(st, su, sv, sw, sfn, spn, ssn, sadj, sopen);
+                        if (dot(p_safe - sq, spn) >= 0.0) {
+                            cand_n = back / length(back);
+                            cand_pt = p_safe - cand_n * solver_margin;
+                        }
                     }
                 }
             }
@@ -1231,7 +1376,7 @@ void main() {
         }
     }
 
-    components[2 * pc.num_verts + i] = next_inside;
+    components[recovery_idx] = next_inside;
     if (best0_act > 0) {
         store_contact(i, best0_act, best0_pt, best0_n, best0_vel);
     } else {
@@ -1281,6 +1426,25 @@ void main() {
 
     vec3 p0 = vec3(pos[i0 * 3 + 0], pos[i0 * 3 + 1], pos[i0 * 3 + 2]);
     vec3 p1 = vec3(pos[i1 * 3 + 0], pos[i1 * 3 + 1], pos[i1 * 3 + 2]);
+    if (i1 == i2) {
+        if (!do_wind) return;
+        vec3 e = p1 - p0;
+        float len = length(e);
+        if (len < 1e-8) return;
+        vec3 tangent = e / len;
+        vec3 v0 = vec3(vel[i0 * 3 + 0], vel[i0 * 3 + 1], vel[i0 * 3 + 2]);
+        vec3 v1 = vec3(vel[i1 * 3 + 0], vel[i1 * 3 + 1], vel[i1 * 3 + 2]);
+        vec3 rel = vec3(gp.wind_vel_x, gp.wind_vel_y, gp.wind_vel_z) - 0.5 * (v0 + v1);
+        vec3 along = tangent * dot(rel, tangent);
+        vec3 across = rel - along;
+        float area = max(2.0 * max(1e-4, gp.cloth_thickness), 0.002) * len;
+        vec3 half_force = 0.5 * area * (across * (gp.air_drag * length(across)) + along * (gp.air_lift * length(rel)));
+        // A guide point has at most two incident capsules.
+        half_force = clamp(half_force, vec3(-1023.0), vec3(1023.0));
+        add_force_fp(i0, half_force);
+        add_force_fp(i1, half_force);
+        return;
+    }
     vec3 p2 = vec3(pos[i2 * 3 + 0], pos[i2 * 3 + 1], pos[i2 * 3 + 2]);
 
     vec3 cross_e = cross(p1 - p0, p2 - p0);
@@ -1533,10 +1697,23 @@ void main() {
     vec3 p0 = vec3(pos[i0 * 3 + 0], pos[i0 * 3 + 1], pos[i0 * 3 + 2]);
     vec3 p1 = vec3(pos[i1 * 3 + 0], pos[i1 * 3 + 1], pos[i1 * 3 + 2]);
     vec3 diff = p0 - p1;
+    GarmentConfig gp = garments[garment_id[i0]];
+    float raw_l0 = rest_lengths[cid];
+    if (raw_l0 == 0.0 && pc.constraint_kind != 1 && is_strand_garment(gp)) {
+        vec3 corr = diff / w_sum;
+        if (w0 > 0.0) {
+            vec3 n0 = p0 - corr * w0;
+            pos[i0 * 3 + 0] = n0.x; pos[i0 * 3 + 1] = n0.y; pos[i0 * 3 + 2] = n0.z;
+        }
+        if (w1 > 0.0) {
+            vec3 n1 = p1 + corr * w1;
+            pos[i1 * 3 + 0] = n1.x; pos[i1 * 3 + 1] = n1.y; pos[i1 * 3 + 2] = n1.z;
+        }
+        return;
+    }
     float len = length(diff);
     if (len < 1e-8) return;
 
-    GarmentConfig gp = garments[garment_id[i0]];
     bool is_sew = (pc.constraint_kind == 1);
     float base_comp = is_sew ? gp.sew_compliance : gp.stretch_compliance;
     float rest_scale = is_sew
@@ -1544,7 +1721,6 @@ void main() {
         : gp.shrink_factor;
     float omega = (pc.constraint_kind == 0) ? gp.sor_omega : 1.0;
 
-    float raw_l0 = rest_lengths[cid];
     bool is_diag_unilateral = (raw_l0 < 0.0);
     float C = len - abs(raw_l0) * rest_scale;
     if (pc.constraint_kind == 2 && C <= 0.0) return;
@@ -1636,17 +1812,23 @@ void main() {
     vec3 p0 = vec3(pos[i0 * 3 + 0], pos[i0 * 3 + 1], pos[i0 * 3 + 2]);
     vec3 p1 = vec3(pos[i1 * 3 + 0], pos[i1 * 3 + 1], pos[i1 * 3 + 2]);
     vec3 diff = p0 - p1;
+    GarmentConfig gp = garments[garment_id[i0]];
+    float raw_l0 = rest_lengths[cid];
+    if (raw_l0 == 0.0 && pc.constraint_kind != 1 && is_strand_garment(gp)) {
+        vec3 corr = diff / w_sum;
+        if (w0 > 0.0) accum_j(i0, corr * (-w0));
+        if (w1 > 0.0) accum_j(i1, corr * w1);
+        return;
+    }
     float len = length(diff);
     if (len < 1e-8) return;
 
-    GarmentConfig gp = garments[garment_id[i0]];
     bool is_sew = (pc.constraint_kind == 1);
     float base_comp = is_sew ? gp.sew_compliance : gp.stretch_compliance;
     float rest_scale = is_sew
         ? ((pc.sew_scale_override >= 0.0) ? pc.sew_scale_override : gp.sew_rest_scale)
         : gp.shrink_factor;
 
-    float raw_l0 = rest_lengths[cid];
     bool is_diag_unilateral = (raw_l0 < 0.0);
     float C = len - abs(raw_l0) * rest_scale;
     if (pc.constraint_kind == 2 && C <= 0.0) return;
@@ -1715,9 +1897,9 @@ void main() {
 #endif
 
 // ===========================================================================
-// 13. Graph-Colored Dihedral Angle Bending (Damped GS)
+// 13-14. Damped Graph-Colored / Overflow XPBD Bending
 // ===========================================================================
-#ifdef KERNEL_SOLVE_BEND_GS
+#if defined(KERNEL_SOLVE_BEND_GS) || defined(KERNEL_SOLVE_BEND_JACOBI)
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     int offset;
@@ -1731,6 +1913,7 @@ layout(std430, binding = 2) readonly buffer B2 { float comp_mult[]; };
 layout(std430, binding = 3) readonly buffer B3 { int garment_id[]; };
 layout(std430, binding = 4) readonly buffer B4 { GarmentConfig garments[]; };
 layout(std430, binding = 5) readonly buffer B5 { float inv_mass_eff[]; };
+#ifdef KERNEL_SOLVE_BEND_GS
 layout(std430, binding = 6) buffer B6 { float pos[]; };
 layout(std430, binding = 7) buffer B7 { float lambdas[]; };
 layout(std430, binding = 8) readonly buffer B8 { float prev_pos[]; };
@@ -1739,81 +1922,7 @@ void add_pos(int vid, vec3 d) {
     int o = vid * 3;
     pos[o + 0] += d.x; pos[o + 1] += d.y; pos[o + 2] += d.z;
 }
-
-void main() {
-    int k = int(gl_GlobalInvocationID.x);
-    if (k >= pc.count) return;
-
-    int cid = pc.offset + k;
-    int i0 = quads[cid * 4 + 0];
-    int i1 = quads[cid * 4 + 1];
-    int i2 = quads[cid * 4 + 2];
-    int i3 = quads[cid * 4 + 3];
-
-    float w0 = inv_mass_eff[i0];
-    float w1 = inv_mass_eff[i1];
-    float w2 = inv_mass_eff[i2];
-    float w3 = inv_mass_eff[i3];
-    if (w0 + w1 + w2 + w3 <= 0.0) return;
-
-    vec3 p0 = vec3(pos[i0 * 3 + 0], pos[i0 * 3 + 1], pos[i0 * 3 + 2]);
-    vec3 p1 = vec3(pos[i1 * 3 + 0], pos[i1 * 3 + 1], pos[i1 * 3 + 2]);
-    vec3 p2 = vec3(pos[i2 * 3 + 0], pos[i2 * 3 + 1], pos[i2 * 3 + 2]);
-    vec3 p3 = vec3(pos[i3 * 3 + 0], pos[i3 * 3 + 1], pos[i3 * 3 + 2]);
-
-    float theta0 = rest_info[cid * 2 + 0];
-    float h_hinge = rest_info[cid * 2 + 1];
-
-    float C;
-    vec3 g0, g1, g2, g3;
-    if (!eval_dihedral_hinge(p0, p1, p2, p3, theta0, h_hinge, C, g0, g1, g2, g3)) return;
-
-    float w_sum = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2) + w3 * dot(g3, g3);
-    if (w_sum <= 1e-12) return;
-
-    GarmentConfig gp = garments[garment_id[i0]];
-    float base_bend = gp.bend_compliance * 64.0;
-    float eff_comp = (base_bend * pc.inv_dt2) * comp_mult[cid];
-    float lam = (pc.is_first_iter != 0) ? 0.0 : lambdas[cid];
-    float gamma = max(0.0, gp.constraint_damping);
-    float dlam;
-    if (gamma > 0.0) {
-        vec3 pp0 = vec3(prev_pos[i0 * 3 + 0], prev_pos[i0 * 3 + 1], prev_pos[i0 * 3 + 2]);
-        vec3 pp1 = vec3(prev_pos[i1 * 3 + 0], prev_pos[i1 * 3 + 1], prev_pos[i1 * 3 + 2]);
-        vec3 pp2 = vec3(prev_pos[i2 * 3 + 0], prev_pos[i2 * 3 + 1], prev_pos[i2 * 3 + 2]);
-        vec3 pp3 = vec3(prev_pos[i3 * 3 + 0], prev_pos[i3 * 3 + 1], prev_pos[i3 * 3 + 2]);
-        float damp_c = gamma * (dot(g0, p0 - pp0) + dot(g1, p1 - pp1) + dot(g2, p2 - pp2) + dot(g3, p3 - pp3));
-        dlam = (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
-    } else {
-        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    }
-    float step_lam = 0.30 * dlam;
-    lambdas[cid] = lam + step_lam;
-
-    if (w0 > 0.0) add_pos(i0, g0 * (w0 * step_lam));
-    if (w1 > 0.0) add_pos(i1, g1 * (w1 * step_lam));
-    if (w2 > 0.0) add_pos(i2, g2 * (w2 * step_lam));
-    if (w3 > 0.0) add_pos(i3, g3 * (w3 * step_lam));
-}
-#endif
-
-// ===========================================================================
-// 14. Overflow Dihedral Angle Bending (Jacobi)
-// ===========================================================================
-#ifdef KERNEL_SOLVE_BEND_JACOBI
-layout(local_size_x = 256) in;
-layout(push_constant) uniform PC {
-    int offset;
-    int count;
-    int is_first_iter;
-    float inv_dt2;
-} pc;
-layout(std430, binding = 0) readonly buffer B0 { int quads[]; };
-layout(std430, binding = 1) readonly buffer B1 { float rest_info[]; };
-layout(std430, binding = 2) readonly buffer B2 { float comp_mult[]; };
-layout(std430, binding = 3) readonly buffer B3 { int garment_id[]; };
-layout(std430, binding = 4) readonly buffer B4 { GarmentConfig garments[]; };
-layout(std430, binding = 5) readonly buffer B5 { float inv_mass_eff[]; };
+#else
 layout(std430, binding = 6) readonly buffer B6 { float pos[]; };
 layout(std430, binding = 7) buffer B7 { float lambdas[]; };
 layout(std430, binding = 8) buffer B8 { int bend_accum_xyz[]; };
@@ -1827,6 +1936,12 @@ void accum_b(int vid, vec3 d) {
     atomicAdd(bend_accum_xyz[o + 2], int(roundEven(d.z * GPUXPBD_FP_SCALE)));
     atomicAdd(bend_accum_cnt[vid], 1);
 }
+#endif
+
+vec3 bend_prev(int vid) {
+    int o = vid * 3;
+    return vec3(prev_pos[o + 0], prev_pos[o + 1], prev_pos[o + 2]);
+}
 
 void main() {
     int k = int(gl_GlobalInvocationID.x);
@@ -1837,47 +1952,112 @@ void main() {
     int i1 = quads[cid * 4 + 1];
     int i2 = quads[cid * 4 + 2];
     int i3 = quads[cid * 4 + 3];
+    bool rod = i2 == i3;
+    GarmentConfig gp = garments[garment_id[i0]];
+    bool strand = is_strand_garment(gp);
 
     float w0 = inv_mass_eff[i0];
     float w1 = inv_mass_eff[i1];
     float w2 = inv_mass_eff[i2];
-    float w3 = inv_mass_eff[i3];
+    float w3 = rod ? 0.0 : inv_mass_eff[i3];
     if (w0 + w1 + w2 + w3 <= 0.0) return;
 
     vec3 p0 = vec3(pos[i0 * 3 + 0], pos[i0 * 3 + 1], pos[i0 * 3 + 2]);
     vec3 p1 = vec3(pos[i1 * 3 + 0], pos[i1 * 3 + 1], pos[i1 * 3 + 2]);
     vec3 p2 = vec3(pos[i2 * 3 + 0], pos[i2 * 3 + 1], pos[i2 * 3 + 2]);
-    vec3 p3 = vec3(pos[i3 * 3 + 0], pos[i3 * 3 + 1], pos[i3 * 3 + 2]);
-
-    float C;
+    float r0 = rest_info[cid * 2 + 0], r1 = rest_info[cid * 2 + 1];
+    float gamma = max(0.0, gp.constraint_damping);
+    float C, damp_c = 0.0;
     vec3 g0, g1, g2, g3;
-    if (!eval_dihedral_hinge(p0, p1, p2, p3, rest_info[cid * 2], rest_info[cid * 2 + 1], C, g0, g1, g2, g3)) return;
-
+    vec3 transverse = vec3(0.0);
+    if (rod) {
+        vec3 chord = p1 - p0;
+        vec3 q = (p2 - p0) - r0 * chord;
+        float qlen = length(q);
+        if (gamma == 0.0 && r1 == 0.0 && qlen <= 1e-8) {
+            lambdas[cid] = 0.0;
+            return;
+        }
+        vec3 q_prev = q;
+        bool transported = false;
+        float prev_len = qlen;
+        if (gamma > 0.0 || qlen <= 1e-8) {
+            vec3 pp0 = bend_prev(i0);
+            vec3 chord_prev = bend_prev(i1) - pp0;
+            q_prev = (bend_prev(i2) - pp0) - r0 * chord_prev;
+            prev_len = length(q_prev);
+            if (pc.is_first_iter != 0 || qlen <= 1e-8) {
+                transported = transport_shortest_arc(chord_prev, chord, q_prev);
+            }
+        }
+        vec3 n;
+        if (qlen > 1e-8) {
+            n = q / qlen;
+        } else {
+            float chord2 = dot(chord, chord);
+            vec3 past = chord2 > 1e-16 ? q_prev - chord * (dot(q_prev, chord) / chord2) : q_prev;
+            float past2 = dot(past, past);
+            if (past2 <= 1e-16) {
+                lambdas[cid] = 0.0;
+                return;
+            }
+            n = past * inversesqrt(past2);
+        }
+        C = qlen - r1 * gp.shrink_factor;
+        g0 = (r0 - 1.0) * n;
+        g1 = -r0 * n;
+        g2 = n;
+        g3 = vec3(0.0);
+        damp_c = gamma * (qlen - prev_len);
+        if (transported && pc.is_first_iter != 0 && gamma > 0.0) {
+            vec3 dq = q - q_prev;
+            vec3 tangent = chord * inversesqrt(dot(chord, chord));
+            transverse = dq - tangent * dot(tangent, dq);
+            vec3 azimuth = cross(tangent, q);
+            float azimuth2 = dot(azimuth, azimuth);
+            if (r1 > 0.0 && azimuth2 > 1e-16) transverse = azimuth * (dot(azimuth, transverse) / azimuth2);
+        }
+    } else {
+        vec3 p3 = vec3(pos[i3 * 3 + 0], pos[i3 * 3 + 1], pos[i3 * 3 + 2]);
+        if (!eval_dihedral_hinge(p0, p1, p2, p3, r0, r1, strand, C, g0, g1, g2, g3)) {
+            if (strand) lambdas[cid] = 0.0;
+            return;
+        }
+        if (gamma > 0.0) {
+            damp_c = gamma * (dot(g0, p0 - bend_prev(i0)) + dot(g1, p1 - bend_prev(i1)) +
+                              dot(g2, p2 - bend_prev(i2)) + dot(g3, p3 - bend_prev(i3)));
+        }
+    }
     float w_sum = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2) + w3 * dot(g3, g3);
     if (w_sum <= 1e-12) return;
 
-    GarmentConfig gp = garments[garment_id[i0]];
-    float base_bend = gp.bend_compliance * 64.0;
+    float base_bend = gp.bend_compliance * (strand ? 32.0 : 64.0);
     float eff_comp = (base_bend * pc.inv_dt2) * comp_mult[cid];
     float lam = (pc.is_first_iter != 0) ? 0.0 : lambdas[cid];
-    float gamma = max(0.0, gp.constraint_damping);
-    float dlam;
-    if (gamma > 0.0) {
-        vec3 pp0 = vec3(prev_pos[i0 * 3 + 0], prev_pos[i0 * 3 + 1], prev_pos[i0 * 3 + 2]);
-        vec3 pp1 = vec3(prev_pos[i1 * 3 + 0], prev_pos[i1 * 3 + 1], prev_pos[i1 * 3 + 2]);
-        vec3 pp2 = vec3(prev_pos[i2 * 3 + 0], prev_pos[i2 * 3 + 1], prev_pos[i2 * 3 + 2]);
-        vec3 pp3 = vec3(prev_pos[i3 * 3 + 0], prev_pos[i3 * 3 + 1], prev_pos[i3 * 3 + 2]);
-        float damp_c = gamma * (dot(g0, p0 - pp0) + dot(g1, p1 - pp1) + dot(g2, p2 - pp2) + dot(g3, p3 - pp3));
-        dlam = (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
-    } else {
-        dlam = (-C - eff_comp * lam) / (w_sum + eff_comp);
-    }
-    lambdas[cid] = lam + 0.15 * dlam;
-
-    if (w0 > 0.0) accum_b(i0, g0 * (w0 * dlam));
-    if (w1 > 0.0) accum_b(i1, g1 * (w1 * dlam));
-    if (w2 > 0.0) accum_b(i2, g2 * (w2 * dlam));
-    if (w3 > 0.0) accum_b(i3, g3 * (w3 * dlam));
+    float dlam = !strand && gamma <= 0.0
+        ? (-C - eff_comp * lam) / (w_sum + eff_comp)
+        : (-C - eff_comp * lam - damp_c) / ((1.0 + gamma) * w_sum + eff_comp);
+#ifdef KERNEL_SOLVE_BEND_GS
+    float step_lam = (rod ? 0.85 : 0.30) * dlam;
+#else
+    float step_lam = 0.15 * dlam;
+#endif
+    if (rod && r1 == 0.0) step_lam = min(-lam, max(-C / w_sum, step_lam));
+    lambdas[cid] = lam + step_lam;
+    vec3 rate = transverse * (-gamma / ((1.0 + gamma) * w_sum));
+    vec3 d0 = (r0 - 1.0) * rate, d1 = -r0 * rate;
+#ifdef KERNEL_SOLVE_BEND_GS
+    if (w0 > 0.0) add_pos(i0, g0 * (w0 * step_lam) + w0 * d0);
+    if (w1 > 0.0) add_pos(i1, g1 * (w1 * step_lam) + w1 * d1);
+    if (w2 > 0.0) add_pos(i2, g2 * (w2 * step_lam) + w2 * rate);
+    if (w3 > 0.0) add_pos(i3, g3 * (w3 * step_lam));
+#else
+    float apply_lam = strand ? step_lam : dlam;
+    if (w0 > 0.0) accum_b(i0, g0 * (w0 * apply_lam) + w0 * d0);
+    if (w1 > 0.0) accum_b(i1, g1 * (w1 * apply_lam) + w1 * d1);
+    if (w2 > 0.0) accum_b(i2, g2 * (w2 * apply_lam) + w2 * rate);
+    if (w3 > 0.0) accum_b(i3, g3 * (w3 * apply_lam));
+#endif
 }
 #endif
 
@@ -1951,7 +2131,9 @@ void main() {
             float avg_e = max(1e-5, gp.avg_edge_length);
             float m_vert = 1.0 / max(inv_mass[i], 1e-7);
             float g_mag = length(vec3(gp.gravity_x, gp.gravity_y, gp.gravity_z));
-            float elastic_allow = (eff_alpha > 5e-4)
+            float elastic_allow = is_strand_garment(gp)
+                ? min(8.0, eff_alpha * (m_vert / (avg_e * avg_e)) * g_mag * d_geo)
+                : (eff_alpha > 5e-4)
                 ? min(8.0, 2.5 * eff_alpha * (m_vert / (avg_e * avg_e)) * g_mag * (d_geo / avg_e))
                 : 0.0;
             float max_d = d_geo * (max(1.0, gp.tether_max_scale) + elastic_allow);
@@ -2373,16 +2555,20 @@ void main() {
 #endif
     int gu = garment_id[u];
     GarmentConfig gp = garments[gu];
+    bool strand = is_strand_garment(gp);
     uint flags = uint(cell_counts[1]);
     bool any_inter = (flags & 0x80000000u) != 0u;
     bool only_inter = pc.inter_only != 0 || gp.enable_self_collision == 0;
     bool only_intra = !any_inter || gp.collide_other_garments == 0;
-    if (only_inter && only_intra) return;
+    if (only_intra && (only_inter || (!edge_query && strand))) return;
     uint self_bit = gu < 31 ? (1u << uint(gu)) : 0x80000000u;
     uint excl_bit = gu < 31 ? self_bit : 0u;
     int comp = comp_id[u];
+    if (comp == (-2147483647 - 1)) return;
     int u_start = sc_nbr_offsets[u], u_end = sc_nbr_offsets[u + 1];
     int v_start = edge_query ? sc_nbr_offsets[v] : u_start, v_end = edge_query ? sc_nbr_offsets[v + 1] : u_end;
+    bool standalone_cloth_point = !edge_query && !strand && !only_intra &&
+        u_start < u_end && sc_nbr_ids[u_start] == -1;
 
     vec3 p0 = load_p(u), p1 = load_p(v);
     vec3 p0_prev = load_pp(u), p1_prev = load_pp(v);
@@ -2394,16 +2580,17 @@ void main() {
     float base0 = max(1e-4, gp.cloth_thickness);
     float tm0 = thick_mult[u], tm1 = thick_mult[v];
     float fm0 = fric_mult[u], fm1 = fric_mult[v];
-    float intra0 = sc_radius(base0, tm0, e0, false);
-    float intra1 = edge_query ? sc_radius(base0, tm1, e0, false) : intra0;
     float inter0 = base0 * tm0, inter1 = base0 * tm1;
+    float intra0 = strand ? inter0 : sc_radius(base0, tm0, e0, false);
+    float intra1 = !edge_query ? intra0 : (strand ? inter1 : sc_radius(base0, tm1, e0, false));
     uint levels = uint(cell_counts[0]);
     if (levels == 0u) return;
     float base_inv = intBitsToFloat(cell_counts[2]);
     float inter_cap = intBitsToFloat(cell_counts[3]);
     float intra_pad = max(intra0, intra1);
-    float inter_pad = max(inter0, pc.inter_floor * min(e0, inter_cap));
-    if (edge_query) inter_pad = max(inter_pad, max(inter1, pc.inter_floor * min(e0, inter_cap)));
+    float floor0 = strand ? 0.0 : pc.inter_floor * min(e0, inter_cap);
+    float inter_pad = max(inter0, floor0);
+    if (edge_query) inter_pad = max(inter_pad, max(inter1, floor0));
     uvec4 sum_u = uvec4(0), sum_v = uvec4(0);
 
     int table_size = pc.table_mask + 1;
@@ -2411,8 +2598,9 @@ void main() {
         int level = findLSB(levels);
         levels &= levels - 1u;
         float inv = sc_grid_inv_cell(base_inv, level);
-        if (only_intra && inv * intra_pad > 1.00001) continue;
-        float pad = (only_inter || inv * intra_pad > 1.00001) ? inter_pad : max(intra_pad, inter_pad);
+        if (only_intra && !strand && inv * intra_pad > 1.00001) continue;
+        float pad = (strand && only_intra) ? intra_pad : ((only_inter || (!strand && inv * intra_pad > 1.00001))
+            ? inter_pad : max(intra_pad, inter_pad));
         pad *= 1.000001;
         vec3 query_min = pmin - pad, query_max = pmax + pad;
         ivec3 query_from = inv == 0.0 ? ivec3(0) : sc_grid_cell(query_min, inv);
@@ -2475,17 +2663,20 @@ void main() {
                         }
                         int a = sim_tris[t * 3 + 0], b = sim_tris[t * 3 + 1], c = sim_tris[t * 3 + 2];
                         if (u == a || u == b || u == c || v == a || v == b || v == c) continue;
+                        bool capsule = b == c;
+                        if (capsule && (edge_query ? (!strand || u > a) : !standalone_cloth_point)) continue;
                         int ga = garment_id[a];
                         bool inter = ga != gu;
                         if (inter ? only_intra || garments[ga].collide_other_garments == 0 : only_inter) continue;
+
+                        float wa = inv_mass_eff[a], wb = inv_mass_eff[b], wc = capsule ? 0.0 : inv_mass_eff[c];
+                        if (wi + wj + wa + wb + wc <= 0.0) continue;
 
                         vec3 pa = load_p(a), pb = load_p(b), pcv = load_p(c);
                         vec3 lo = min(pa, min(pb, pcv)), hi = max(pa, max(pb, pcv));
 
                         if (comp == comp_id[a] && (sc_near_triangle(u_start, u_end, a, b, c) ||
                             (edge_query && sc_near_triangle(v_start, v_end, a, b, c)))) continue;
-                        float wa = inv_mass_eff[a], wb = inv_mass_eff[b], wc = inv_mass_eff[c];
-                        if (wi + wj + wa + wb + wc <= 0.0) continue;
 
                         vec3 ab = pb - pa, ac = pcv - pa;
                         vec3 x0 = p0 - pa, x1 = edge_query ? p1 - pa : x0;
@@ -2498,27 +2689,41 @@ void main() {
                         float e1 = inter ? max(1e-5, gt.avg_edge_length) : e0;
                         float base1 = inter ? max(1e-4, gt.cloth_thickness) : base0;
                         float r0 = inter ? inter0 : intra0, r1 = inter ? inter1 : intra1;
-                        vec3 rt = vec3(sc_radius(base1, thick_mult[a], e1, inter),
-                                       sc_radius(base1, thick_mult[b], e1, inter),
-                                       sc_radius(base1, thick_mult[c], e1, inter));
-                        float inter_min = inter ? pc.inter_floor * (min(e0, inter_cap) + min(e1, inter_cap)) : 0.0;
-                        float d_bound = 1.000001 * max(inter_min, max(r0, r1) + max(rt.x, max(rt.y, rt.z)));
+                        bool raw_target = capsule || inter;
+                        vec3 rt = vec3(sc_radius(base1, thick_mult[a], e1, raw_target),
+                                       sc_radius(base1, thick_mult[b], e1, raw_target),
+                                       sc_radius(base1, thick_mult[c], e1, raw_target));
+                        float floor1 = capsule ? 0.0 : pc.inter_floor * min(e1, inter_cap);
+                        bool mixed = inter && (strand != capsule);
+                        float inter_min = inter && !strand && !capsule
+                            ? pc.inter_floor * (min(e0, inter_cap) + min(e1, inter_cap)) : 0.0;
+                        float query_rmax = max(r0, r1), target_rmax = max(rt.x, max(rt.y, rt.z));
+                        if (mixed) {
+                            query_rmax = max(query_rmax, floor0);
+                            target_rmax = max(target_rmax, floor1);
+                        }
+                        float d_bound = 1.000001 * max(inter_min, query_rmax + target_rmax);
                         if (any(lessThan(pmax, lo - d_bound)) || any(greaterThan(pmin, hi + d_bound))) continue;
                         if (same_side && nearest_h * nearest_h > d_bound * d_bound * fn2) continue;
 
                         vec3 bary;
                         float alpha = 0.0;
-                        if (edge_query || fn2 <= 1e-20) {
+                        if (capsule) {
+                            float t_seg;
+                            sc_closest_segments(x0, edge, vec3(0.0), ab, alpha, t_seg);
+                            bary = vec3(1.0 - t_seg, t_seg, 0.0);
+                        } else if (edge_query || fn2 <= 1e-20) {
                             sc_closest_segment_triangle(x0, x1, ab, ac, fn, fn2, h0, h1, alpha, bary);
                         } else {
                             closest_point_on_triangle(x0, vec3(0.0), ab, ac, bary.x, bary.y, bary.z);
                         }
                         // The point-triangle pass owns exact segment endpoint contacts.
-                        if (edge_query && (alpha == 0.0 || alpha == 1.0)) continue;
+                        if (edge_query && !capsule && (alpha == 0.0 || alpha == 1.0)) continue;
                         float beta = 1.0 - alpha;
                         vec3 diff = (x0 + edge * alpha) - (ab * bary.y + ac * bary.z);
                         float d2 = dot(diff, diff);
-                        float d = max(inter_min, beta * r0 + alpha * r1 + dot(bary, rt));
+                        float d = mixed ? max(beta * r0 + alpha * r1, floor0) + max(dot(bary, rt), floor1)
+                                        : max(inter_min, beta * r0 + alpha * r1 + dot(bary, rt));
                         if (d2 >= d * d) continue;
 
                         float den = beta * beta * wi + alpha * alpha * wj +
@@ -2555,6 +2760,11 @@ void main() {
                             }
                         } else if (dot(diff0, diff0) > eps * eps) {
                             n = diff0 * sc_inv_length(dot(diff0, diff0));
+                        } else if (edge_query && capsule) {
+                            vec3 cross_t = sc_cross(edge, ab);
+                            float n2 = dot(cross_t, cross_t);
+                            if (n2 <= max(1e-30, 1e-12 * dot(edge, edge) * dot(ab, ab))) continue;
+                            n = cross_t * sc_inv_length(n2);
                         } else {
                             continue;
                         }
@@ -2655,8 +2865,8 @@ void main() {
     vec3 p_prev = vec3(prev_pos[o + 0], prev_pos[o + 1], prev_pos[o + 2]);
     float margin = max(1e-6, gp.collision_margin + gp.cloth_thickness * thick_mult[i]);
     float fm = fric_mult[i];
-
     if (gp.enable_body_collision != 0) {
+        bool rest_contacts = use_strand_rest_contacts(gp);
         for (int slot = 0; slot < 2; ++slot) {
             int cidx = i + slot * pc.num_verts;
             int act_code = contact_active[cidx];
@@ -2667,7 +2877,8 @@ void main() {
             vec3 nc = vec3(contact_normal[co + 0], contact_normal[co + 1], contact_normal[co + 2]);
             float dist_n = dot(p - qc, nc);
             if (dist_n < margin) {
-                float pen = min(pc.max_push_iter, margin - dist_n);
+                float limit = rest_contacts ? max(0.0, 0.08 * gp.avg_edge_length - contact_pushed[i]) : pc.max_push_iter;
+                float pen = min(limit, margin - dist_n);
                 p += nc * pen;
                 contact_pushed[i] += pen;
 

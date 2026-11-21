@@ -144,9 +144,9 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
         scfg = context.scene.gpuxpbd
         return (
             ob is not None
-            and ob.type == "MESH"
+            and ob.type in ("MESH", "CURVES")
             and getattr(ob, "gpuxpbd", None) is not None
-            and (ob.gpuxpbd.role == "CLOTH" or has_active_gn_cloth(ob))
+            and (ob.gpuxpbd.role in ("CLOTH", "HAIR") or has_active_gn_cloth(ob))
             and not scfg.live_running
             and not scfg.bake_running
         )
@@ -171,22 +171,25 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
         wm.progress_begin(0, total_frames)
         t0 = time.perf_counter()
 
+        scene.gpuxpbd.bake_running = True
         try:
-            with SimulationSession(context, obj, for_bake=True, f_start=f_start) as session:
-                session.open(context)
-                missing_warns = session.collect_all_missing_group_warnings()
-                for idx, frame in enumerate(range(f_start, f_end + 1)):
-                    session.step_bake_frame(context, frame)
-                    wm.progress_update(idx + 1)
-                summary = session.finalize_bake(total_frames)
-            scene.frame_set(orig_frame)
+            try:
+                with SimulationSession(context, obj, for_bake=True, f_start=f_start) as session:
+                    session.open(context)
+                    missing_warns = session.collect_all_missing_group_warnings()
+                    for idx, frame in enumerate(range(f_start, f_end + 1)):
+                        session.step_bake_frame(context, frame)
+                        wm.progress_update(idx + 1)
+                    summary = session.finalize_bake(total_frames)
+            finally:
+                scene.frame_set(orig_frame)
         except Exception as exc:
-            wm.progress_end()
-            scene.frame_set(orig_frame)
             self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
             return {"CANCELLED"}
+        finally:
+            scene.gpuxpbd.bake_running = False
+            wm.progress_end()
 
-        wm.progress_end()
         _emit_bake_report(self, summary, time.perf_counter() - t0, missing_warns, cancelled=False)
         return {"FINISHED"}
 
@@ -371,22 +374,32 @@ class GPUXPBD_OT_free_bake(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        from .geonodes import find_gn_cloth_binding
+        from .geonodes import find_gn_cloth_binding, has_baked_curves_cache
 
         ob = context.active_object
-        if ob is None or ob.type != "MESH":
+        if ob is None or ob.type not in ("MESH", "CURVES"):
             return False
-        if CACHE_MODIFIER_NAME in ob.modifiers:
+        if ob.type == "CURVES":
+            if has_baked_curves_cache(ob):
+                return True
+        elif CACHE_MODIFIER_NAME in ob.modifiers:
             return True
         gn_b = find_gn_cloth_binding(ob)
-        return gn_b is not None and gn_b.is_baked_pc2_active()
+        return gn_b is not None and gn_b.has_baked_pc2_modifier()
 
     def execute(self, context):
-        from .geonodes import close_gn_timeline_session, find_gn_cloth_binding
+        from .geonodes import (
+            close_gn_timeline_session,
+            find_gn_cloth_binding,
+            remove_curves_cache_modifier,
+        )
 
         obj = context.active_object
         close_gn_timeline_session()
-        remove_mesh_cache_modifier(obj, delete_file=True)
+        if obj.type == "CURVES":
+            remove_curves_cache_modifier(obj, delete_file=True)
+        else:
+            remove_mesh_cache_modifier(obj, delete_file=True)
         gn_b = find_gn_cloth_binding(obj)
         if gn_b is not None:
             car = gn_b.get_carrier_object()
@@ -420,14 +433,14 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
         ob = context.active_object
         return (
             ob is not None
-            and ob.type == "MESH"
+            and ob.type in ("MESH", "CURVES")
             and getattr(ob, "gpuxpbd", None) is not None
-            and (ob.gpuxpbd.role == "CLOTH" or has_active_gn_cloth(ob))
+            and (ob.gpuxpbd.role in ("CLOTH", "HAIR") or has_active_gn_cloth(ob))
             and not context.scene.gpuxpbd.bake_running
         )
 
     def invoke(self, context, _event):
-        from .geonodes import update_gn_carrier_frame
+        from .geonodes import ensure_curves_cache_modifier, update_gn_carrier_frame
 
         scene = context.scene
         if scene.gpuxpbd.live_running:
@@ -463,6 +476,14 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                     )
                     update_gn_carrier_frame(car, cd.rest_world_pos, init_ratios)
                     gn_b.ensure_cache_active(True)
+                elif car is not None and g.type == "CURVES":
+                    update_gn_carrier_frame(car, cd.rest_world_pos, None)
+                    ensure_curves_cache_modifier(
+                        g,
+                        carrier_obj=car,
+                        active=True,
+                        deform_on_surface=bool(g.gpuxpbd.hair_deform_on_surface),
+                    )
                 else:
                     for m in g.modifiers:
                         if (m.name == CACHE_MODIFIER_NAME or m.type == "ARMATURE") and m.show_viewport:
@@ -637,7 +658,11 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
     def _cleanup(self, context, restore_drape: bool) -> None:
-        from .geonodes import find_gn_cloth_binding
+        from .geonodes import (
+            find_gn_cloth_binding,
+            has_baked_curves_cache,
+            set_curves_cache_active,
+        )
 
         wm = getattr(context, "window_manager", None)
         if wm is not None and is_rna_alive(wm) and self._timer is not None:
@@ -667,7 +692,9 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                         if gn_b is not None and not gn_b.is_baked_pc2_active():
                             gn_b.set_value("_Cache Active", False)
                             g.update_tag()
-                        if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
+                        elif g.type == "CURVES" and not has_baked_curves_cache(g):
+                            set_curves_cache_active(g, False)
+                        elif g.type == "MESH" and g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
                             g.shape_key_remove(g.data.shape_keys.key_blocks[LIVE_SHAPEKEY_NAME])
                     except ReferenceError:
                         pass
@@ -695,21 +722,35 @@ class GPUXPBD_OT_stop_live_simulate(bpy.types.Operator):
 class GPUXPBD_OT_clear_live_drape(bpy.types.Operator):
     bl_idname = "gpuxpbd.clear_live_drape"
     bl_label = "Reset Live Drape"
-    bl_description = "Remove the GPU_Live_Drape shape key and restore Basis rest mesh"
+    bl_description = "Remove the GPU_Live_Drape shape key or live Curves pose and restore rest groom/mesh"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context) -> bool:
+        from .geonodes import _get_mod_socket_val, has_baked_curves_cache, is_hair_cache_bridge_tree
+
         ob = context.active_object
+        if ob is None:
+            return False
+        if ob.type == "CURVES" and not has_baked_curves_cache(ob):
+            cm = ob.modifiers.get(CACHE_MODIFIER_NAME)
+            if cm is not None and cm.type == "NODES" and is_hair_cache_bridge_tree(getattr(cm, "node_group", None)):
+                return bool(_get_mod_socket_val(cm, cm.node_group, "_Cache Active", False))
+            return False
         return (
-            ob is not None
-            and ob.type == "MESH"
+            ob.type == "MESH"
             and ob.data.shape_keys is not None
             and LIVE_SHAPEKEY_NAME in ob.data.shape_keys.key_blocks
         )
 
     def execute(self, context):
+        from .geonodes import set_curves_cache_active
+
         ob = context.active_object
+        if ob.type == "CURVES":
+            set_curves_cache_active(ob, False)
+            context.view_layer.update()
+            return {"FINISHED"}
         kb = ob.data.shape_keys.key_blocks.get(LIVE_SHAPEKEY_NAME)
         if kb is not None:
             ob.shape_key_remove(kb)

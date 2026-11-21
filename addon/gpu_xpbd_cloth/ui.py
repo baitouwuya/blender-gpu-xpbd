@@ -14,7 +14,9 @@ from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME
 from .geonodes import (
     find_gn_cloth_binding,
     find_native_blender_cloth_gn_modifier,
+    find_native_blender_hair_gn_modifier,
     has_active_gn_cloth,
+    has_baked_curves_cache,
 )
 from .i18n import LANGUAGE_ENUM_ITEMS, get_ui_language, tr_iface
 
@@ -196,19 +198,27 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
             _prop(arow, scfg, "realtime_target_fps", text="Target FPS")
 
         obj = context.active_object
-        if obj is None or obj.type != "MESH":
-            _label(layout, "Select a Mesh object to configure.", icon="INFO")
+        if obj is None or obj.type not in ("MESH", "CURVES"):
+            _label(layout, "Select a Mesh or Hair Curves object to configure.", icon="INFO")
             return
 
         cfg = obj.gpuxpbd
         gn_b = find_gn_cloth_binding(obj)
         nat_mod = find_native_blender_cloth_gn_modifier(obj)
+        nat_hair_mod = find_native_blender_hair_gn_modifier(obj)
 
         col = layout.column(align=True)
         _prop(col, cfg, "role", expand=True)
 
         gn_box = layout.box()
-        if nat_mod is not None:
+        if nat_hair_mod is not None:
+            _op(
+                gn_box,
+                "gpuxpbd.convert_native_hair_gn",
+                text="Switch Native Hair Dynamics to GPU",
+                icon="CURVES_DATA",
+            )
+        elif nat_mod is not None:
             _op(
                 gn_box,
                 "gpuxpbd.convert_native_cloth_gn",
@@ -218,8 +228,12 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
         elif gn_b is not None:
             gn_row = gn_box.row(align=True)
             gn_txt = tr_iface("Geometry Nodes: {name}").format(name=gn_b.modifier.name)
-            _label(gn_row, gn_txt, raw_dynamic=True, icon="GEOMETRY_NODES")
+            _label(gn_row, gn_txt, raw_dynamic=True, icon="CURVES_DATA" if gn_b.is_hair else "GEOMETRY_NODES")
             _op(gn_row, "gpuxpbd.reset_gn_timeline", text="", icon="LOOP_BACK")
+        elif obj.type == "CURVES":
+            gn_row = gn_box.row(align=True)
+            op_h = _op(gn_row, "gpuxpbd.add_gn_modifier", text="GPU Hair Node", icon="CURVES_DATA")
+            op_h.modifier_kind = "HAIR"
         else:
             gn_row = gn_box.row(align=True)
             op_c = _op(gn_row, "gpuxpbd.add_gn_modifier", text="GPU Cloth Node", icon="GEOMETRY_NODES")
@@ -227,7 +241,7 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
             op_o = _op(gn_row, "gpuxpbd.add_gn_modifier", text="GPU Collider Node", icon="MOD_PHYSICS")
             op_o.modifier_kind = "COLLIDER"
 
-        if cfg.role == "COLLIDER" and gn_b is None:
+        if obj.type == "MESH" and cfg.role == "COLLIDER" and gn_b is None:
             cbox = layout.box()
             _prop(cbox, cfg, "collider_enabled", text="Active Scene Collider Obstacle")
             _prop(cbox, cfg, "use_collider_override")
@@ -238,7 +252,10 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
             _label(cbox, "Deforming Armature & modifiers supported.", icon="MOD_ARMATURE")
             return
 
-        if cfg.role != "CLOTH" and gn_b is None:
+        is_active_role = (obj.type == "MESH" and cfg.role == "CLOTH") or (
+            obj.type == "CURVES" and cfg.role == "HAIR"
+        )
+        if not is_active_role and gn_b is None:
             return
 
         act_box = layout.box()
@@ -277,16 +294,27 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
         else:
             row = act_box.row(align=True)
             row.scale_y = 1.35
-            _op(row, "gpuxpbd.bake_cache", text="Bake GPU Cache (.pc2)", icon="MOD_CLOTH")
+            _op(
+                row,
+                "gpuxpbd.bake_cache",
+                text="Bake GPU Cache (.pc2)",
+                icon="CURVES_DATA" if obj.type == "CURVES" else "MOD_CLOTH",
+            )
             _op(row, "gpuxpbd.live_simulate", text="Live Drape", icon="PLAY")
 
         sub_row = act_box.row(align=True)
-        has_baked_cache = CACHE_MODIFIER_NAME in obj.modifiers or (gn_b is not None and gn_b.is_baked_pc2_active())
+        if obj.type == "CURVES":
+            has_baked_cache = has_baked_curves_cache(obj) or (gn_b is not None and gn_b.has_baked_pc2_modifier())
+        else:
+            has_baked_cache = CACHE_MODIFIER_NAME in obj.modifiers or (gn_b is not None and gn_b.has_baked_pc2_modifier())
         if has_baked_cache:
             _op(sub_row, "gpuxpbd.free_bake", text="Free Cache", icon="TRASH")
-        if obj.data.shape_keys and LIVE_SHAPEKEY_NAME in obj.data.shape_keys.key_blocks:
+        from .operators import GPUXPBD_OT_clear_live_drape
+
+        if GPUXPBD_OT_clear_live_drape.poll(context):
             _op(sub_row, "gpuxpbd.clear_live_drape", text="Reset Live", icon="LOOP_BACK")
-        _op(sub_row, "gpuxpbd.save_drape_shapekey", text="To Shape Key", icon="SHAPEKEY_DATA")
+        if obj.type == "MESH":
+            _op(sub_row, "gpuxpbd.save_drape_shapekey", text="To Shape Key", icon="SHAPEKEY_DATA")
 
         if cfg.stat_sim_verts > 0:
             tbox = layout.box()
@@ -324,6 +352,14 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
                 )
 
 
+def _is_npanel_sim_object(ob: Optional[bpy.types.Object]) -> bool:
+    if ob is None or has_active_gn_cloth(ob):
+        return False
+    return (ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH") or (
+        ob.type == "CURVES" and ob.gpuxpbd.role == "HAIR"
+    )
+
+
 class GPUXPBD_PT_material(GPUXPBD_PanelBase, bpy.types.Panel):
     bl_idname = "GPUXPBD_PT_material"
     bl_label = "Fabric & Solver Quality"
@@ -331,16 +367,19 @@ class GPUXPBD_PT_material(GPUXPBD_PanelBase, bpy.types.Panel):
 
     @classmethod
     def poll(cls, context) -> bool:
-        ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
+        return _is_npanel_sim_object(context.active_object)
 
     def draw(self, context):
         layout = self.layout
-        cfg = context.active_object.gpuxpbd
+        ob = context.active_object
+        cfg = ob.gpuxpbd
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        _prop(layout, cfg, "fabric_preset")
+        if ob.type == "CURVES":
+            _prop(layout, cfg, "hair_preset")
+        else:
+            _prop(layout, cfg, "fabric_preset")
 
         col = layout.column(align=True)
         _prop(col, cfg, "substeps")
@@ -350,10 +389,26 @@ class GPUXPBD_PT_material(GPUXPBD_PanelBase, bpy.types.Panel):
 
         layout.separator()
         col = layout.column(align=True)
-        _prop(col, cfg, "fabric_density")
+        _prop(col, cfg, "fabric_density", text="Strand Density" if ob.type == "CURVES" else None)
         _prop(col, cfg, "stretch_compliance")
         _prop(col, cfg, "bend_compliance")
         _prop(col, cfg, "shrink_factor")
+
+        if ob.type == "CURVES":
+            layout.separator()
+            col = layout.column(align=True)
+            _prop(col, cfg, "hair_root_stiffness")
+            _prop(col, cfg, "hair_root_pin_points")
+            _prop(col, cfg, "hair_shape_retention")
+            _prop(col, cfg, "hair_tip_taper")
+            _prop(col, cfg, "hair_deform_on_surface")
+            layout.separator()
+            gcol = layout.column(align=True)
+            _prop(gcol, cfg, "hair_use_guide_proxy")
+            if cfg.hair_use_guide_proxy:
+                _prop(gcol, cfg, "hair_max_guide_curves")
+                _prop(gcol, cfg, "hair_guide_points")
+            return
 
         layout.separator()
         col = layout.column(align=True)
@@ -381,8 +436,7 @@ class GPUXPBD_PT_pins(GPUXPBD_PanelBase, bpy.types.Panel):
 
     @classmethod
     def poll(cls, context) -> bool:
-        ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
+        return _is_npanel_sim_object(context.active_object)
 
     def draw(self, context):
         layout = self.layout
@@ -391,11 +445,17 @@ class GPUXPBD_PT_pins(GPUXPBD_PanelBase, bpy.types.Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        _prop_search(layout, cfg, "pin_group", ob, "vertex_groups", text="Pin Vertex Group")
-        missing = _draw_missing_vgroup_alert(layout, ob, cfg.pin_group)
-        col = layout.column(align=True)
-        if cfg.pin_group.strip() and not missing:
-            _prop(col, cfg, "invert_pin")
+        if ob.type == "CURVES":
+            _prop_search(layout, cfg, "pin_group", ob.data, "attributes", text="Pin Point Attribute")
+            col = layout.column(align=True)
+            if cfg.pin_group.strip():
+                _prop(col, cfg, "invert_pin")
+        else:
+            _prop_search(layout, cfg, "pin_group", ob, "vertex_groups", text="Pin Vertex Group")
+            missing = _draw_missing_vgroup_alert(layout, ob, cfg.pin_group)
+            col = layout.column(align=True)
+            if cfg.pin_group.strip() and not missing:
+                _prop(col, cfg, "invert_pin")
         _prop(col, cfg, "hard_pin_mode")
         _prop(col, cfg, "pin_compliance")
 
@@ -452,18 +512,23 @@ class GPUXPBD_PT_collisions(GPUXPBD_PanelBase, bpy.types.Panel):
 
     @classmethod
     def poll(cls, context) -> bool:
-        ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
+        return _is_npanel_sim_object(context.active_object)
 
     def draw(self, context):
         layout = self.layout
-        cfg = context.active_object.gpuxpbd
+        ob = context.active_object
+        cfg = ob.gpuxpbd
         layout.use_property_split = True
         layout.use_property_decorate = False
 
         col = layout.column(align=True)
         _prop(col, cfg, "enable_body_collision")
         if cfg.enable_body_collision:
+            if ob.type == "CURVES":
+                surf = getattr(ob.data, "surface", None)
+                if surf is not None:
+                    surf_txt = tr_iface("Surface Mesh: {name} (auto-included)").format(name=surf.name)
+                    _label(col, surf_txt, raw_dynamic=True, icon="OUTLINER_OB_MESH")
             _prop(col, cfg, "collider_object")
             _prop(col, cfg, "collider_collection")
             _prop(col, cfg, "collision_margin")
@@ -474,7 +539,7 @@ class GPUXPBD_PT_collisions(GPUXPBD_PanelBase, bpy.types.Panel):
         _prop(col, cfg, "enable_self_collision")
         _prop(col, cfg, "collide_other_garments")
         if cfg.enable_self_collision or cfg.collide_other_garments:
-            _prop(col, cfg, "cloth_thickness")
+            _prop(col, cfg, "cloth_thickness", text="Strand Radius" if ob.type == "CURVES" else None)
             _prop(col, cfg, "self_friction")
             _prop(col, cfg, "self_collision_interval")
 
@@ -494,8 +559,7 @@ class GPUXPBD_PT_forces(GPUXPBD_PanelBase, bpy.types.Panel):
 
     @classmethod
     def poll(cls, context) -> bool:
-        ob = context.active_object
-        return ob is not None and ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH" and not has_active_gn_cloth(ob)
+        return _is_npanel_sim_object(context.active_object)
 
     def draw(self, context):
         layout = self.layout

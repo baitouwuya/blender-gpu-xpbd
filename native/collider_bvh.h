@@ -18,7 +18,7 @@ struct HostBvh {
     std::vector<int> left;
     std::vector<int> right;
     std::vector<int> parent;
-    std::vector<int> tri_idx;
+    std::vector<int> tri_idx; // Collider internals store complemented subtree metadata; leaves are nonnegative.
     std::vector<int> tri_to_leaf;
     // Deadlock-free bottom-up level schedule for Vulkan / Metal compute shaders
     std::vector<int> internal_nodes_by_depth;
@@ -257,6 +257,7 @@ struct PreparedColliderTopology {
     int num_weld_verts = 0;
     int num_bvh_nodes = 0;
     int num_comps = 0;
+    int num_solid_comps = 0; // Prefix of closed solids and open components eligible for signed recovery.
     int open_edges = 0;
     int nonmanifold_edges = 0;
     float max_edge = 0.0f;
@@ -265,6 +266,7 @@ struct PreparedColliderTopology {
     std::vector<int> raw_to_weld;
     std::vector<int> tri_adj;
     std::vector<int> tri_open_mask;
+    std::vector<int> component_source_ids; // New CID -> original CID; complement for open topology.
     HostBvh bvh;
 };
 
@@ -485,7 +487,11 @@ inline bool prepare_collider_topology(
         int next_comp_id = 0;
         for (int start = 0; start < num_coll_tris; ++start) {
             if (visited[start]) continue;
-            int cur_comp_id = std::min(next_comp_id++, 0x007FFFFF);
+            if (next_comp_id > 0x007FFFFF) {
+                out_err = "Collider component count exceeds the triangle-mask index capacity";
+                return false;
+            }
+            int cur_comp_id = next_comp_id++;
             comp_tris.clear();
             bfs_q.clear();
             visited[start] = 1;
@@ -651,6 +657,66 @@ inline bool prepare_collider_topology(
             if (occluded) {
                 out.tri_open_mask[t] |= 64;
             }
+        }
+    }
+    // Bit 64 is per face, not per component. Keep closed components eligible
+    // for strand embedding even at creases, and keep signed recovery on open
+    // non-thin components that still have an eligible face.
+    std::vector<uint8_t> flags(out.num_comps, 0);
+    for (int mask : out.tri_open_mask) {
+        auto& f = flags[mask >> 8];
+        if (mask & 7) f |= 1;
+        if ((mask & 192) == 0) f |= 2;
+    }
+    std::vector<int> remap(out.num_comps);
+    out.component_source_ids.reserve(out.num_comps);
+    auto append_component = [&](int cid) {
+        remap[cid] = static_cast<int>(out.component_source_ids.size());
+        out.component_source_ids.push_back((flags[cid] & 1) ? ~cid : cid);
+    };
+    for (int cid = 0; cid < out.num_comps; ++cid) {
+        if ((flags[cid] & 1) == 0) append_component(cid);
+    }
+    for (int cid = 0; cid < out.num_comps; ++cid) {
+        if (flags[cid] == 3) append_component(cid);
+    }
+    out.num_solid_comps = static_cast<int>(out.component_source_ids.size());
+    for (int cid = 0; cid < out.num_comps; ++cid) {
+        if (flags[cid] == 1) append_component(cid);
+    }
+    for (int& mask : out.tri_open_mask) mask = (mask & 255) | (remap[mask >> 8] << 8);
+
+    // Bit 30 tags an exact component ID (bits 0..26) and three subtree flags.
+    // Untagged payloads use bits 0..29 as a no-false-negative query filter.
+    // Keep this encoding in sync with the CUDA and GLSL traversals.
+    static_assert(sizeof(int) == sizeof(uint32_t));
+    constexpr uint32_t homogeneous = 1u << 30;
+    constexpr uint32_t query_eligible = 1u << 29;
+    constexpr uint32_t any_non_solid = 1u << 28;
+    constexpr uint32_t any_solid = 1u << 27;
+    constexpr uint32_t cid_mask = (1u << 27) - 1u;
+    auto child_payload = [&](int node) -> uint32_t {
+        const int tri = out.bvh.tri_idx[node];
+        if (tri < 0) return static_cast<uint32_t>(~tri);
+        const int mask = out.tri_open_mask[tri], cid = mask >> 8;
+        const bool solid = (mask & 192) == 0;
+        // Only closed strand hosts can query non-solid faces in the recovery prefix.
+        const bool eligible = cid < out.num_solid_comps && (solid || out.component_source_ids[cid] >= 0);
+        return homogeneous | static_cast<uint32_t>(cid) | (solid ? any_solid : any_non_solid) |
+               (eligible ? query_eligible : 0u);
+    };
+    auto query_bits = [](uint32_t payload) {
+        if ((payload & homogeneous) == 0u) return payload;
+        return (payload & query_eligible) != 0u ? 1u << ((payload & cid_mask) % 30u) : 0u;
+    };
+    // Preorder puts both children after their parent.
+    for (int node = out.num_bvh_nodes - 1; node >= 0; --node) {
+        if (out.bvh.tri_idx[node] < 0) {
+            const uint32_t l = child_payload(out.bvh.left[node]);
+            const uint32_t r = child_payload(out.bvh.right[node]);
+            const uint32_t payload = ((l & r & homogeneous) != 0u && ((l ^ r) & cid_mask) == 0u)
+                ? (l | r) : (query_bits(l) | query_bits(r));
+            out.bvh.tri_idx[node] = ~static_cast<int>(payload);
         }
     }
     return true;

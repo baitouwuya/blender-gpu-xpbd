@@ -11,10 +11,19 @@
 #include "vulkan_backend.h"
 
 #include <atomic>
+#include <bit>
+#include <cstddef>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
+
+static_assert(GPUXPBD_ABI_VERSION == 102);
+static_assert(sizeof(GpuXpbdParams) == 168 && sizeof(GpuXpbdGarmentConfig) == 160);
+static_assert(sizeof(GpuXpbdStats) == 68 && sizeof(GpuXpbdForceEffector) == 64);
+static_assert(offsetof(GpuXpbdGarmentConfig, rest_volume) == 156);
+static_assert(std::bit_cast<uint32_t>(strand_rest_volume_tag) == 0xb3800000u);
 
 static std::atomic<int> g_live_sessions{0};
 
@@ -123,7 +132,7 @@ static void* create_solver_with_backend(
     int backend_pref
 ) {
     if (num_render_verts <= 0 || !rest_positions || num_tris <= 0 || !tri_indices) {
-        g_last_error = "Invalid garment mesh topology (verts or triangles empty)";
+        g_last_error = "Invalid garment topology (vertices or primitives empty)";
         return nullptr;
     }
 
@@ -149,6 +158,7 @@ static void* create_solver_with_backend(
     c.num_cloth_components = topo.num_components;
     c.cloth_avg_edge = topo.cloth_avg_edge;
     c.cloth_max_tri_radius = topo.cloth_max_tri_radius;
+    c.garment_is_strand = topo.garment_is_strand;
     c.garment_avg_edge = topo.garment_avg_edge;
     c.garment_ref_vert = topo.garment_ref_vert;
     c.garment_rest_vol = topo.garment_rest_vol;
@@ -163,7 +173,8 @@ static void* create_solver_with_backend(
     c.init_default_params();
     c.host_garments.resize(topo.num_garments);
     for (int g = 0; g < topo.num_garments; ++g) {
-        c.host_garments[g] = params_to_garment_config(c.params, c.garment_avg_edge[g], c.garment_rest_vol[g]);
+        c.host_garments[g] = params_to_garment_config(c.params);
+        c.apply_garment_topology(g, c.host_garments[g]);
     }
 
     PreparedColliderTopology coll_prep;
@@ -177,11 +188,16 @@ static void* create_solver_with_backend(
         c.num_weld_coll_verts = coll_prep.num_weld_verts;
         c.num_bvh_nodes = coll_prep.num_bvh_nodes;
         c.num_coll_comps = coll_prep.num_comps;
+        c.num_solid_comps = coll_prep.num_solid_comps;
         c.collider_open_edges = coll_prep.open_edges;
         c.collider_nonmanifold_edges = coll_prep.nonmanifold_edges;
         c.collider_max_edge = coll_prep.max_edge;
         c.collider_avg_edge = coll_prep.avg_edge;
         c.bvh_level_offsets = coll_prep.bvh.level_offsets;
+    }
+    if (c.cloth_component_words() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        g_last_error = "Cloth-side component buffer exceeds the GPU index capacity";
+        return nullptr;
     }
 
     const PreparedColliderTopology* coll_ptr = has_coll ? &coll_prep : nullptr;
@@ -596,8 +612,9 @@ GPUXPBD_API int gpuxpbd_set_params(void* handle, const GpuXpbdParams* params) {
     }
     if (!s->common.using_explicit_garments && changed) {
         for (int g = 0; g < s->common.num_garments; ++g) {
-            float rvol = (g < static_cast<int>(s->common.garment_rest_vol.size())) ? s->common.garment_rest_vol[g] : 0.0f;
-            s->common.host_garments[g] = params_to_garment_config(*params, s->common.garment_avg_edge[g], rvol);
+            auto& gc = s->common.host_garments[g];
+            gc = params_to_garment_config(*params);
+            s->common.apply_garment_topology(g, gc);
         }
         if (!s->backend->upload_garment_configs(s->common, true)) return 0;
     }
@@ -622,8 +639,7 @@ GPUXPBD_API int gpuxpbd_set_garment_configs(
     std::vector<GpuXpbdGarmentConfig> next(num_garments);
     for (int g = 0; g < num_garments; ++g) {
         next[g] = configs[g];
-        next[g].avg_edge_length = s->common.garment_avg_edge[g];
-        next[g].rest_volume = (g < static_cast<int>(s->common.garment_rest_vol.size())) ? s->common.garment_rest_vol[g] : 0.0f;
+        s->common.apply_garment_topology(g, next[g]);
     }
 
     bool changed = (!s->common.using_explicit_garments) ||

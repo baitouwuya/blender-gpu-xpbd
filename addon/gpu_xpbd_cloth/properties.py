@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth & Garment Solver (v0.2.4).
+Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth, Hair & Garment Solver (v0.2.5).
 """
 
 from __future__ import annotations
@@ -17,20 +17,24 @@ from bpy.props import (
 )
 
 from .core.binding import GpuXpbdGarmentConfig, GpuXpbdParams
+from .core.hair_guides import DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES
 from .core.mac_adapter import backend_enum_items
 from .i18n import ADDON_DOMAIN, LANGUAGE_ENUM_ITEMS, make_translated_enum_callback
-from .presets import FABRIC_PRESETS, PRESET_ENUM_ITEMS
+from .presets import FABRIC_PRESETS, HAIR_PRESETS, HAIR_PRESET_ENUM_ITEMS, PRESET_ENUM_ITEMS
 
 ROLE_ENUM_ITEMS = [
     ("NONE", "None", "Not participating in GPU XPBD cloth simulation"),
     ("CLOTH", "Cloth Garment", "Simulated on GPU via XPBD solver (CUDA / Metal / Vulkan)"),
+    ("HAIR", "Hair / Fur Curves", "Simulated 3D hair, fur, or curve strands on GPU via XPBD elastic rods (CUDA / Metal / Vulkan)"),
     ("COLLIDER", "Collision Obstacle", "Deforming/animated body or obstacle mesh"),
 ]
 
 _ROLE_ITEMS_CB = make_translated_enum_callback("role", ROLE_ENUM_ITEMS)
 _PRESET_ITEMS_CB = make_translated_enum_callback("fabric_preset", PRESET_ENUM_ITEMS)
+_HAIR_PRESET_ITEMS_CB = make_translated_enum_callback("hair_preset", HAIR_PRESET_ENUM_ITEMS)
 _BACKEND_ITEMS_CB = make_translated_enum_callback("compute_backend", backend_enum_items())
 _DEFAULT_PRESET_INDEX = [k for k, _lbl, _desc in PRESET_ENUM_ITEMS].index("COTTON")
+_DEFAULT_HAIR_PRESET_INDEX = [k for k, _lbl, _desc in HAIR_PRESET_ENUM_ITEMS].index("WAVY_LOCKS")
 
 
 def _on_preset_changed(self, _context) -> None:
@@ -50,12 +54,42 @@ def _on_preset_changed(self, _context) -> None:
     self.air_lift = preset["air_lift"]
 
 
+def _on_hair_preset_changed(self, _context) -> None:
+    preset = HAIR_PRESETS.get(self.hair_preset)
+    if not preset:
+        return
+    self.fabric_density = preset["fabric_density"]
+    self.stretch_compliance = preset["stretch_compliance"]
+    self.bend_compliance = preset["bend_compliance"]
+    self.hair_root_stiffness = preset["hair_root_stiffness"]
+    self.hair_shape_retention = preset["hair_shape_retention"]
+    self.hair_tip_taper = preset["hair_tip_taper"]
+    self.damping = preset["damping"]
+    self.cloth_thickness = preset["cloth_thickness"]
+    self.body_friction = preset["body_friction"]
+    self.self_friction = preset["self_friction"]
+    self.shrink_factor = preset["shrink_factor"]
+    self.tether_max_scale = preset["tether_max_scale"]
+    self.air_drag = preset["air_drag"]
+    self.air_lift = preset["air_lift"]
+    self.pin_compliance = 0.05
+    self.constraint_damping = 0.15
+
+
+def _on_role_changed(self, context) -> None:
+    if self.role == "HAIR":
+        _on_hair_preset_changed(self, context)
+        if abs(float(self.collision_margin) - 0.008) < 1e-6:
+            self.collision_margin = 0.004
+
+
 class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
     role: EnumProperty(
         name="Physics Role",
-        description="Assign this mesh as a GPU simulated garment or collision obstacle",
+        description="Assign this object as a GPU simulated cloth garment, hair/fur groom, or collision obstacle",
         items=_ROLE_ITEMS_CB,
         default=0,
+        update=_on_role_changed,
     )
 
     collider_enabled: BoolProperty(
@@ -91,6 +125,68 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         items=_PRESET_ITEMS_CB,
         default=_DEFAULT_PRESET_INDEX,
         update=_on_preset_changed,
+    )
+    hair_preset: EnumProperty(
+        name="Hair Preset",
+        description="Select a calibrated hair, fur, or bristle rod physics preset",
+        items=_HAIR_PRESET_ITEMS_CB,
+        default=_DEFAULT_HAIR_PRESET_INDEX,
+        update=_on_hair_preset_changed,
+    )
+    hair_root_stiffness: FloatProperty(
+        name="Root Stiffness",
+        description="How strongly hair roots hold their groomed scalp departure angle and follow head rotation (0 = free ball joint, 1 = stiff root hold)",
+        default=0.72,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+    )
+    hair_root_pin_points: IntProperty(
+        name="Pinned Root Points",
+        description="Number of kinematically locked control points at the root of each hair curve (1 = scalp root point)",
+        default=1,
+        min=1,
+        max=6,
+    )
+    hair_shape_retention: FloatProperty(
+        name="Groom Shape Retention",
+        description="Gentle compliant attraction toward the posed rest groom silhouette along each strand (0 = pure free swing, higher = stronger style memory)",
+        default=0.06,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+    )
+    hair_tip_taper: FloatProperty(
+        name="Root-to-Tip Taper",
+        description="Natural mass and collision radius taper from root (1.0) toward tip (1.0 - taper) for whippy tips and stable roots",
+        default=0.60,
+        min=0.0,
+        max=0.95,
+        subtype="FACTOR",
+    )
+    hair_deform_on_surface: BoolProperty(
+        name="Follow Surface Mesh",
+        description="Automatically deform rest hair curves with their attached animated/skinned Surface mesh and collide against it",
+        default=True,
+    )
+    hair_use_guide_proxy: BoolProperty(
+        name="Guide Proxy",
+        description="Simulate representative guides when the groom exceeds the guide budget",
+        default=True,
+    )
+    hair_max_guide_curves: IntProperty(
+        name="Max Guide Curves",
+        description="Maximum number of curves simulated in Guide Proxy mode",
+        default=DEFAULT_MAX_GUIDES,
+        min=64,
+        max=32768,
+    )
+    hair_guide_points: IntProperty(
+        name="Points per Guide",
+        description="Number of simulated control points on each guide curve",
+        default=DEFAULT_GUIDE_POINTS,
+        min=4,
+        max=64,
     )
 
     # Solver Quality & Substeps
@@ -403,7 +499,7 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         name="Cloth Half-Thickness",
         description="Particle collision radius (self-collision separation = 2x thickness)",
         default=0.0035,
-        min=0.0003,
+        min=0.0002,
         max=0.05,
         precision=4,
         subtype="DISTANCE",
