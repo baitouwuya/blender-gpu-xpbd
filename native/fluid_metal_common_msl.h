@@ -25,26 +25,33 @@ static_assert(offsetof(DispatchParams, grid) == 0 && offsetof(DispatchParams, gr
               offsetof(DispatchParams, xsph_blend) == 84 && offsetof(DispatchParams, vort_eps_dt) == 88);
 
 // Stable slot numbers in the kernel signatures below and in the other fragments.
-// Bin receives whatever position buffer is being binned in buf_pred. Body
-// projection works in place on buf_corrected, before the two predictions swap.
-// Inflow reads and writes buf_pos, but its bin list only references pre-inflow
-// active slots, never the free slots being populated by that dispatch.
+// Bin receives the current position buffer in buf_pred. All sorted buffers
+// are scratch; the fixed particle slots and prediction/velocity swaps remain
+// canonical. Cell starts has a terminal entry containing the active count.
 enum BufferIndex : unsigned {
     buf_params = 0, buf_active = 1, buf_pos = 2, buf_vel = 3, buf_pred = 4,
-    buf_corrected = 5, buf_lambda = 6, buf_delta = 7, buf_heads = 8, buf_links = 9,
+    buf_corrected = 5, buf_lambda = 6, buf_pos_delta = 7, buf_cell_counts = 8, buf_slot_bin = 9,
     buf_free_slots = 10, buf_free_top = 11, buf_outflows = 12, buf_samples = 13,
     buf_bvh_nodes = 14, buf_tris = 15, buf_bodies = 16, buf_sdf_pool = 17,
-    buf_status = 18, buf_omega = 19, buf_out_vel = 20,
+    buf_status = 18, buf_omega = 19, buf_out_vel = 20, buf_cell_starts = 21,
+    buf_sorted_slots = 22, buf_sorted_pos = 23, buf_sorted_vel = 24, buf_block_offsets = 25,
 };
 
+// Both scan levels dispatch exactly eight 32-wide SIMD groups per block.
+inline constexpr unsigned scan_threads = 256;
+inline constexpr unsigned scan_tile = 4 * scan_threads;
+inline constexpr unsigned scan_max_blocks = 16 * scan_threads;
+static_assert(GPUXPBD_FLUID_MAX_CELLS <= scan_tile * scan_max_blocks);
+
 // Concatenate common_msl, particles_msl, bodies_msl in that order. Use MSL 3.0
-// and safe/precise math. The host clears heads to -1 before each bin and status
+// and safe/precise math. The host clears cell counts before each bin and status
 // to zero before the frame, and orders dependent dispatches (including fills).
 // Bind every declared argument; dummy storage for count-zero scene buffers and
 // the disabled vorticity input is never dereferenced. CPU readback after GPU
 // completion handles world-space fma, inactive slots, counts and body poses.
 inline constexpr char common_msl[] = R"MSL(
 #include <metal_stdlib>
+#include <metal_simdgroup>
 using namespace metal;
 
 struct FluidMat3 { float m[9]; };
@@ -158,7 +165,7 @@ PARAM_OFFSET(obs_clearance, 76); PARAM_OFFSET(obs_friction, 80); PARAM_OFFSET(xs
 
 constant int FLUID_BODY_SPHERE = 0;
 constant uint FLUID_TRI_CLOSED_SOLID = 1u;
-constant int FLUID_MAX_CELL_SCAN = 256;
+constant uint FLUID_MAX_CELL_SCAN = 256u;
 constant float SUPPORT_R2 = 4.0f;
 constant float INV_H = 0.5f;
 constant float INV_H2 = INV_H * INV_H;
@@ -247,6 +254,8 @@ inline float3 wall_velocity(float3 v, float3 p, float3 size, float r = WALL_CLEA
 inline int3 cell_coord(float3 p, FluidGrid grid) {
     return clamp(int3(floor(p * INV_H)), int3(0), int3(grid.nx, grid.ny, grid.nz) - 1);
 }
+
+inline uint grid_cells(FluidGrid grid) { return uint(grid.nx * grid.ny * grid.nz); }
 
 inline float3 closest_point_triangle(float3 p, float3 a, float3 b, float3 c, thread bool& interior) {
     const float3 ab = b - a, ac = c - a, ap = p - a;
@@ -377,40 +386,39 @@ inline float3 project_obstacles_and_box(
     return q;
 }
 
-struct Neighbors {
-    int nx, nxy, x0, y0, x1, y1, z1, x, y, z, id, count;
+struct NeighborRanges {
+    uint row, nx, plane_step, width, x, y0, y1, z1, y, z;
 };
 
-inline Neighbors neighbors(float3 p, FluidGrid grid) {
+inline NeighborRanges neighbors(float3 p, FluidGrid grid) {
     const int3 c = cell_coord(p, grid);
     const int3 lo = max(int3(0), c - 1);
     const int3 hi = min(c + 1, int3(grid.nx, grid.ny, grid.nz) - 1);
-    return {grid.nx, grid.nx * grid.ny, lo.x, lo.y, hi.x, hi.y, hi.z, lo.x, lo.y, lo.z, -1, 0};
+    return {uint(lo.x + grid.nx * (lo.y + grid.ny * lo.z)), uint(grid.nx),
+            uint(grid.nx * (grid.ny - (hi.y - lo.y))), uint(hi.x - lo.x + 1),
+            0u, uint(lo.y), uint(hi.y), uint(hi.z), uint(lo.y), uint(lo.z)};
 }
 
-inline int take_neighbor(thread Neighbors& n, const device atomic_int* heads, const device int* links) {
-    // Bound traversal, not insertion. Preserve x-fastest cell order and the
-    // first 256 links per cell (including self if the chain contains it).
-    while (n.id < 0 || n.count >= FLUID_MAX_CELL_SCAN) {
-        if (n.z > n.z1) return -1;
-        n.id = atomic_load_explicit(heads + n.x + n.nx * n.y + n.nxy * n.z, memory_order_relaxed);
-        n.count = 0;
-        if (++n.x > n.x1) {
-            n.x = n.x0;
-            if (++n.y > n.y1) { n.y = n.y0; ++n.z; }
-        }
+inline uint2 take_range(thread NeighborRanges& n, const device uint* starts) {
+    const uint begin = starts[n.row + n.x];
+    const uint end = starts[n.row + n.width];
+    // A short x-run cannot contain an overflowing cell. Otherwise split in
+    // x-fastest order and cap each cell separately (self consumes an entry).
+    if (end - begin > FLUID_MAX_CELL_SCAN && n.x + 1u < n.width) {
+        return uint2(begin, min(starts[n.row + ++n.x], begin + FLUID_MAX_CELL_SCAN));
     }
-    ++n.count;
-    const int j = n.id;
-    n.id = links[j];
-    return j;
+    n.x = 0;
+    if (++n.y > n.y1) { n.y = n.y0; ++n.z; n.row += n.plane_step; }
+    else n.row += n.nx;
+    return uint2(begin, min(end, begin + FLUID_MAX_CELL_SCAN));
 }
 
 inline float poly6_base(float r2) { return fmax(0.0f, 1.0f - r2 * INV_H2); }
 
 // The stencil gathers cull outside-support distances before calling this.
-inline float3 spiky_gradient(float3 r, float r2, int i, int j) {
+inline float3 spiky_gradient(float3 r, float r2, int i, uint j_sorted, const device uint* sorted_slots) {
     if (r2 < 1e-10f) {
+        const int j = int(sorted_slots[j_sorted]);
         const uint lo = uint(min(i, j)), hi = uint(max(i, j));
         const uint hash = lo * 1664525u + hi * 1013904223u;
         const float s = ((i < j) != ((hash & 0x80u) != 0u)) ? -SPIKY_GRAD_SCALE : SPIKY_GRAD_SCALE;
