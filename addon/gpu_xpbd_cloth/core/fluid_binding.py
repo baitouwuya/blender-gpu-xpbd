@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Optional CUDA liquid API (ABI v3), versioned independently of the cloth ABI."""
+"""Native Metal/CUDA liquid API (ABI v3), versioned independently of the cloth ABI."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ FLUID_MAX_CELLS = 4 * 1024 * 1024
 FLUID_MAX_BODIES = 16
 FLUID_MAX_OUTFLOWS = 16
 FLUID_ABI_VERSION = 3
+FLUID_BACKEND_NAME = "Metal" if sys.platform == "darwin" else "CUDA"
 FLUID_MIN_SPHERE_RADIUS = 2.0  # In particle spacings, as in fluid_types.h.
 FLUID_SPHERE_CLEARANCE = 0.5
 FLUID_OBSTACLE_CLEARANCE = 0.5
@@ -197,6 +198,8 @@ class FluidOutflow(C.Structure):
 def fluid_library_path() -> Path | None:
     if sys.platform == "win32":
         name = "gpu_xpbd_fluid.dll"
+    elif sys.platform == "darwin":
+        name = "libgpu_xpbd_fluid.dylib"
     elif sys.platform.startswith("linux"):
         name = "libgpu_xpbd_fluid.so"
     else:
@@ -208,9 +211,9 @@ def fluid_library_path() -> Path | None:
 def _load_fluid_library() -> C.CDLL:
     path = fluid_library_path()
     if path is None or not path.is_file():
-        raise RuntimeError("CUDA liquid module is not available for this installation")
+        raise RuntimeError(f"{FLUID_BACKEND_NAME} liquid module is not available for this installation")
     lib = C.CDLL(str(path))
-    incompatible = "Incompatible CUDA liquid module; rebuild with python build.py --fluid-only"
+    incompatible = f"Incompatible {FLUID_BACKEND_NAME} liquid module; rebuild with python build.py --fluid-only"
     abi_version = getattr(lib, "gpuxpbd_fluid_abi_version", None)
     if abi_version is None:
         raise RuntimeError(incompatible)
@@ -262,35 +265,38 @@ def _load_fluid_library() -> C.CDLL:
     for name, restype, argtypes in signatures:
         fn = getattr(lib, f"gpuxpbd_fluid_{name}", None)
         if fn is None:
-            raise RuntimeError(f"Invalid CUDA liquid module: missing {name} export")
+            raise RuntimeError(f"Invalid {FLUID_BACKEND_NAME} liquid module: missing {name} export")
         fn.restype = restype
         fn.argtypes = argtypes
 
-    if (
-        lib.gpuxpbd_fluid_sizeof_params() != C.sizeof(FluidParams)
-        or lib.gpuxpbd_fluid_sizeof_body_desc() != C.sizeof(FluidBodyDesc)
-        or lib.gpuxpbd_fluid_sizeof_body_pose() != C.sizeof(FluidBodyPose)
-        or lib.gpuxpbd_fluid_sizeof_emitter_sample() != C.sizeof(FluidEmitterSample)
-        or lib.gpuxpbd_fluid_sizeof_outflow() != C.sizeof(FluidOutflow)
-        or lib.gpuxpbd_fluid_max_particles() != FLUID_MAX_PARTICLES
+    for name, record, size in (
+        ("params", FluidParams, 88),
+        ("body_desc", FluidBodyDesc, 68),
+        ("body_pose", FluidBodyPose, 28),
+        ("emitter_sample", FluidEmitterSample, 32),
+        ("outflow", FluidOutflow, 56),
     ):
+        if C.sizeof(record) != size or getattr(lib, f"gpuxpbd_fluid_sizeof_{name}")() != size:
+            raise RuntimeError(incompatible)
+    if lib.gpuxpbd_fluid_max_particles() != FLUID_MAX_PARTICLES:
         raise RuntimeError(incompatible)
     return lib
 
 
 def _native_error(lib: C.CDLL) -> RuntimeError:
-    msg = lib.gpuxpbd_fluid_last_error() or b"CUDA liquid failed"
-    return RuntimeError(msg.decode("utf-8", errors="replace"))
+    msg = lib.gpuxpbd_fluid_last_error()
+    return RuntimeError(msg.decode("utf-8", errors="replace") if msg else f"{FLUID_BACKEND_NAME} liquid failed")
 
 
 def require_cuda_liquid() -> None:
+    """Require the platform's liquid backend; the historical name is part of the Python API."""
     lib = _load_fluid_library()
     if not lib.gpuxpbd_fluid_available():
         raise _native_error(lib)
 
 
 class GpuFluidSolver:
-    """CUDA XPBD liquid session supporting static BVH obstacles, 6-DOF bodies, and inflow/outflow."""
+    """GPU XPBD liquid session supporting static BVH obstacles, 6-DOF bodies, and inflow/outflow."""
 
     _handle = None
 
@@ -456,7 +462,7 @@ class GpuFluidSolver:
 
     def step(self, out: np.ndarray | None = None, *, frame_index: int | None = None) -> np.ndarray:
         if not self._handle:
-            raise RuntimeError("CUDA liquid session is closed")
+            raise RuntimeError(f"{FLUID_BACKEND_NAME} liquid session is closed")
         if out is None:
             out = np.empty((self.count, 3), dtype=np.float32)
         if (

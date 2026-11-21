@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Blender input, fixed-slot cache, 6-DOF rigid body publishing, and surface display for CUDA liquid."""
+"""Blender input, fixed-slot cache, 6-DOF rigid body publishing, and surface display for GPU liquid."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 from .fluid_binding import (
+    FLUID_BACKEND_NAME,
     FLUID_INACTIVE_Z,
     FLUID_MAX_BODIES,
     FLUID_MAX_CELLS,
@@ -642,12 +643,12 @@ def _publish_rigid_body(
 
 
 class LiquidBake:
-    """Own a synchronous CUDA session plus a provisional cache until publishing its output."""
+    """Own a synchronous GPU session plus a provisional cache until publishing its output."""
 
     def __init__(self, context, cfg) -> None:
         scene = context.scene
         if not bpy.data.is_saved:
-            raise ValueError("Save the blend file before baking CUDA liquid")
+            raise ValueError(f"Save the blend file before baking {FLUID_BACKEND_NAME} liquid")
 
         has_source = cfg.source is not None
         inflow_objs: list[bpy.types.Object] = []

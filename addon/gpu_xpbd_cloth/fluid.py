@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""CUDA liquid domain setup, 6-DOF rigid/obstacle/emitter controls, and cancellable cache bake."""
+"""GPU liquid domain setup, 6-DOF rigid/obstacle/emitter controls, and cancellable cache bake."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from bpy.props import BoolProperty, FloatProperty, FloatVectorProperty, IntPrope
 from mathutils import Vector
 
 from .core.fluid_binding import (
+    FLUID_BACKEND_NAME,
     FLUID_MAX_DENSITY_RATIO,
     FLUID_MAX_PARTICLES,
     FLUID_MIN_DENSITY_RATIO,
@@ -393,8 +394,8 @@ def cancel_active_liquid_bake() -> None:
 
 class GPUXPBD_OT_bake_liquid(bpy.types.Operator):
     bl_idname = "gpuxpbd.bake_liquid"
-    bl_label = "Bake CUDA Liquid"
-    bl_description = "Solve the scene frame range on CUDA and create a new cached liquid object"
+    bl_label = f"Bake {FLUID_BACKEND_NAME} Liquid"
+    bl_description = f"Solve the scene frame range on {FLUID_BACKEND_NAME} and create a new cached liquid object"
     bl_options = {"REGISTER", "UNDO"}
 
     _bake = None
@@ -405,7 +406,7 @@ class GPUXPBD_OT_bake_liquid(bpy.types.Operator):
     def poll(cls, context):
         cfg = context.scene.gpuxpbd_liquid
         if not bpy.data.is_saved:
-            cls.poll_message_set("Save the blend file before baking CUDA liquid")
+            cls.poll_message_set(f"Save the blend file before baking {FLUID_BACKEND_NAME} liquid")
             return False
         if _active_bake is not None or context.scene.gpuxpbd.bake_running or context.scene.gpuxpbd.live_running:
             cls.poll_message_set("Another XPBD simulation is running")
@@ -504,7 +505,7 @@ class GPUXPBD_OT_bake_liquid(bpy.types.Operator):
 
 class GPUXPBD_PT_liquid(GPUXPBD_PanelBase, bpy.types.Panel):
     bl_idname = "GPUXPBD_PT_liquid"
-    bl_label = "CUDA Liquid"
+    bl_label = f"{FLUID_BACKEND_NAME} Liquid"
     bl_options = {"DEFAULT_CLOSED"}
     bl_order = 10
 
@@ -520,7 +521,7 @@ class GPUXPBD_PT_liquid(GPUXPBD_PanelBase, bpy.types.Panel):
         settings = layout.column(align=True)
         path = fluid_library_path()
         if path is None or not path.is_file():
-            _label(settings, "CUDA liquid module unavailable", icon="ERROR")
+            _label(settings, f"{FLUID_BACKEND_NAME} liquid module unavailable", icon="ERROR")
             settings.enabled = False
 
         _prop(settings, cfg, "source")
@@ -576,7 +577,7 @@ class GPUXPBD_PT_liquid(GPUXPBD_PanelBase, bpy.types.Panel):
             _prop(row_rb, cfg, "body_friction")
 
         settings.separator()
-        _op(settings, "gpuxpbd.bake_liquid", text="Bake CUDA Liquid", icon="MOD_FLUID")
+        _op(settings, GPUXPBD_OT_bake_liquid.bl_idname, text=GPUXPBD_OT_bake_liquid.bl_label, icon="MOD_FLUID")
 
         result = cfg.result
         if result is not None and result.name in context.scene.objects:

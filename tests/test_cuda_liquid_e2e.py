@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""blender -b --factory-startup --python-exit-code 1 --python tests/test_cuda_liquid_e2e.py"""
+"""Liquid v3 on Metal (macOS) or CUDA (Windows/Linux).
+
+blender -b --factory-startup --python-exit-code 1 --python tests/test_cuda_liquid_e2e.py
+"""
 
 import math
 import struct
@@ -17,12 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 
 import gpu_xpbd_cloth
 from gpu_xpbd_cloth.core.fluid_binding import (
+    FLUID_BACKEND_NAME,
     FluidEmitterSample,
     FluidMeshBody,
     FluidOutflow,
     FluidParams,
     FluidSphere,
     GpuFluidSolver,
+    fluid_library_path,
     require_cuda_liquid,
 )
 from gpu_xpbd_cloth.core.fluid_scene import DISPLAY_MODIFIER, LiquidBake, domain_bounds, liquid_display_input, sample_liquid_volume
@@ -73,9 +78,16 @@ def make_box_mesh(bmin, bmax, euler=(0.0, 0.0, 0.0), pivot=(0.0, 0.0, 0.0)):
 
 
 def test_gpu():
+    if sys.platform == "darwin":
+        assert FLUID_BACKEND_NAME == "Metal"
+        path = fluid_library_path()
+        assert path is not None and path.name == "libgpu_xpbd_fluid.dylib" and path.is_file(), path
     require_cuda_liquid()
+    print(f"[PASS] {FLUID_BACKEND_NAME} liquid library and ABI v3 ready")
     p = FluidParams(0.1, 1 / 24, (-1, -1, -1), (1, 1, 1), (0, 0, -9.81), (0.3, 0, 0), 1e-6, 0.08, 5, 3)
     start = np.array([[0.0, 0, 0.45]], dtype=np.float32)
+    require_error(lambda: GpuFluidSolver(start, p, capacity=300_001), "Expected 1 to 300000 liquid particle capacity")
+    print(f"[PASS] {FLUID_BACKEND_NAME} rejects more than 300,000 particle slots")
     with GpuFluidSolver(start, p) as solver:
         for _ in range(4):
             out = solver.step()
@@ -108,7 +120,7 @@ def test_gpu():
     with GpuFluidSolver(compressed, p) as solver:
         soft = solver.step()
     initial_rho, firm_rho, soft_rho = map(peak_density, (compressed, firm, soft))
-    print(f"CUDA compressed block (density/rest): initial {initial_rho:.3f}, firm {firm_rho:.3f}, soft {soft_rho:.3f}")
+    print(f"{FLUID_BACKEND_NAME} compressed block (density/rest): initial {initial_rho:.3f}, firm {firm_rho:.3f}, soft {soft_rho:.3f}")
     assert initial_rho > 3 and firm_rho < initial_rho * 0.6 and soft_rho > firm_rho * 1.5
 
     # Zero rest-lattice drift on an uncompressed cubic lattice (including exposed free-surface faces)
@@ -156,7 +168,7 @@ def test_gpu():
     ke_damped = measure_eddy_energy(p_vort0)
     ke_confined = measure_eddy_energy(p_vort1)
     assert ke_confined > ke_damped * 1.08 and ke_damped > 0.0, (ke_damped, ke_confined)
-    print(f"[PASS] CUDA Spiky PBF, zero rest-drift, 200-coincident stability & vorticity KE ({ke_damped:.3f} -> {ke_confined:.3f})")
+    print(f"[PASS] {FLUID_BACKEND_NAME} Spiky PBF, zero rest-drift, 200-coincident stability & vorticity KE ({ke_damped:.3f} -> {ke_confined:.3f})")
 
 
 def test_sphere_contact():
@@ -176,7 +188,7 @@ def test_sphere_contact():
     require_error(lambda: GpuFluidSolver(point, p, FluidSphere((0, 0, 0), 0.225, math.nan)), "density ratio")
     require_error(lambda: GpuFluidSolver(point, p, FluidSphere((0.9, 0, 0), 0.225, 0.35)), "fit inside the domain")
     require_error(lambda: GpuFluidSolver(np.zeros((1, 3), dtype=np.float32), p, body), "must not intersect")
-    print("[PASS] CUDA sphere input validation and reciprocal, mass-weighted particle contact")
+    print(f"[PASS] {FLUID_BACKEND_NAME} sphere input validation and reciprocal, mass-weighted particle contact")
 
 
 def test_sphere_buoyancy():
@@ -211,7 +223,7 @@ def test_sphere_buoyancy():
     assert floating.mean() > light[:24].min() + 0.08, light
     assert 0.90 < floating.mean() < 1.25 and floating.std() < 0.09, floating
     assert submerged.max() < radius + 0.05, submerged
-    print(f"[PASS] CUDA pool displacement and support: light {floating.mean():.3f}, heavy {submerged.mean():.3f}")
+    print(f"[PASS] {FLUID_BACKEND_NAME} pool displacement and support: light {floating.mean():.3f}, heavy {submerged.mean():.3f}")
 
 
 def test_static_obstacles():
@@ -246,7 +258,7 @@ def test_static_obstacles():
         plane_signed = (2.0 * out_slick[above_mask, 0] + 3.0 * out_slick[above_mask, 2] - 0.05) / math.sqrt(13.0)
         assert float(plane_signed.min()) >= 0.40 * spacing, float(plane_signed.min())
     assert float(out_slick[:, 0].mean()) > float(out_rough[:, 0].mean()) + 0.12, (out_slick[:, 0].mean(), out_rough[:, 0].mean())
-    print(f"[PASS] CUDA static BVH open-shell ramp deflection & friction (slick X={out_slick[:,0].mean():.3f}, rough X={out_rough[:,0].mean():.3f})")
+    print(f"[PASS] {FLUID_BACKEND_NAME} static BVH open-shell ramp deflection & friction (slick X={out_slick[:,0].mean():.3f}, rough X={out_rough[:,0].mean():.3f})")
 
 
 def test_6dof_rigid_torque_and_multibody():
@@ -287,7 +299,7 @@ def test_6dof_rigid_torque_and_multibody():
     sqx, sqy, sqz, sqw = _stone_q
     rot_m = np.asarray(Matrix.Identity(3) if sqw > 0.9999 else Vector((sqw, sqx, sqy, sqz)), dtype=np.float32)
     assert np.count_nonzero(np.linalg.norm(final_water - np.asarray(stone_pos), axis=1) < 0.15) == 0
-    print(f"[PASS] CUDA 6-DOF mesh torque (qy={qy:.3f}), hydrostatic righting (Z={plank_pos[2]:.3f}) & heavy sink (Z={stone_pos[2]:.3f})")
+    print(f"[PASS] {FLUID_BACKEND_NAME} 6-DOF mesh torque (qy={qy:.3f}), hydrostatic righting (Z={plank_pos[2]:.3f}) & heavy sink (Z={stone_pos[2]:.3f})")
 
 
 def test_inflow_and_outflow_recycling():
@@ -319,7 +331,7 @@ def test_inflow_and_outflow_recycling():
         assert counts[0] >= 9
         assert max(counts) < 250, f"Slot recycling failed; active_count hit {max(counts)}"
         assert 40 < counts[-1] < 220, counts[-10:]
-    print(f"[PASS] CUDA continuous inflow & race-free outflow slot recycling (steady active={counts[-1]}/260 over 70 frames)")
+    print(f"[PASS] {FLUID_BACKEND_NAME} continuous inflow & race-free outflow slot recycling (steady active={counts[-1]}/260 over 70 frames)")
 
 
 def points_at(obj):
@@ -653,7 +665,7 @@ if __name__ == "__main__":
     test_inflow_and_outflow_recycling()
     gpu_xpbd_cloth.register()
     try:
-        directory = Path(tempfile.mkdtemp(prefix="cuda-liquid-e2e-"))
+        directory = Path(tempfile.mkdtemp(prefix=f"{FLUID_BACKEND_NAME.lower()}-liquid-e2e-"))
         test_bake(directory)
         test_sphere_bake(directory)
         test_full_v3_blender_bake(directory)
