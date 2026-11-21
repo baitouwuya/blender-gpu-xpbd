@@ -10,6 +10,7 @@ Cross-Platform Multi-Backend Build Script for CUDA + Vulkan (+ macOS Metal slot)
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import os
 import re
@@ -18,15 +19,20 @@ import struct
 import subprocess
 import sys
 import tempfile
-import tomllib
 import zipfile
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # macOS Command Line Tools can ship Python 3.9.
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parent
 NATIVE_DIR = ROOT / "native"
 ADDON_DIR = ROOT / "addon" / "gpu_xpbd_cloth"
 BIN_DIR = ADDON_DIR / "bin"
 BUILD_TMP = ROOT / "build"
+MACOS_FLUID_LIBRARY = "libgpu_xpbd_fluid.dylib"
 
 VULKAN_SHADER_KERNELS: list[tuple[str, str]] = [
     ("gather_pins", "KERNEL_GATHER_PINS"),
@@ -639,7 +645,19 @@ def build_cuda_header() -> tuple[int, int]:
 
 
 def build_fluid_library() -> Path:
-    """Build the optional CUDA liquid module without replacing the cloth library or shaders."""
+    """Build the native liquid module without replacing the cloth library or shaders."""
+    if sys.platform == "darwin":
+        BIN_DIR.mkdir(parents=True, exist_ok=True)
+        out_lib = BIN_DIR / MACOS_FLUID_LIBRARY
+        subprocess.run([
+            "clang++", "-x", "objective-c++", "-std=c++20", "-fobjc-arc",
+            "-O3", "-DNDEBUG", "-mmacosx-version-min=13.0", "-dynamiclib", "-install_name", f"@rpath/{MACOS_FLUID_LIBRARY}",
+            "-Wl,-rpath,@loader_path", "-fvisibility=hidden", str(NATIVE_DIR / "fluid_host.cpp"),
+            "-framework", "Metal", "-framework", "Foundation", "-o", str(out_lib),
+        ], check=True)
+        print(f"      Built Metal liquid module: {out_lib} ({out_lib.stat().st_size:,} bytes)")
+        verify_metal_fluid_library(out_lib)
+        return out_lib
     if not (sys.platform == "win32" or sys.platform.startswith("linux")):
         raise RuntimeError("CUDA liquid can only be built for Windows and Linux")
     nvrtc_path = locate_nvrtc_dll()
@@ -691,12 +709,15 @@ def build_host_library() -> Path:
     if cubin_len > 0:
         print(f"      sm_89 CUBIN: {cubin_len:,} bytes | compute_80 PTX: {ptx_len:,} bytes")
 
-    print(f"[2/4] Compiling {len(VULKAN_SHADER_KERNELS)} Vulkan 1.1 SPIR-V & macOS Metal MSL compute shaders ...")
-    spv_total, msl_total = build_spirv_and_msl_headers()
-    if spv_total > 0:
-        print(f"      SPIR-V bundle: {spv_total:,} bytes ({len(VULKAN_SHADER_KERNELS)} modules -> embedded_spirv.h)")
-    if msl_total > 0:
-        print(f"      Metal MSL bundle: {msl_total:,} bytes ({len(VULKAN_SHADER_KERNELS) + 2} kernels -> embedded_msl.h)")
+    if sys.platform == "darwin" and all((NATIVE_DIR / name).is_file() for name in ("embedded_spirv.h", "embedded_msl.h")):
+        print("[2/4] Using checked-in cloth shaders; run --compile-spirv-only after shader changes.")
+    else:
+        print(f"[2/4] Compiling {len(VULKAN_SHADER_KERNELS)} Vulkan 1.1 SPIR-V & macOS Metal MSL compute shaders ...")
+        spv_total, msl_total = build_spirv_and_msl_headers()
+        if spv_total > 0:
+            print(f"      SPIR-V bundle: {spv_total:,} bytes ({len(VULKAN_SHADER_KERNELS)} modules -> embedded_spirv.h)")
+        if msl_total > 0:
+            print(f"      Metal MSL bundle: {msl_total:,} bytes ({len(VULKAN_SHADER_KERNELS) + 2} kernels -> embedded_msl.h)")
 
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     BUILD_TMP.mkdir(parents=True, exist_ok=True)
@@ -828,6 +849,26 @@ def verify_host_library_abi(lib_path: Path) -> None:
     )
 
 
+def verify_metal_fluid_library(lib_path: Path) -> None:
+    lib = ctypes.CDLL(str(lib_path))
+    for name in ("gpuxpbd_fluid_create", "gpuxpbd_fluid_step", "gpuxpbd_fluid_destroy"):
+        getattr(lib, name)
+    for suffix, expected in (
+        ("abi_version", 3), ("sizeof_params", 88), ("sizeof_body_desc", 68), ("sizeof_body_pose", 28),
+        ("sizeof_emitter_sample", 32), ("sizeof_outflow", 56), ("max_particles", 300_000),
+    ):
+        fn = getattr(lib, "gpuxpbd_fluid_" + suffix)
+        fn.argtypes, fn.restype = [], ctypes.c_int
+        actual = fn()
+        if actual != expected:
+            raise RuntimeError(f"{lib_path}: gpuxpbd_fluid_{suffix} returned {actual}, expected {expected}")
+    lib.gpuxpbd_fluid_available.argtypes, lib.gpuxpbd_fluid_available.restype = [], ctypes.c_int
+    lib.gpuxpbd_fluid_last_error.argtypes, lib.gpuxpbd_fluid_last_error.restype = [], ctypes.c_char_p
+    if lib.gpuxpbd_fluid_available() != 1:
+        raise RuntimeError(f"{lib_path}: {lib.gpuxpbd_fluid_last_error().decode('utf-8', errors='replace')}")
+    print("      Verified Liquid ABI v3 and Metal compute pipelines")
+
+
 def audit_sibling_binaries_static(exclude: Path | None = None) -> None:
     """Audits non-host binaries in `bin/` (e.g. `libgpu_xpbd.dylib` when on Windows) for stale ABI symbols."""
     if not BIN_DIR.is_dir():
@@ -847,10 +888,10 @@ def audit_sibling_binaries_static(exclude: Path | None = None) -> None:
                 )
 
 
-PLATFORM_REQUIRED_BINARIES: dict[str, str] = {
-    "windows-x64": "bin/gpu_xpbd.dll",
-    "macos-arm64": "bin/libgpu_xpbd.dylib",
-    "linux-x64": "bin/libgpu_xpbd.so",
+PLATFORM_REQUIRED_BINARIES: dict[str, tuple[str, ...]] = {
+    "windows-x64": ("bin/gpu_xpbd.dll",),
+    "macos-arm64": ("bin/libgpu_xpbd.dylib", f"bin/{MACOS_FLUID_LIBRARY}"),
+    "linux-x64": ("bin/libgpu_xpbd.so",),
 }
 
 
@@ -862,8 +903,20 @@ def _host_manifest_platform() -> str:
     return "linux-x64"
 
 
-def _expected_host_library_path() -> Path:
-    return ADDON_DIR / PLATFORM_REQUIRED_BINARIES[_host_manifest_platform()]
+def _parse_manifest(text: str) -> dict:
+    if tomllib is not None:
+        return tomllib.loads(text)
+    # On Python 3.9 only these two top-level Blender manifest fields are needed.
+    top = re.split(r"(?m)^[ \t]*\[", text, maxsplit=1)[0]
+    version = re.search(r"(?m)^version[ \t]*=[ \t]*([^\r\n]+)", top)
+    platforms = re.search(r"(?m)^platforms[ \t]*=[ \t]*(\[[^\]]*\])", top)
+    if version is None or platforms is None:
+        raise RuntimeError("blender_manifest.toml must declare version and platforms")
+    ver = ast.literal_eval(version[1].strip())
+    plats = ast.literal_eval(platforms[1])
+    if not isinstance(ver, str) or not isinstance(plats, list) or not all(isinstance(p, str) for p in plats):
+        raise RuntimeError("Invalid version or platforms in blender_manifest.toml")
+    return {"version": ver, "platforms": plats}
 
 
 def _rewrite_manifest_platforms(manifest_text: str, platforms: list[str]) -> str:
@@ -876,7 +929,7 @@ def _rewrite_manifest_platforms(manifest_text: str, platforms: list[str]) -> str
     )
     if count != 1:
         raise RuntimeError("Failed to rewrite 'platforms = [...]' in blender_manifest.toml")
-    parsed = tomllib.loads(patched)
+    parsed = _parse_manifest(patched)
     if parsed.get("platforms") != platforms:
         raise RuntimeError(f"Manifest rewrite validation failed: got {parsed.get('platforms')!r}, expected {platforms!r}")
     return patched
@@ -890,7 +943,7 @@ def verify_extension_zip(out_zip: Path, expected_platforms: list[str] | None = N
         names = set(zf.namelist())
         if "blender_manifest.toml" not in names:
             raise RuntimeError(f"Missing blender_manifest.toml in {out_zip}")
-        manifest = tomllib.loads(zf.read("blender_manifest.toml").decode("utf-8"))
+        manifest = _parse_manifest(zf.read("blender_manifest.toml").decode("utf-8"))
         declared = list(manifest.get("platforms", []))
         if not declared:
             raise RuntimeError(f"Empty platforms list in packaged {out_zip}/blender_manifest.toml")
@@ -899,27 +952,30 @@ def verify_extension_zip(out_zip: Path, expected_platforms: list[str] | None = N
                 f"Packaged manifest platforms {declared!r} != expected {expected_platforms!r} in {out_zip}"
             )
         for plat in declared:
-            req_bin = PLATFORM_REQUIRED_BINARIES.get(plat)
-            if req_bin is None:
+            if plat not in PLATFORM_REQUIRED_BINARIES:
                 raise RuntimeError(f"Unsupported platform tag {plat!r} in {out_zip}/blender_manifest.toml")
-            if req_bin not in names or zf.getinfo(req_bin).file_size <= 0:
-                raise RuntimeError(
-                    f"Packaged zip {out_zip} declares platform {plat!r} but is missing {req_bin}"
-                )
-        for plat, bin_rel in PLATFORM_REQUIRED_BINARIES.items():
-            if plat not in declared and bin_rel in names:
-                raise RuntimeError(
-                    f"Packaged zip {out_zip} bundles undeclared foreign library {bin_rel} for {plat!r}"
-                )
+        for plat, binaries in PLATFORM_REQUIRED_BINARIES.items():
+            for bin_rel in binaries:
+                if plat in declared and (bin_rel not in names or zf.getinfo(bin_rel).file_size <= 0):
+                    raise RuntimeError(f"Packaged zip {out_zip} declares platform {plat!r} but is missing {bin_rel}")
+                if plat not in declared and bin_rel in names:
+                    raise RuntimeError(f"Packaged zip {out_zip} bundles undeclared foreign library {bin_rel} for {plat!r}")
+        if "windows-x64" not in declared and "bin/gpu_xpbd_fluid.dll" in names:
+            raise RuntimeError(f"Packaged zip {out_zip} bundles undeclared foreign library bin/gpu_xpbd_fluid.dll")
     return manifest
 
 
 def package_extension_zip(out_zip: Path) -> Path:
     host_plat = _host_manifest_platform()
-    host_lib = _expected_host_library_path()
+    host_lib = ADDON_DIR / PLATFORM_REQUIRED_BINARIES[host_plat][0]
     if not host_lib.is_file():
         raise FileNotFoundError(f"Cannot package extension: missing host native library {host_lib}")
     verify_host_library_abi(host_lib)
+    if host_plat == "macos-arm64":
+        fluid_lib = BIN_DIR / MACOS_FLUID_LIBRARY
+        if not fluid_lib.is_file():
+            raise FileNotFoundError(f"Cannot package extension: missing Metal liquid library {fluid_lib}")
+        verify_metal_fluid_library(fluid_lib)
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
@@ -970,10 +1026,10 @@ if __name__ == "__main__":
         build_fluid_library()
     else:
         build_host_library()
-        if sys.platform != "darwin" and locate_nvrtc_dll() is not None:
+        if sys.platform == "darwin" or locate_nvrtc_dll() is not None:
             build_fluid_library()
     if "--package" in sys.argv:
-        manifest = tomllib.loads((ADDON_DIR / "blender_manifest.toml").read_text(encoding="utf-8"))
+        manifest = _parse_manifest((ADDON_DIR / "blender_manifest.toml").read_text(encoding="utf-8"))
         ver = manifest["version"]
         plat_tag = "macos_arm64" if sys.platform == "darwin" else ("linux_x64" if sys.platform != "win32" else "windows_x64")
         zip_path = ROOT / "dist" / f"gpu_xpbd_cloth-{ver}-{plat_tag}.zip"

@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "collider_bvh.h"
-#include "cuda_driver.h"
-#include "embedded_fluid_kernels.h"
 #include "fluid_types.h"
+#include "platform_dl.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
-#include <mutex>
 #include <numeric>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 namespace {
 
-std::mutex driver_init_mutex;
+#if defined(__APPLE__)
+#define FLUID_GPU "Metal"
+#else
+#define FLUID_GPU "CUDA"
+#endif
 
 bool fail(const char* message) {
     g_last_error = message;
@@ -30,11 +34,64 @@ bool fail_str(const std::string& message) {
     return false;
 }
 
-bool check_cuda(CUresult result, const char* operation) {
-    if (result == CUDA_SUCCESS) return true;
-    g_last_error = std::string(operation) + " failed (CUDA error " + std::to_string(result) + ")";
-    return false;
-}
+enum class FluidPass {
+    Outflow, Bin, Inflow, Predict, Density, Correct,
+    BodyPredict, BodySolve, BodyProject, Commit, BodyCommit,
+    DragGather, DragBodies, DragParticles, Vorticity, VelocityPost, Count,
+};
+
+constexpr auto fluid_passes = std::to_array<const char*>({
+    "fluid_outflow", "fluid_bin", "fluid_inflow", "fluid_predict", "fluid_density", "fluid_correct",
+    "fluid_body_predict", "fluid_body_solve", "fluid_body_project", "fluid_commit", "fluid_body_commit",
+    "fluid_body_drag_gather", "fluid_body_drag_apply_bodies", "fluid_body_drag_apply_particles",
+    "fluid_vorticity", "fluid_velocity_post",
+});
+static_assert(fluid_passes.size() == size_t(FluidPass::Count));
+
+enum class FluidPositions { Committed, PredictA, PredictB };
+
+struct FluidBindings {
+    FluidPositions pred = FluidPositions::PredictA;
+    FluidPositions corrected = FluidPositions::PredictB;
+    bool swap_velocities = false;
+};
+
+struct FluidFrameParams {
+    int capacity, frame_index, num_bvh_nodes, num_bodies, num_outflows, num_emitters;
+    size_t cells;
+    FluidGrid grid;
+    FluidVec3 gravity;
+    float dt, inv_dt, alpha, pair_sep, obs_clearance, obs_friction, xsph_blend, vort_eps_dt;
+};
+
+struct FluidInitialData {
+    std::span<const FluidVec3> positions, velocities;
+    std::span<const int> active, free_slots;
+    int free_top;
+    std::span<const FluidBvhNode> bvh;
+    std::span<const FluidTri> tris;
+    std::span<const FluidBodyState> bodies;
+    std::span<const float> sdf;
+    std::span<const GpuXpbdFluidEmitterSample> emitters;
+    std::span<const GpuXpbdFluidOutflow> outflows;
+};
+
+struct FluidReadback {
+    const FluidVec3* pos;
+    const int* active;
+    const FluidBodyState* bodies;
+    unsigned int status;
+};
+
+} // namespace
+
+#if defined(__APPLE__)
+#include "fluid_metal_backend.h"
+#else
+#include "fluid_cuda_backend.h"
+#endif
+
+namespace {
 
 bool finite(FluidVec3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -56,17 +113,6 @@ FluidVec3 in_spacings(FluidVec3 p, FluidVec3 origin, float spacing) {
         float((double(p.y) - origin.y) / spacing),
         float((double(p.z) - origin.z) / spacing)
     };
-}
-
-bool select_fluid_device(CUdevice& device, int& major, int& minor) {
-    std::lock_guard<std::mutex> guard(driver_init_mutex);
-    if (!g_cuda.load(g_last_error) || !g_cuda.select_best_device(device, g_last_error)) return false;
-    if (!check_cuda(g_cuda.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
-                    "Read CUDA compute capability") ||
-        !check_cuda(g_cuda.cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device),
-                    "Read CUDA compute capability")) return false;
-    const bool ok = (major > 7) || (major == 7 && minor >= 5);
-    return ok || fail("CUDA liquid requires an NVIDIA GPU with compute capability 7.5 or newer");
 }
 
 FluidVec3 host_closest_point_tri(FluidVec3 p, FluidVec3 a, FluidVec3 b, FluidVec3 c) {
@@ -362,75 +408,20 @@ struct FluidSolver {
     FluidGrid grid{};
     size_t cells = 1;
 
-    CUdevice device = 0;
-    CUcontext context = nullptr;
-    CUstream stream = nullptr;
-    CUmodule module = nullptr;
-
-    CUfunction fn_outflow = nullptr, fn_bin = nullptr, fn_inflow = nullptr;
-    CUfunction fn_predict = nullptr, fn_density = nullptr, fn_correct = nullptr;
-    CUfunction fn_body_predict = nullptr, fn_body_solve = nullptr, fn_body_project = nullptr;
-    CUfunction fn_commit = nullptr, fn_body_commit = nullptr;
-    CUfunction fn_body_drag_gather = nullptr, fn_body_drag_bodies = nullptr, fn_body_drag_particles = nullptr;
-    CUfunction fn_vorticity = nullptr, fn_velocity_post = nullptr;
-
-    DevBuffer pos, vel, vel_tmp, pred_a, pred_b, omega_buf;
-    DevBuffer active, free_slots, free_top;
-    DevBuffer heads, links, lambda, delta, status;
-    DevBuffer bvh_nodes_buf, obs_tris_buf;
-    DevBuffer bodies_buf, sdf_pool_buf;
-    DevBuffer emitters_buf, outflows_buf;
-    PinnedBuffer staging;
+    FluidBackend backend;
     bool failed = false;
     bool any_body_friction = false;
+    bool swap_velocities = false;
 
     FluidSolver(int cap, int init_n, const GpuXpbdFluidParams& p)
         : capacity(cap), initial_count(init_n), params(p) {}
     FluidSolver(const FluidSolver&) = delete;
     FluidSolver& operator=(const FluidSolver&) = delete;
 
-    ~FluidSolver() {
-        if (!context) return;
-        {
-            ContextGuard guard(context);
-            if (guard.active) {
-                if (stream) g_cuda.cuStreamSynchronize(stream);
-                for (auto* buffer : {
-                    &pos, &vel, &vel_tmp, &pred_a, &pred_b, &omega_buf,
-                    &active, &free_slots, &free_top,
-                    &heads, &links, &lambda, &delta, &status,
-                    &bvh_nodes_buf, &obs_tris_buf, &bodies_buf, &sdf_pool_buf,
-                    &emitters_buf, &outflows_buf
-                }) {
-                    buffer->free();
-                }
-                if (module) g_cuda.cuModuleUnload(module);
-                if (stream) g_cuda.cuStreamDestroy_v2(stream);
-            }
-            staging.free();
-        }
-        g_cuda.cuDevicePrimaryCtxRelease_v2(device);
-    }
-
-    size_t particle_vec_bytes() const { return size_t(capacity) * sizeof(FluidVec3); }
-    size_t particle_int_bytes() const { return size_t(capacity) * sizeof(int); }
-
-    int* staging_active() const {
-        return reinterpret_cast<int*>(static_cast<char*>(staging.ptr) + particle_vec_bytes());
-    }
-
-    unsigned int* staging_status() const {
-        return reinterpret_cast<unsigned int*>(reinterpret_cast<char*>(staging_active()) + particle_int_bytes());
-    }
-
-    FluidBodyState* staging_bodies() const {
-        return reinterpret_cast<FluidBodyState*>(staging_status() + 1);
-    }
-
-    void to_world(FluidVec3 p, float* output) const {
-        output[0] = std::fma(p.x, params.spacing, params.lower.x);
-        output[1] = std::fma(p.y, params.spacing, params.lower.y);
-        output[2] = std::fma(p.z, params.spacing, params.lower.z);
+    FluidVec3 to_world(FluidVec3 p) const {
+        return {std::fma(p.x, params.spacing, params.lower.x),
+                std::fma(p.y, params.spacing, params.lower.y),
+                std::fma(p.z, params.spacing, params.lower.z)};
     }
 
     bool prepare_mesh_body(
@@ -692,7 +683,7 @@ struct FluidSolver {
             }
         }
 
-        to_world(com, &out_pose.pos.x);
+        out_pose.pos = to_world(com);
         out_pose.rot = {0.0f, 0.0f, 0.0f, 1.0f};
         return true;
     }
@@ -717,13 +708,13 @@ struct FluidSolver {
             !(params.obstacle_margin >= 0.0f && params.obstacle_margin <= 4.0f) ||
             params.substeps < 1 || params.substeps > 32 || params.iterations < 1 || params.iterations > 16 ||
             !finite(params.lower) || !finite(params.upper)) {
-            return fail("Invalid CUDA liquid parameters");
+            return fail("Invalid " FLUID_GPU " liquid parameters");
         }
         if (n_bodies < 0 || n_bodies > GPUXPBD_FLUID_MAX_BODIES) {
-            return fail("Too many CUDA liquid rigid bodies (max 16)");
+            return fail("Too many " FLUID_GPU " liquid rigid bodies (max 16)");
         }
         if (n_outflows < 0 || n_outflows > GPUXPBD_FLUID_MAX_OUTFLOWS) {
-            return fail("Too many CUDA liquid outflows (max 16)");
+            return fail("Too many " FLUID_GPU " liquid outflows (max 16)");
         }
         if (n_emit_samples < 0 || n_emit_samples > GPUXPBD_FLUID_MAX_PARTICLES) {
             return fail("Invalid CUDA liquid emitter sample count");
@@ -818,7 +809,7 @@ struct FluidSolver {
                 const float inv_I = 1.0f / I_sphere;
                 st.inertia_body = {{I_sphere, 0.0f, 0.0f, 0.0f, I_sphere, 0.0f, 0.0f, 0.0f, I_sphere}};
                 st.inv_inertia_body = {{inv_I, 0.0f, 0.0f, 0.0f, inv_I, 0.0f, 0.0f, 0.0f, inv_I}};
-                to_world(st.com, &pose.pos.x);
+                pose.pos = to_world(st.com);
                 pose.rot = st.rot;
             } else if (desc.shape_type == FLUID_BODY_MESH) {
                 if (!body_verts || !body_tris) return fail("Missing rigid body mesh geometry");
@@ -871,90 +862,7 @@ struct FluidSolver {
             host_outflows[o] = ob;
         }
 
-        // 4. Initialize CUDA context, module, functions, and device buffers
-        int major = 0, minor = 0;
-        if (!select_fluid_device(device, major, minor)) return false;
-        if (!check_cuda(g_cuda.cuDevicePrimaryCtxRetain(&context, device), "Retain CUDA liquid context")) return false;
-        ContextGuard guard(context);
-        if (!guard.active) return fail("Could not activate CUDA liquid context");
-        CUresult loaded = -1;
-        if (major == 8 && minor == 9) loaded = g_cuda.cuModuleLoadData(&module, g_fluid_cubin);
-        if (loaded != CUDA_SUCCESS) loaded = g_cuda.cuModuleLoadData(&module, g_fluid_ptx);
-        if (!check_cuda(loaded, "Load CUDA liquid kernels")) return false;
-
-        const auto kernel = [&](CUfunction& out, const char* name) {
-            return check_cuda(g_cuda.cuModuleGetFunction(&out, module, name), name);
-        };
-        if (!kernel(fn_outflow, "fluid_outflow") ||
-            !kernel(fn_bin, "fluid_bin") ||
-            !kernel(fn_inflow, "fluid_inflow") ||
-            !kernel(fn_predict, "fluid_predict") ||
-            !kernel(fn_density, "fluid_density") ||
-            !kernel(fn_correct, "fluid_correct") ||
-            !kernel(fn_body_predict, "fluid_body_predict") ||
-            !kernel(fn_body_solve, "fluid_body_solve") ||
-            !kernel(fn_body_project, "fluid_body_project") ||
-            !kernel(fn_commit, "fluid_commit") ||
-            !kernel(fn_body_commit, "fluid_body_commit") ||
-            !kernel(fn_body_drag_gather, "fluid_body_drag_gather") ||
-            !kernel(fn_body_drag_bodies, "fluid_body_drag_apply_bodies") ||
-            !kernel(fn_body_drag_particles, "fluid_body_drag_apply_particles") ||
-            !kernel(fn_vorticity, "fluid_vorticity") ||
-            !kernel(fn_velocity_post, "fluid_velocity_post")) {
-            return false;
-        }
-        if (!check_cuda(g_cuda.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Create CUDA liquid stream")) return false;
-
-        const size_t vec_bytes = particle_vec_bytes();
-        const size_t int_bytes = particle_int_bytes();
-        for (auto* buffer : {&pos, &vel, &pred_a, &pred_b}) {
-            if (!buffer->alloc(vec_bytes)) return fail("Could not allocate CUDA liquid particle buffer");
-        }
-        const bool need_post_vel = (params.viscosity > 0.0f || params.vorticity > 0.0f);
-        if ((need_post_vel && !vel_tmp.alloc(vec_bytes)) ||
-            (params.vorticity > 0.0f && !omega_buf.alloc(vec_bytes)) ||
-            !active.alloc(int_bytes) ||
-            !free_slots.alloc(int_bytes) ||
-            !free_top.alloc(sizeof(int)) ||
-            !heads.alloc(cells * sizeof(int)) ||
-            !links.alloc(int_bytes) ||
-            !lambda.alloc(size_t(capacity) * sizeof(float)) ||
-            !delta.alloc(size_t(capacity) * sizeof(float)) ||
-            !status.alloc(sizeof(unsigned int))) {
-            return fail("Could not allocate CUDA liquid grid or state buffers");
-        }
-
-        if (num_bvh_nodes > 0 &&
-            (!bvh_nodes_buf.upload(host_bvh_nodes.data(), host_bvh_nodes.size() * sizeof(FluidBvhNode), stream) ||
-             !obs_tris_buf.upload(host_obs_tris.data(), host_obs_tris.size() * sizeof(FluidTri), stream))) {
-            return fail("Could not upload static obstacle BVH");
-        }
-        if (num_bodies > 0 &&
-            !bodies_buf.upload(host_bodies.data(), host_bodies.size() * sizeof(FluidBodyState), stream)) {
-            return fail("Could not upload CUDA liquid rigid bodies");
-        }
-        if (!host_sdf_pool.empty() &&
-            !sdf_pool_buf.upload(host_sdf_pool.data(), host_sdf_pool.size() * sizeof(float), stream)) {
-            return fail("Could not upload rigid body SDF grids");
-        }
-        if (num_emitters > 0 &&
-            !emitters_buf.upload(host_emitters.data(), host_emitters.size() * sizeof(GpuXpbdFluidEmitterSample), stream)) {
-            return fail("Could not upload CUDA liquid emitters");
-        }
-        if (num_outflows > 0 &&
-            !outflows_buf.upload(host_outflows.data(), host_outflows.size() * sizeof(GpuXpbdFluidOutflow), stream)) {
-            return fail("Could not upload CUDA liquid outflows");
-        }
-
-        const size_t staging_bytes = std::max(
-            2 * vec_bytes,
-            vec_bytes + int_bytes + sizeof(unsigned int) + size_t(num_bodies) * sizeof(FluidBodyState)
-        );
-        if (!staging.alloc(staging_bytes)) {
-            return fail("Could not allocate CUDA liquid pinned staging buffer");
-        }
-
-        // 5. Validate and stage initial particle positions, velocities, active flags, and free-list
+        // 4. Validate and stage initial particle positions, velocities, active flags, and free-list
         std::vector<FluidVec3> host_pos(static_cast<size_t>(capacity), FluidVec3{0.0f, 0.0f, FLUID_INACTIVE_Z});
         std::vector<FluidVec3> host_vel(static_cast<size_t>(capacity), FluidVec3{0.0f, 0.0f, 0.0f});
         std::vector<int> host_active(static_cast<size_t>(capacity), 0);
@@ -1003,186 +911,96 @@ struct FluidSolver {
             host_free[k] = capacity - 1 - k;  // Pop lowest unused index first
         }
 
-        return pos.upload(host_pos.data(), vec_bytes, stream) &&
-               vel.upload(host_vel.data(), vec_bytes, stream) &&
-               active.upload(host_active.data(), int_bytes, stream) &&
-               free_slots.upload(host_free.data(), int_bytes, stream) &&
-               free_top.upload(&init_free, sizeof(int), stream) &&
-               check_cuda(g_cuda.cuStreamSynchronize(stream), "Initialize CUDA liquid particles");
+        return backend.init(cells, params.viscosity > 0.0f || params.vorticity > 0.0f, params.vorticity > 0.0f,
+                            {host_pos, host_vel, host_active, host_free, init_free, host_bvh_nodes, host_obs_tris,
+                             host_bodies, host_sdf_pool, host_emitters, host_outflows});
     }
 
-    template<typename... Args>
-    bool launch_grid(CUfunction f, unsigned int blocks, unsigned int threads, Args... args) const {
-        if (blocks == 0) return true;
-        void* inputs[] = {&args...};
-        return check_cuda(g_cuda.cuLaunchKernel(f, blocks, 1, 1, threads, 1, 1,
-                                               0, stream, inputs, nullptr), "Launch CUDA liquid pass");
-    }
-
-    template<typename... Args>
-    bool launch_particles(CUfunction f, Args... args) const {
-        constexpr unsigned int threads = 128;
-        return launch_grid(f, (capacity + threads - 1) / threads, threads, args...);
-    }
-
-    bool rebuild_grid(CUdeviceptr positions) const {
-        return check_cuda(g_cuda.cuMemsetD32Async(heads.ptr, 0xffffffffu, cells, stream), "Clear liquid neighbor grid") &&
-               launch_particles(fn_bin, capacity, active.ptr, positions, grid, heads.ptr, links.ptr);
+    int export_particles(const FluidReadback& read, float* __restrict output) const {
+        const FluidVec3* __restrict pos = read.pos;
+        const int* __restrict active = read.active;
+        const FluidVec3 lower = params.lower;
+        const float spacing = params.spacing;
+        const float inactive_z = std::fma(FLUID_INACTIVE_Z, spacing, lower.z);
+        int count = 0;
+        for (int i = 0; i < capacity; ++i) {
+            const bool alive = active[i] != 0;
+            const FluidVec3 p = pos[i];
+            // Compute before selecting the sentinel so the loop can vectorize.
+            const float x = std::fma(p.x, spacing, lower.x);
+            const float y = std::fma(p.y, spacing, lower.y);
+            const float z = std::fma(p.z, spacing, lower.z);
+            output[3 * i]     = alive ? x : lower.x;
+            output[3 * i + 1] = alive ? y : lower.y;
+            output[3 * i + 2] = alive ? z : inactive_z;
+            count += alive;
+        }
+        return count;
     }
 
     bool step(int frame_index, float* output, GpuXpbdFluidBodyPose* out_poses, int* out_active_count) {
-        if (failed) return fail("CUDA liquid session failed; create a new session to restart");
+        if (failed) return fail(FLUID_GPU " liquid session failed; create a new session to restart");
         failed = true;
-        ContextGuard guard(context);
-        if (!guard.active) return fail("Could not activate CUDA liquid context");
 
         const float dt = params.frame_dt / params.substeps;
-        const float inv_dt = 1.0f / dt;
-        const float alpha = params.compliance / (dt * dt);
         const float xsph_blend = params.viscosity >= 1.0f ? 1.0f :
             (params.viscosity <= 0.0f ? 0.0f : -std::expm1(std::log1p(-params.viscosity) / params.substeps));
-        const float vort_eps_dt = params.vorticity * dt;
-        const float pair_sep = params.surface_tension / float(params.iterations);
-
-        if (!check_cuda(g_cuda.cuMemsetD32Async(status.ptr, 0, 1, stream), "Clear liquid simulation status")) {
-            return false;
-        }
+        const FluidFrameParams k{
+            capacity, frame_index, num_bvh_nodes, num_bodies, num_outflows, num_emitters,
+            cells, grid, params.gravity, dt, 1.0f / dt, params.compliance / (dt * dt),
+            params.surface_tension / float(params.iterations), obs_clearance, params.obstacle_friction,
+            xsph_blend, params.vorticity * dt,
+        };
+        FluidBackend::Frame frame(backend, k);
+        if (!frame.begin()) return false;
+        FluidBindings io;
+        io.swap_velocities = swap_velocities;
+        const auto run = [&](FluidPass pass) { return frame.run(pass, io); };
+        const auto rebuild_grid = [&](FluidPositions positions) {
+            auto bin_io = io;
+            bin_io.pred = positions;
+            return frame.clear_grid() && frame.run(FluidPass::Bin, bin_io);
+        };
 
         for (int sub = 0; sub < params.substeps; ++sub) {
-            if (num_outflows > 0) {
-                if (!launch_particles(fn_outflow, capacity, frame_index, active.ptr, pos.ptr, vel.ptr,
-                                      free_slots.ptr, free_top.ptr, outflows_buf.ptr, num_outflows)) {
-                    return false;
-                }
-            }
-            if (num_emitters > 0) {
-                constexpr unsigned int emit_threads = 128;
-                const unsigned int emit_blocks = (num_emitters + emit_threads - 1) / emit_threads;
-                if (!rebuild_grid(pos.ptr) ||
-                    !launch_grid(fn_inflow, emit_blocks, emit_threads, num_emitters, frame_index, emitters_buf.ptr,
-                                 grid, heads.ptr, links.ptr, pos.ptr, active.ptr, pos.ptr, vel.ptr,
-                                 free_slots.ptr, free_top.ptr, obs_clearance,
-                                 bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr,
-                                 bodies_buf.ptr, num_bodies, sdf_pool_buf.ptr)) {
-                    return false;
-                }
-            }
+            if (num_outflows > 0 && !run(FluidPass::Outflow)) return false;
+            if (num_emitters > 0 &&
+                (!rebuild_grid(FluidPositions::Committed) || !run(FluidPass::Inflow))) return false;
 
-            CUdeviceptr src = pred_a.ptr, dst = pred_b.ptr;
-            if (!launch_particles(fn_predict, capacity, active.ptr, pos.ptr, vel.ptr, src, lambda.ptr,
-                                  params.gravity, dt, grid, obs_clearance,
-                                  bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr, status.ptr)) {
-                return false;
-            }
-            if (num_bodies > 0 &&
-                !launch_grid(fn_body_predict, 1, 1, bodies_buf.ptr, num_bodies, params.gravity, dt, grid,
-                             bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr, sdf_pool_buf.ptr, status.ptr)) {
-                return false;
-            }
+            io.pred = FluidPositions::PredictA;
+            io.corrected = FluidPositions::PredictB;
+            if (!run(FluidPass::Predict) || (num_bodies > 0 && !run(FluidPass::BodyPredict))) return false;
 
             for (int it = 0; it < params.iterations; ++it) {
-                if (!rebuild_grid(src) ||
-                    !launch_particles(fn_density, capacity, active.ptr, src, grid, heads.ptr, links.ptr,
-                                      alpha, lambda.ptr, delta.ptr) ||
-                    !launch_particles(fn_correct, capacity, active.ptr, src, dst, grid, heads.ptr, links.ptr,
-                                      delta.ptr, pair_sep, obs_clearance,
-                                      bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr,
-                                      bodies_buf.ptr, num_bodies, sdf_pool_buf.ptr, status.ptr)) {
-                    return false;
-                }
-                if (num_bodies > 0) {
-                    if (!launch_grid(fn_body_solve, 1, 1, bodies_buf.ptr, num_bodies, grid,
-                                     bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr,
-                                     sdf_pool_buf.ptr, status.ptr) ||
-                        !launch_particles(fn_body_project, capacity, active.ptr, dst,
-                                          bodies_buf.ptr, num_bodies, sdf_pool_buf.ptr, grid, obs_clearance,
-                                          bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr, status.ptr)) {
-                        return false;
-                    }
-                }
-                std::swap(src, dst);
+                if (!rebuild_grid(io.pred) || !run(FluidPass::Density) || !run(FluidPass::Correct)) return false;
+                if (num_bodies > 0 && (!run(FluidPass::BodySolve) || !run(FluidPass::BodyProject))) return false;
+                std::swap(io.pred, io.corrected);
             }
 
-            if (!launch_particles(fn_commit, capacity, active.ptr, src, pos.ptr, vel.ptr, grid,
-                                  inv_dt, obs_clearance, params.obstacle_friction,
-                                  bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr)) {
-                return false;
-            }
+            if (!run(FluidPass::Commit)) return false;
             if (num_bodies > 0) {
-                if (!launch_grid(fn_body_commit, 1, 1, bodies_buf.ptr, num_bodies, grid, inv_dt)) {
+                if (!run(FluidPass::BodyCommit)) return false;
+                if (any_body_friction &&
+                    (!run(FluidPass::DragGather) || !run(FluidPass::DragBodies) || !run(FluidPass::DragParticles))) {
                     return false;
                 }
-                if (any_body_friction) {
-                    if (!launch_particles(fn_body_drag_gather, capacity, active.ptr, pos.ptr, vel.ptr,
-                                          bodies_buf.ptr, num_bodies, sdf_pool_buf.ptr) ||
-                        !launch_grid(fn_body_drag_bodies, 1, 1, bodies_buf.ptr, num_bodies) ||
-                        !launch_particles(fn_body_drag_particles, capacity, active.ptr, pos.ptr, vel.ptr,
-                                          bodies_buf.ptr, num_bodies, sdf_pool_buf.ptr, grid)) {
-                        return false;
-                    }
-                }
             }
-
-            if (xsph_blend > 0.0f || vort_eps_dt > 0.0f) {
-                if (!rebuild_grid(pos.ptr)) return false;
-                if (vort_eps_dt > 0.0f &&
-                    !launch_particles(fn_vorticity, capacity, active.ptr, pos.ptr, vel.ptr, omega_buf.ptr,
-                                      grid, heads.ptr, links.ptr)) {
-                    return false;
-                }
-                if (!launch_particles(fn_velocity_post, capacity, active.ptr, pos.ptr, vel.ptr,
-                                      vort_eps_dt > 0.0f ? omega_buf.ptr : CUdeviceptr(0),
-                                      vel_tmp.ptr, grid, heads.ptr, links.ptr,
-                                      xsph_blend, vort_eps_dt, obs_clearance,
-                                      bvh_nodes_buf.ptr, num_bvh_nodes, obs_tris_buf.ptr)) {
-                    return false;
-                }
-                std::swap(vel, vel_tmp);
+            if (k.xsph_blend > 0.0f || k.vort_eps_dt > 0.0f) {
+                if (!rebuild_grid(FluidPositions::Committed) ||
+                    (k.vort_eps_dt > 0.0f && !run(FluidPass::Vorticity)) || !run(FluidPass::VelocityPost)) return false;
+                io.swap_velocities = !io.swap_velocities;
             }
         }
 
-        const size_t vec_bytes = particle_vec_bytes();
-        const size_t int_bytes = particle_int_bytes();
-        auto* active_host = staging_active();
-        auto* status_host = staging_status();
-        auto* bodies_host = staging_bodies();
-
-        if (!check_cuda(g_cuda.cuMemcpyDtoHAsync_v2(staging.ptr, pos.ptr, vec_bytes, stream), "Read liquid positions") ||
-            !check_cuda(g_cuda.cuMemcpyDtoHAsync_v2(active_host, active.ptr, int_bytes, stream), "Read liquid active flags") ||
-            !check_cuda(g_cuda.cuMemcpyDtoHAsync_v2(status_host, status.ptr, sizeof(*status_host), stream), "Read liquid status") ||
-            (num_bodies > 0 && !check_cuda(g_cuda.cuMemcpyDtoHAsync_v2(bodies_host, bodies_buf.ptr,
-                size_t(num_bodies) * sizeof(FluidBodyState), stream), "Read liquid rigid bodies")) ||
-            !check_cuda(g_cuda.cuStreamSynchronize(stream), "CUDA liquid frame")) {
-            return false;
+        FluidReadback read{};
+        if (!frame.finish(read)) return false;
+        if ((read.status & 2u) != 0) return fail("Liquid produced non-finite positions; check scene scale and velocities");
+        const int active_count = export_particles(read, output);
+        if (out_active_count) *out_active_count = active_count;
+        for (int b = 0; b < num_bodies; ++b) {
+            out_poses[b] = {to_world(read.bodies[b].com), read.bodies[b].rot};
         }
-        if ((*status_host & 2u) != 0) {
-            return fail("Liquid produced non-finite positions; check scene scale and velocities");
-        }
-
-        const auto* local_pos = static_cast<const FluidVec3*>(staging.ptr);
-        const FluidVec3 inactive_world{
-            params.lower.x,
-            params.lower.y,
-            std::fma(FLUID_INACTIVE_Z, params.spacing, params.lower.z)
-        };
-        int active_total = 0;
-        for (int i = 0; i < capacity; ++i) {
-            if (active_host[i]) {
-                to_world(local_pos[i], output + 3 * i);
-                ++active_total;
-            } else {
-                output[3 * i + 0] = inactive_world.x;
-                output[3 * i + 1] = inactive_world.y;
-                output[3 * i + 2] = inactive_world.z;
-            }
-        }
-        if (out_active_count) *out_active_count = active_total;
-        if (num_bodies > 0 && out_poses) {
-            for (int b = 0; b < num_bodies; ++b) {
-                to_world(bodies_host[b].com, &out_poses[b].pos.x);
-                out_poses[b].rot = bodies_host[b].rot;
-            }
-        }
+        swap_velocities = io.swap_velocities;
         failed = false;
         return true;
     }
@@ -1201,9 +1019,7 @@ GPUXPBD_API const char* gpuxpbd_fluid_last_error() { return g_last_error.c_str()
 
 GPUXPBD_API int gpuxpbd_fluid_available() {
     try {
-        CUdevice device = 0;
-        int major = 0, minor = 0;
-        return select_fluid_device(device, major, minor) ? 1 : 0;
+        return FluidBackend::available() ? 1 : 0;
     } catch (const std::exception& e) {
         g_last_error = e.what();
         return 0;
@@ -1236,7 +1052,7 @@ GPUXPBD_API void* gpuxpbd_fluid_create(
             initial_count < 0 || initial_count > capacity ||
             (initial_count > 0 && !rest) || !p ||
             (initial_count == 0 && num_emit_samples <= 0)) {
-            fail("Invalid CUDA liquid particle count or input buffers");
+            fail("Invalid " FLUID_GPU " liquid particle count or input buffers");
             return nullptr;
         }
         auto solver = std::make_unique<FluidSolver>(capacity, initial_count, *p);
@@ -1263,10 +1079,16 @@ GPUXPBD_API int gpuxpbd_fluid_step(
     try {
         auto* s = static_cast<FluidSolver*>(handle);
         if (!s || !output || capacity_check < s->capacity || (s->num_bodies > 0 && !out_poses)) {
-            fail("Invalid CUDA liquid output buffer");
+            fail("Invalid " FLUID_GPU " liquid output buffer");
             return 0;
         }
+#if defined(__APPLE__)
+        @autoreleasepool {
+            return s->step(frame_index, output, out_poses, out_active_count) ? 1 : 0;
+        }
+#else
         return s->step(frame_index, output, out_poses, out_active_count) ? 1 : 0;
+#endif
     } catch (const std::exception& e) {
         g_last_error = e.what();
         return 0;
@@ -1276,3 +1098,5 @@ GPUXPBD_API int gpuxpbd_fluid_step(
 GPUXPBD_API void gpuxpbd_fluid_destroy(void* handle) {
     delete static_cast<FluidSolver*>(handle);
 }
+
+#undef FLUID_GPU

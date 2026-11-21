@@ -4,6 +4,16 @@
 namespace fluid_metal {
 
 inline constexpr char particles_msl[] = R"MSL(
+kernel void fluid_clear_heads(
+    constant DispatchParams& k [[buffer(0)]], device int* heads [[buffer(8)]], uint tid [[thread_position_in_grid]]
+) {
+    const uint count = uint(k.grid.nx * k.grid.ny * k.grid.nz);
+    const uint first = 4u * tid;
+    // The buffer is bound at offset zero; leave a non-multiple-of-four tail in bounds.
+    if (first + 3u < count) reinterpret_cast<device int4*>(heads)[tid] = int4(-1);
+    else for (uint i = first; i < count; ++i) heads[i] = -1;
+}
+
 inline int pop_free_slot(device atomic_int* free_top, const device int* free_slots) {
     int top = atomic_load_explicit(free_top, memory_order_relaxed);
     while (top > 0) {
