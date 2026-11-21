@@ -7,8 +7,8 @@ Targeted E2E Regression Suite for:
      (scale-aware V-T radius floor + intra-garment segment-triangle E-E/E-T crossing) & dense rest stability.
   3. Heterogeneous multi-garment (`4 mm` dense + `60 mm` coarse) spatial-hash centroid reach & diameter bounds.
 
-Run across both CUDA and Vulkan backends via:
-  blender.exe -b --factory-startup --python-exit-code 1 --python D:\Projects\Blender\gpu-xpbd-cloth\tests\test_cloth_coarse_and_penetration_e2e.py
+Run on native Metal on macOS, or CUDA and Vulkan elsewhere:
+  blender -b --factory-startup --python-exit-code 1 --python tests/test_cloth_coarse_and_penetration_e2e.py
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ if str(ADDON_PARENT) not in sys.path:
     sys.path.insert(0, str(ADDON_PARENT))
 
 import gpu_xpbd_cloth  # noqa: E402
+from gpu_xpbd_cloth.core.binding import query_gpu_device  # noqa: E402
 
 
 def clear_scene() -> None:
@@ -373,14 +374,17 @@ def test_heterogeneous_multigarment_spatial_hash(tmpdir: Path, backends: list[st
 def main() -> None:
     gpu_xpbd_cloth.register()
     try:
-        backends = ["CUDA", "VULKAN"]
+        backends = ["METAL"] if sys.platform == "darwin" else ["CUDA", "VULKAN"]
+        for backend in backends:
+            info = query_gpu_device(backend)
+            assert_true(info.available and info.backend == backend, f"{backend} unavailable: {info.error}")
         with tempfile.TemporaryDirectory(prefix="gpuxpbd_coarse_pen_") as td:
             tmpdir = Path(td)
             test_straddling_penetration_and_pocket_lining(tmpdir, backends)
             test_coarse_silk_intra_self_collision(tmpdir, backends)
             test_heterogeneous_multigarment_spatial_hash(tmpdir, backends)
         print("\n================================================================")
-        print("ALL 3 COARSE-MESH, PENETRATION & HETEROGENEOUS HASH E2E TESTS PASSED (CUDA + VULKAN)!")
+        print(f"ALL 3 COARSE-MESH, PENETRATION & HETEROGENEOUS HASH E2E TESTS PASSED ({' + '.join(backends)})!")
         print("================================================================")
     finally:
         gpu_xpbd_cloth.unregister()

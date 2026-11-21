@@ -73,6 +73,7 @@ struct MtlKernelSpec {
     uint32_t num_ssbos;
     uint32_t push_bytes;
     uint32_t pref_tg_size;
+    uint32_t required_simd_width = 0;
 };
 
 struct MetalSharedRuntime {
@@ -170,10 +171,7 @@ struct MetalSharedRuntime {
     }
 
     bool compile_all_pipelines(std::string& err) {
-        // Apple Silicon tuned kernel table:
-        //   - Hardware SIMD-group native MSL 2.4 kernels for prefix scans, reductions, 128-bit burst clears/copies
-        //   - 128-thread (4 SIMD-group) threadgroups on register-heavy BVH/collision/dihedral kernels to maximize
-        //     Apple GPU core occupancy; 256-thread (8 SIMD-group) threadgroups on bandwidth & shared-memory scan kernels
+        // Only the native scans and stretch reduction require an exact launch shape.
         const MtlKernelSpec specs[MTLK_COUNT] = {
             {g_apple_msl_gather_pins,      3,  4, 256},
             {g_msl_interp_collider,        6, 20, 256},
@@ -184,26 +182,26 @@ struct MetalSharedRuntime {
             {g_msl_detect_contacts,       28, sizeof(DetectContactsPush), 256},
             {g_msl_aerodynamics,           6,  4, 256},
             {g_msl_predict,               15, 16, 256},
-            {g_apple_msl_solve_dist_gs,    9, 24, 256},
+            {g_apple_msl_solve_dist_gs.data(), 9, 24, 256},
             {g_msl_solve_dist_jacobi,     11, 24, 256},
             {g_msl_apply_jacobi,           3,  8, 256},
-            {g_apple_msl_solve_bend_gs,    9, 16, 256},
+            {g_apple_msl_solve_bend_gs.data(), 9, 16, 256},
             {g_msl_solve_bend_jacobi,     11, 16, 256},
             {g_msl_pins_tethers,          12, 16, 256},
             {g_msl_sh_count,               5, 16, 256},
-            {g_apple_msl_sh_scan_blocks,   3,  0, 256},
-            {g_apple_msl_sh_scan_top,      1,  4, 256},
-            {g_apple_msl_sh_scan_add,      3,  0, 256},
+            {g_apple_msl_sh_scan_blocks,   3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
+            {g_apple_msl_sh_scan_top,      1,  4, apple_msl_fixed_threads, apple_msl_simd_width},
+            {g_apple_msl_sh_scan_add,      3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
             {g_msl_sh_scatter,             4, 16, 256},
-            {g_msl_sh_solve_sc,           18, 28, 256},
-            {g_msl_sh_solve_ee,           18, 28, 256},
+            {g_apple_msl_sh_solve_sc.data(), 18, sizeof(SelfCollisionSolvePush), 256},
+            {g_apple_msl_sh_solve_ee.data(), 18, sizeof(SelfCollisionSolvePush), 256},
             {g_msl_sh_apply_sc,            5,  8, 256},
             {g_msl_solve_contacts,        12, 12, 256},
             {g_msl_vol_accum,              7,  4, 256},
             {g_msl_vol_denom,              6,  4, 256},
             {g_msl_vol_apply,              7,  8, 256},
             {g_msl_update_vel,            15, 16, 256},
-            {g_apple_msl_reduce_stretch,   6,  8, 256},
+            {g_apple_msl_reduce_stretch,   6,  8, apple_msl_fixed_threads, apple_msl_simd_width},
             {g_apple_msl_scatter_render,   5,  8, 256},
             {g_apple_msl_clear_u32,        1,  8, 256},
             {g_apple_msl_copy_u32,         2,  4, 256},
@@ -258,18 +256,14 @@ struct MetalSharedRuntime {
         MTLComputePipelineDescriptor* __strong pso_descs[MTLK_COUNT] = {};
         MTLComputePipelineDescriptor* __strong* descs_ptr = pso_descs;
 
-        __block bool all_ok = true;
-        std::mutex err_mtx;
-        std::string first_err;
-        std::string* err_ptr = &first_err;
-        std::mutex* mtx_ptr = &err_mtx;
+        std::string worker_errors[MTLK_COUNT];
+        std::string* errors = worker_errors;
 
         dispatch_apply(
             static_cast<size_t>(MTLK_COUNT),
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
             ^(size_t k) {
                 @autoreleasepool {
-                    if (!all_ok) return;
                     NSString* src = [[NSString alloc] initWithUTF8String:specs_ptr[k].msl_src];
                     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
                     if (@available(macOS 15.0, *)) {
@@ -287,24 +281,15 @@ struct MetalSharedRuntime {
                     NSError* ns_err = nil;
                     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&ns_err];
                     if (!lib) {
-                        std::lock_guard<std::mutex> lk(*mtx_ptr);
-                        if (all_ok) {
-                            all_ok = false;
-                            const char* msg = (ns_err && ns_err.localizedDescription)
-                                ? ns_err.localizedDescription.UTF8String
-                                : "unknown MSL error";
-                            *err_ptr = "Metal shader compilation failed (kernel " + std::to_string(k) + "): " + msg;
-                        }
+                        const char* msg = (ns_err && ns_err.localizedDescription)
+                            ? ns_err.localizedDescription.UTF8String : "unknown MSL error";
+                        errors[k] = std::string("Metal shader compilation failed: ") + msg;
                         return;
                     }
 
                     id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
                     if (!fn) {
-                        std::lock_guard<std::mutex> lk(*mtx_ptr);
-                        if (all_ok) {
-                            all_ok = false;
-                            *err_ptr = "Missing 'main0' entry point in Metal kernel " + std::to_string(k);
-                        }
+                        errors[k] = "Missing 'main0' entry point";
                         return;
                     }
 
@@ -328,30 +313,37 @@ struct MetalSharedRuntime {
                                                                    error:&ns_err];
                     }
                     if (!pso) {
-                        std::lock_guard<std::mutex> lk(*mtx_ptr);
-                        if (all_ok) {
-                            all_ok = false;
-                            const char* msg = (ns_err && ns_err.localizedDescription)
-                                ? ns_err.localizedDescription.UTF8String
-                                : "unknown PSO error";
-                            *err_ptr = "Metal compute pipeline creation failed (kernel " + std::to_string(k) + "): " + msg;
-                        }
+                        const char* msg = (ns_err && ns_err.localizedDescription)
+                            ? ns_err.localizedDescription.UTF8String : "unknown PSO error";
+                        errors[k] = std::string("Metal compute pipeline creation failed: ") + msg;
                         return;
                     }
                     uint32_t max_tg = static_cast<uint32_t>(pso.maxTotalThreadsPerThreadgroup);
-                    uint32_t exec_w = std::max<uint32_t>(1U, static_cast<uint32_t>(pso.threadExecutionWidth));
-                    uint32_t chosen_tg = std::min<uint32_t>(specs_ptr[k].pref_tg_size, max_tg);
-                    chosen_tg = (chosen_tg / exec_w) * exec_w;
-                    tg_ptr[k] = std::max<uint32_t>(exec_w, chosen_tg);
+                    uint32_t exec_w = static_cast<uint32_t>(pso.threadExecutionWidth);
+                    const auto& spec = specs_ptr[k];
+                    if (spec.required_simd_width != 0) {
+                        if (exec_w != spec.required_simd_width || max_tg < spec.pref_tg_size) {
+                            errors[k] = "Requires " + std::to_string(spec.pref_tg_size) + " threads of SIMD width " +
+                                std::to_string(spec.required_simd_width) + "; pipeline reports max " +
+                                std::to_string(max_tg) + " threads, SIMD width " + std::to_string(exec_w);
+                            return;
+                        }
+                        tg_ptr[k] = spec.pref_tg_size;
+                    } else {
+                        uint32_t chosen_tg = std::min(spec.pref_tg_size, max_tg);
+                        tg_ptr[k] = std::max(exec_w, (chosen_tg / exec_w) * exec_w);
+                    }
                     pipes_ptr[k] = pso;
                     descs_ptr[k] = desc;
                 }
             }
         );
 
-        if (!all_ok) {
-            err = first_err;
-            return false;
+        for (int k = 0; k < MTLK_COUNT; ++k) {
+            if (!worker_errors[k].empty()) {
+                err = "Metal kernel " + std::to_string(k) + ": " + worker_errors[k];
+                return false;
+            }
         }
 
         if (bin_archive && !archive_loaded_from_disk && archive_url) {
@@ -563,7 +555,7 @@ public:
     static bool commit_and_wait(id<MTLCommandBuffer> cmd) {
         [cmd commit];
         [cmd waitUntilCompleted];
-        if (cmd.status == MTLCommandBufferStatusError) {
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
             const char* msg = (cmd.error && cmd.error.localizedDescription)
                 ? cmd.error.localizedDescription.UTF8String
                 : "MTLCommandBuffer execution error";
@@ -619,34 +611,41 @@ public:
         }
     }
 
-    void refresh_collider_and_cloth_side_cpu_or_gpu(const SolverCommon& c, id<MTLCommandBuffer> existing_cmd = nil, MtlEncoderTracker* existing_trk = nullptr) {
+    bool reset_cloth_side(const SolverCommon& c, bool gather_positions = false) {
+        cloth_side_dirty = true;
         std::memset(arena_cpu + contact_active.arena_offset, 0, contact_active.alloc_bytes);
         std::memset(arena_cpu + contact_pushed.arena_offset, 0, contact_pushed.alloc_bytes);
         std::memset(arena_cpu + sc_pushed.arena_offset, 0, sc_pushed.alloc_bytes);
 
-        if (c.num_coll_verts > 0 && c.num_coll_tris > 0 && c.num_weld_coll_verts > 0) {
-            if (existing_trk) {
-                encode_collider_refit(*existing_trk, c, 0.0f, 1.0f, 0.0f);
-                encode_cloth_side(*existing_trk, c);
-            } else {
-                id<MTLCommandBuffer> cmd = existing_cmd ? existing_cmd : [g_mtl.queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
-                MtlEncoderTracker trk{enc, arena_buf};
+        const int nv = c.num_sim_verts;
+        const bool has_coll = c.num_coll_verts > 0 && c.num_coll_tris > 0 && c.num_weld_coll_verts > 0;
+        if (!has_coll && nv > 0) {
+            int* side_ptr = reinterpret_cast<int*>(arena_cpu + comp_id.arena_offset) + nv;
+            float* rc_ptr = reinterpret_cast<float*>(arena_cpu + rest_clearance.arena_offset);
+            std::fill(side_ptr, side_ptr + nv, 1);
+            std::fill(side_ptr + nv, side_ptr + 2 * nv, 0);
+            std::fill(rc_ptr, rc_ptr + static_cast<size_t>(nv) * c.collider_rc_slots(), 1e6f);
+        }
+        if (gather_positions || has_coll) {
+            id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
+            MtlEncoderTracker trk{enc, arena_buf};
+            if (gather_positions) {
+                enc_dispatch_1d(trk, bs_gather_reset, nv, &nv);
+                const size_t sv3 = static_cast<size_t>(nv) * 3 * sizeof(float);
+                enc_copy_u32(trk, pos, prev_pos, sv3);
+                enc_copy_u32(trk, pos, pin_prev, sv3);
+                enc_copy_u32(trk, pos, pin_curr, sv3);
+            }
+            if (has_coll) {
                 encode_collider_refit(trk, c, 0.0f, 1.0f, 0.0f);
                 encode_cloth_side(trk, c);
-                [enc endEncoding];
-                if (!existing_cmd) {
-                    commit_and_wait(cmd);
-                }
             }
-        } else if (c.num_sim_verts > 0) {
-            int* side_ptr = reinterpret_cast<int*>(arena_cpu + comp_id.arena_offset) + c.num_sim_verts;
-            float* rc_ptr = reinterpret_cast<float*>(arena_cpu + rest_clearance.arena_offset);
-            std::fill(side_ptr, side_ptr + c.num_sim_verts, 1);
-            std::fill(side_ptr + c.num_sim_verts, side_ptr + 2 * c.num_sim_verts, 0);
-            std::fill(rc_ptr, rc_ptr + static_cast<size_t>(c.num_sim_verts) * static_cast<size_t>(c.collider_rc_slots()), 1e6f);
+            [enc endEncoding];
+            if (!commit_and_wait(cmd)) return false;
         }
         cloth_side_dirty = false;
+        return true;
     }
 
     void build_binding_tables() {
@@ -958,8 +957,7 @@ public:
                 copy_to(bvh_internal_nodes, coll_prep->bvh.internal_nodes_by_depth.data(), int_nodes_bytes);
             }
 
-            refresh_collider_and_cloth_side_cpu_or_gpu(c);
-            return true;
+            return reset_cloth_side(c);
         }
     }
 
@@ -1145,26 +1143,10 @@ public:
             }
 
             int nv = c.num_sim_verts;
-            bool need_gpu_coll = (c.num_coll_verts > 0 && c.num_coll_tris > 0 && c.num_weld_coll_verts > 0);
 
             if (has_rpos) {
                 vert_stretch_dirty = true;
                 std::memcpy(arena_cpu + render_pin_in.arena_offset, initial_render_positions, rv3);
-                id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
-                MtlEncoderTracker trk{enc, arena_buf};
-
-                enc_dispatch_1d(trk, bs_gather_reset, nv, &nv);
-                enc_barrier(trk);
-
-                enc_copy_u32(trk, pos, prev_pos, sv3);
-                enc_copy_u32(trk, pos, pin_prev, sv3);
-                enc_copy_u32(trk, pos, pin_curr, sv3);
-                enc_barrier(trk);
-
-                refresh_collider_and_cloth_side_cpu_or_gpu(c, cmd, need_gpu_coll ? &trk : nullptr);
-                [enc endEncoding];
-                return commit_and_wait(cmd);
             } else {
                 if (nv > 0) {
                     std::memcpy(arena_cpu + pos.arena_offset, arena_cpu + rest_pos.arena_offset, sv3);
@@ -1177,9 +1159,8 @@ public:
                     std::fill(rs_ptr, rs_ptr + c.num_render_verts, 1.0f);
                 }
                 vert_stretch_dirty = false;
-                refresh_collider_and_cloth_side_cpu_or_gpu(c);
-                return true;
             }
+            return reset_cloth_side(c, has_rpos);
         }
     }
 
@@ -1301,12 +1282,8 @@ public:
             id<MTLCommandBuffer> cmd = [g_mtl.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = make_concurrent_encoder(cmd);
             MtlEncoderTracker trk{enc, arena_buf};
-            has_stepped = true;
-            if (cloth_side_dirty) {
-                if (nv > 0 && ncv > 0 && nct > 0 && nwv > 0) {
-                    encode_cloth_side(trk, c);
-                }
-                cloth_side_dirty = false;
+            if (cloth_side_dirty && nv > 0 && ncv > 0 && nct > 0 && nwv > 0) {
+                encode_cloth_side(trk, c);
             }
 
             const GpuXpbdParams& p = c.params;
@@ -1529,7 +1506,6 @@ public:
                 }
                 struct { int nrv, mode; } pc_sc{nrv, 1};
                 enc_dispatch_1d(trk, bs_scatter_render, nrv, &pc_sc);
-                vert_stretch_dirty = false;
             } else {
                 struct { int nrv, mode; } pc_sc{nrv, 0};
                 enc_dispatch_1d(trk, bs_scatter_render, nrv, &pc_sc);
@@ -1538,11 +1514,13 @@ public:
                     struct { int num_edges, write_vert; } pc_rs{num_stretch_edges, 0};
                     enc_dispatch_1d(trk, bs_reduce_stretch, num_stretch_edges, &pc_rs);
                 }
-                vert_stretch_dirty = true;
             }
 
             [enc endEncoding];
             if (!commit_and_wait(cmd)) return false;
+            cloth_side_dirty = false;
+            has_stepped = true;
+            vert_stretch_dirty = !want_vert_stretch;
 
             const float* uma_out = reinterpret_cast<const float*>(arena_cpu + render_pos_out.arena_offset);
             if (rv3 > 0 && out_render_positions != uma_out) {

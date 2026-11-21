@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 r"""
 End-to-End Verification Suite for GPU XPBD Hair & Fur (`CURVES` / 1D Elastic Rods) on Blender 5.3+.
-Covers CUDA + Vulkan Compute parity, 3-vertex rod bending, 4-vertex helical curl torsion,
+Covers Metal, CUDA and Vulkan Compute parity, 3-vertex rod bending, 4-vertex helical curl torsion,
 cylindrical cross-flow wind, Sculpt-mode orphan/zero-length curve resilience, Blender 5.3
 native `Quick Fur` -> `GPU Hair Dynamics` 1-click upgrade, `DeformCurvesOnSurface`, and
 two-way Hair + Cloth + Body co-simulation with `.pc2` cache baking.
@@ -16,6 +16,7 @@ import math
 import sys
 import tempfile
 from pathlib import Path
+from itertools import combinations
 from typing import List, Sequence, Tuple
 
 import bmesh
@@ -76,8 +77,10 @@ def assert_true(cond: bool, msg: str) -> None:
 
 def active_backends() -> List[str]:
     out: List[str] = []
-    for bk in ("CUDA", "VULKAN", "METAL"):
+    for bk in (("METAL", "VULKAN") if sys.platform == "darwin" else ("CUDA", "VULKAN")):
         info = query_gpu_device(bk)
+        if bk == "METAL":
+            assert_true(info.available and info.backend == bk, f"Metal unavailable: {info.error}")
         if info.available and info.backend == bk:
             out.append(bk)
     assert_true(len(out) >= 1, "No GPU compute backend available for Hair E2E tests.")
@@ -238,13 +241,13 @@ def test_hair_rod_bending_and_curl_torsion_parity(backends: Sequence[str], tmp_d
             f"[{bk}] Helical curl collapsed under gravity: r_xy={r_xy*1000:.2f}mm vs rest {r_rest*1000:.1f}mm",
         )
 
-    if "CUDA" in silky_tips and "VULKAN" in silky_tips:
-        diff_mm = float(np.linalg.norm(silky_tips["CUDA"] - silky_tips["VULKAN"])) * 1000.0
-        curl_diff_mm = abs(curl_radii["CUDA"] - curl_radii["VULKAN"]) * 1000.0
-        print(f"  [Parity] CUDA vs VULKAN tip diff={diff_mm:.2f} mm | curl radius diff={curl_diff_mm:.2f} mm")
-        assert_true(diff_mm < 5.0 and curl_diff_mm < 3.0, f"CUDA/VULKAN parity drift: {diff_mm:.2f}mm / {curl_diff_mm:.2f}mm")
+    for a, b in combinations(silky_tips, 2):
+        diff_mm = float(np.linalg.norm(silky_tips[a] - silky_tips[b])) * 1000.0
+        curl_diff_mm = abs(curl_radii[a] - curl_radii[b]) * 1000.0
+        print(f"  [Parity] {a} vs {b} tip diff={diff_mm:.2f} mm | curl radius diff={curl_diff_mm:.2f} mm")
+        assert_true(diff_mm < 5.0 and curl_diff_mm < 3.0, f"{a}/{b} parity drift: {diff_mm:.2f}mm / {curl_diff_mm:.2f}mm")
 
-    print("  [PASS] 1D rod bending, 3D helical curl torsion, and CUDA/VULKAN parity verified.")
+    print("  [PASS] 1D rod bending, 3D helical curl torsion, and available backend parity verified.")
 
 
 def test_aerodynamic_wind_and_orphan_curve_resilience(backends: Sequence[str]) -> None:
@@ -309,10 +312,10 @@ def test_aerodynamic_wind_and_orphan_curve_resilience(backends: Sequence[str]) -
         assert_true(mean_dx > 0.045, f"[{bk}] Hair did not respond to cylindrical wind: dx={mean_dx:.4f}m")
         close_gn_timeline_session()
 
-    if "CUDA" in wind_dx and "VULKAN" in wind_dx:
-        wdiff = abs(wind_dx["CUDA"] - wind_dx["VULKAN"]) * 1000.0
-        print(f"  [Parity] CUDA vs VULKAN wind tip +X diff = {wdiff:.2f} mm")
-        assert_true(wdiff < 8.0, f"CUDA/VULKAN wind parity drift: {wdiff:.2f} mm")
+    for a, b in combinations(wind_dx, 2):
+        wdiff = abs(wind_dx[a] - wind_dx[b]) * 1000.0
+        print(f"  [Parity] {a} vs {b} wind tip +X diff = {wdiff:.2f} mm")
+        assert_true(wdiff < 8.0, f"{a}/{b} wind parity drift: {wdiff:.2f} mm")
 
     print("  [PASS] Cylindrical hair wind & orphan/duplicate-point groom resilience verified.")
 
@@ -636,12 +639,12 @@ def test_guide_proxy_high_density_groom_and_parity(backends: Sequence[str], tmp_
         res_free = bpy.ops.gpuxpbd.free_bake()
         assert_true("FINISHED" in res_free and not pc2_file.exists(), f"[{bk}] Free Cache did not clean Guide-Proxy PC2")
 
-    if "CUDA" in end_tips_by_bk and "VULKAN" in end_tips_by_bk:
-        pdiff_mm = float(np.mean(np.linalg.norm(end_tips_by_bk["CUDA"] - end_tips_by_bk["VULKAN"], axis=1))) * 1000.0
-        print(f"  [Parity] Guide-Proxy CUDA vs VULKAN mean tip diff = {pdiff_mm:.2f} mm")
-        assert_true(pdiff_mm < 5.0, f"Guide-Proxy CUDA/VULKAN parity drift: {pdiff_mm:.2f} mm")
+    for a, b in combinations(end_tips_by_bk, 2):
+        pdiff_mm = float(np.mean(np.linalg.norm(end_tips_by_bk[a] - end_tips_by_bk[b], axis=1))) * 1000.0
+        print(f"  [Parity] Guide-Proxy {a} vs {b} mean tip diff = {pdiff_mm:.2f} mm")
+        assert_true(pdiff_mm < 5.0, f"Guide-Proxy {a}/{b} parity drift: {pdiff_mm:.2f} mm")
 
-    print("  [PASS] High-density Guide-Proxy groom skinning, lock cohesion, and CUDA/VULKAN parity verified.")
+    print("  [PASS] High-density Guide-Proxy groom skinning, lock cohesion, and available backend parity verified.")
 
 
 def test_authored_groom_guides() -> None:
@@ -1362,6 +1365,7 @@ def test_open_rim_attached_groom(backends: Sequence[str], tmp_dir: Path) -> None
         groom.gpuxpbd.pre_roll_frames = 0
         groom.gpuxpbd.custom_cache_path = str(tmp_dir / f"open_rim_{bk}.pc2")
         with SimulationSession(bpy.context, groom, for_bake=True, f_start=1).open(bpy.context) as sess:
+            assert_true(sess.solver.active_backend == bk, f"Expected {bk}, got {sess.solver.active_backend}")
             i = sess.primary_idx
             cd = sess.cloth_datas[i]
             hard = np.flatnonzero(cd.pin_weights >= 0.999)
