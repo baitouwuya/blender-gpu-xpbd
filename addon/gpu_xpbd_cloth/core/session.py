@@ -165,7 +165,8 @@ class SimulationSession:
         self.gn_bindings: List[Optional[object]] = []
         self.gn_resolved: List[Optional[object]] = []
         self.gn_carriers: List[Optional[bpy.types.Object]] = []
-        self.last_world_frames: List[Optional[np.ndarray]] = []
+        self._last_world_frames: List[Optional[np.ndarray]] = []
+        self._bake_output: Optional[np.ndarray] = None
         self.last_cloth_mws: List[Optional[np.ndarray]] = []
         self.render_slices: List[Tuple[int, int]] = []
         self.orig_mws: List = []
@@ -185,6 +186,20 @@ class SimulationSession:
         self.step_times: List[float] = []
         self._live_step_idx: int = 0
         self._closed = False
+
+    def _snapshot_bake_output(self) -> None:
+        output, self._bake_output = self._bake_output, None
+        if output is not None:
+            self._last_world_frames = [
+                output[r0:r1].copy() if carrier is not None else None
+                for (r0, r1), carrier in zip(self.render_slices, self.gn_carriers)
+            ]
+
+    @property
+    def last_world_frames(self) -> List[Optional[np.ndarray]]:
+        """Owned GN poses; callers may retain them across steps and solver teardown."""
+        self._snapshot_bake_output()
+        return self._last_world_frames
 
     def are_objects_valid(self, scene: Optional[bpy.types.Scene] = None) -> bool:
         """Returns False if Undo, deletion, or .blend reload invalidated any participating StructRNA handle."""
@@ -235,7 +250,7 @@ class SimulationSession:
             self.gn_bindings = [find_gn_cloth_binding(g) for g in self.garment_objs]
             self.gn_resolved = [None] * self.num_garments
             self.gn_carriers = [None] * self.num_garments
-            self.last_world_frames = [None] * self.num_garments
+            self._last_world_frames = [None] * self.num_garments
             self.last_cloth_mws = [None] * self.num_garments
             self.adaptive_ctrl.reset()
 
@@ -425,6 +440,8 @@ class SimulationSession:
                     )
                     for p_path, cd in zip(self.pc2_paths, self.cloth_datas)
                 ]
+                # ExitStack is LIFO: retire the mapped frame before the solver is destroyed.
+                self._stack.callback(self._snapshot_bake_output)
 
             return self
         except Exception:
@@ -585,6 +602,7 @@ class SimulationSession:
                 self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
             )
 
+        self._bake_output = None  # The next step overwrites the mapped output.
         sim_out = self.solver.step_frame(
             self.pin_buf if any_pins_moved else None,
             self.coll_buf if any_coll_moved else None,
@@ -600,9 +618,9 @@ class SimulationSession:
             mon.update(frame, g_world, gpu_max_edge_ratio=float(gpu_stretches[gi]))
             if self.gn_carriers[gi] is not None:
                 wr.append_frame(g_world)
-                self.last_world_frames[gi] = g_world.copy()
             else:
                 wr.append_frame(world_to_local_points(g_world, omw, out=lbuf))
+        self._bake_output = sim_out  # PC2 consumed it synchronously; snapshot only on demand.
 
     def step_live_frame(
         self,
@@ -695,6 +713,7 @@ class SimulationSession:
             )
         )
 
+        self._snapshot_bake_output()  # Live output must not overwrite a pending bake pose.
         sim_out = self.solver.step_frame(
             self.pin_buf if any_pins_moved else None,
             self.coll_buf if any_coll_moved else None,

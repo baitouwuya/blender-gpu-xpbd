@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
+import sys
 from typing import Dict, Iterator, List, Optional, Tuple
 
 import bpy
@@ -51,19 +52,21 @@ def transform_points(
     rot_t = np.ascontiguousarray(m[:3, :3].T, dtype=np.float32)
     trans = m[:3, 3]
     if (
-        out is not None
-        and out.shape == points.shape
-        and out.dtype == np.float32
-        and out.flags.c_contiguous
-        and not np.shares_memory(points, out)
+        out is None
+        or out.shape != points.shape
+        or out.dtype != np.float32
+        or not out.flags.c_contiguous
+        or np.shares_memory(points, out)
     ):
-        np.matmul(points, rot_t, out=out)
+        out = np.empty(points.shape, dtype=np.float32)
+    np.matmul(points, rot_t, out=out)
+    if sys.platform == "darwin" and len(out) >= 2048:
+        # Large packed XYZ buffers: scalar adds avoid NumPy's (N,3) broadcast loop.
+        for column, offset in zip(out.T, trans):
+            column += offset
+    else:
         out += trans
-        return out
-    res = np.empty(points.shape, dtype=np.float32)
-    np.matmul(points, rot_t, out=res)
-    res += trans
-    return res
+    return out
 
 
 def world_to_local_points(
