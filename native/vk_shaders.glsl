@@ -2669,22 +2669,8 @@ void main() {
                         bool inter = ga != gu;
                         if (inter ? only_intra || garments[ga].collide_other_garments == 0 : only_inter) continue;
 
-                        float wa = inv_mass_eff[a], wb = inv_mass_eff[b], wc = capsule ? 0.0 : inv_mass_eff[c];
-                        if (wi + wj + wa + wb + wc <= 0.0) continue;
-
                         vec3 pa = load_p(a), pb = load_p(b), pcv = load_p(c);
                         vec3 lo = min(pa, min(pb, pcv)), hi = max(pa, max(pb, pcv));
-
-                        if (comp == comp_id[a] && (sc_near_triangle(u_start, u_end, a, b, c) ||
-                            (edge_query && sc_near_triangle(v_start, v_end, a, b, c)))) continue;
-
-                        vec3 ab = pb - pa, ac = pcv - pa;
-                        vec3 x0 = p0 - pa, x1 = edge_query ? p1 - pa : x0;
-                        vec3 fn = sc_cross(ab, ac);
-                        float fn2 = dot(fn, fn);
-                        float h0 = dot(x0, fn), h1 = edge_query ? dot(x1, fn) : h0;
-                        float nearest_h = min(abs(h0), abs(h1));
-                        bool same_side = (h0 > 0.0 && h1 > 0.0) || (h0 < 0.0 && h1 < 0.0);
                         GarmentConfig gt = inter ? garments[ga] : gp;
                         float e1 = inter ? max(1e-5, gt.avg_edge_length) : e0;
                         float base1 = inter ? max(1e-4, gt.cloth_thickness) : base0;
@@ -2703,7 +2689,21 @@ void main() {
                             target_rmax = max(target_rmax, floor1);
                         }
                         float d_bound = 1.000001 * max(inter_min, query_rmax + target_rmax);
+                        // Most shared-cell references are outside the actual contact reach.
                         if (any(lessThan(pmax, lo - d_bound)) || any(greaterThan(pmin, hi + d_bound))) continue;
+
+                        float wa = inv_mass_eff[a], wb = inv_mass_eff[b], wc = capsule ? 0.0 : inv_mass_eff[c];
+                        if (wi + wj + wa + wb + wc <= 0.0) continue;
+                        if (comp == comp_id[a] && (sc_near_triangle(u_start, u_end, a, b, c) ||
+                            (edge_query && sc_near_triangle(v_start, v_end, a, b, c)))) continue;
+
+                        vec3 ab = pb - pa, ac = pcv - pa;
+                        vec3 x0 = p0 - pa, x1 = edge_query ? p1 - pa : x0;
+                        vec3 fn = sc_cross(ab, ac);
+                        float fn2 = dot(fn, fn);
+                        float h0 = dot(x0, fn), h1 = edge_query ? dot(x1, fn) : h0;
+                        float nearest_h = min(abs(h0), abs(h1));
+                        bool same_side = (h0 > 0.0 && h1 > 0.0) || (h0 < 0.0 && h1 < 0.0);
                         if (same_side && nearest_h * nearest_h > d_bound * d_bound * fn2) continue;
 
                         vec3 bary;

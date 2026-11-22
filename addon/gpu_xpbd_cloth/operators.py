@@ -374,14 +374,14 @@ class GPUXPBD_OT_free_bake(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        from .geonodes import find_gn_cloth_binding, has_baked_curves_cache
+        from .geonodes import find_gn_cloth_binding, find_hair_stage, has_active_sessions
 
         ob = context.active_object
-        if ob is None or ob.type not in ("MESH", "CURVES"):
+        if ob is None or ob.type not in ("MESH", "CURVES") or has_active_sessions():
             return False
         if ob.type == "CURVES":
-            if has_baked_curves_cache(ob):
-                return True
+            b = find_hair_stage(ob, include_disabled=True)
+            return b is not None and b.has_baked_pc2_modifier()
         elif CACHE_MODIFIER_NAME in ob.modifiers:
             return True
         gn_b = find_gn_cloth_binding(ob)
@@ -391,22 +391,23 @@ class GPUXPBD_OT_free_bake(bpy.types.Operator):
         from .geonodes import (
             close_gn_timeline_session,
             find_gn_cloth_binding,
-            remove_curves_cache_modifier,
+            find_hair_stage,
+            retire_hair_cache,
         )
 
         obj = context.active_object
         close_gn_timeline_session()
         if obj.type == "CURVES":
-            remove_curves_cache_modifier(obj, delete_file=True)
+            retire_hair_cache(find_hair_stage(obj, include_disabled=True), delete_file=True)
         else:
             remove_mesh_cache_modifier(obj, delete_file=True)
-        gn_b = find_gn_cloth_binding(obj)
-        if gn_b is not None:
-            car = gn_b.get_carrier_object()
-            if car is not None:
-                remove_mesh_cache_modifier(car, delete_file=True)
-            gn_b.set_value("_Cache Active", False)
-            obj.update_tag()
+            gn_b = find_gn_cloth_binding(obj)
+            if gn_b is not None:
+                gn_b.ensure_cache_active(False)
+                car = gn_b.get_carrier_object()
+                if car is not None:
+                    remove_mesh_cache_modifier(car, delete_file=True)
+                obj.update_tag()
         obj.gpuxpbd.stat_baked_frames = 0
         context.view_layer.update()
         self.report({"INFO"}, tr_rpt("Cleared GPU cloth cache on '{name}'").format(name=obj.name))
@@ -440,7 +441,7 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
         )
 
     def invoke(self, context, _event):
-        from .geonodes import ensure_curves_cache_modifier, update_gn_carrier_frame
+        from .geonodes import find_hair_stage, update_gn_carrier_frame
 
         scene = context.scene
         if scene.gpuxpbd.live_running:
@@ -478,12 +479,7 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
                     gn_b.ensure_cache_active(True)
                 elif car is not None and g.type == "CURVES":
                     update_gn_carrier_frame(car, cd.rest_world_pos, None)
-                    ensure_curves_cache_modifier(
-                        g,
-                        carrier_obj=car,
-                        active=True,
-                        deform_on_surface=bool(g.gpuxpbd.hair_deform_on_surface),
-                    )
+                    find_hair_stage(g).ensure_cache_active(True)
                 else:
                     for m in g.modifiers:
                         if (m.name == CACHE_MODIFIER_NAME or m.type == "ARMATURE") and m.show_viewport:

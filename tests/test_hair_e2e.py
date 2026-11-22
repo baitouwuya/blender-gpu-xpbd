@@ -31,11 +31,24 @@ if str(ADDON_PARENT) not in sys.path:
 import gpu_xpbd_cloth  # noqa: E402
 from gpu_xpbd_cloth.core.binding import query_gpu_device  # noqa: E402
 from gpu_xpbd_cloth.core.diagnostics import StabilityMonitor  # noqa: E402
-from gpu_xpbd_cloth.core.hair_guides import build_hair_guide_binding  # noqa: E402
+from gpu_xpbd_cloth.core.extractor import (  # noqa: E402
+    _cap_guide_radii,
+    _read_authored_hair_guides,
+    _read_hair_locks,
+    HairGuideTopologyError,
+    extract_cloth_topology,
+)
+from gpu_xpbd_cloth.core.hair_guides import HairGuideSource, build_hair_guide_binding  # noqa: E402
+from gpu_xpbd_cloth.core.pc2_io import CACHE_MODIFIER_NAME, Pc2StreamWriter, ensure_mesh_cache_modifier  # noqa: E402
 from gpu_xpbd_cloth.core.session import SimulationSession  # noqa: E402
 from gpu_xpbd_cloth.geonodes import (  # noqa: E402
     ATTR_PIN,
     GN_SCHEMA_VERSION,
+    HAIR_BIND_REFERENCE,
+    HAIR_BOUND_SOURCE,
+    HAIR_GN_SCHEMA_VERSION,
+    HAIR_SOURCE,
+    HAIR_STATUS,
     NG_HAIR_CACHE_BRIDGE,
     NG_HAIR_CARRIER_DEFORM,
     NG_HAIR_DYNAMICS,
@@ -43,7 +56,9 @@ from gpu_xpbd_cloth.geonodes import (  # noqa: E402
     ensure_gn_carrier_object,
     ensure_gpu_hair_cache_bridge_group,
     find_gn_cloth_binding,
+    find_hair_stage,
     has_baked_curves_cache,
+    update_gn_carrier_frame,
 )
 from gpu_xpbd_cloth.locales.zh_hans import TRANSLATIONS  # noqa: E402
 from gpu_xpbd_cloth.presets import HAIR_PRESETS  # noqa: E402
@@ -629,6 +644,189 @@ def test_guide_proxy_high_density_groom_and_parity(backends: Sequence[str], tmp_
     print("  [PASS] High-density Guide-Proxy groom skinning, lock cohesion, and CUDA/VULKAN parity verified.")
 
 
+def test_authored_groom_guides() -> None:
+    print("\n=== Authored groom guide maps, hard groups and Schema-9 playback ===")
+    clear_scene()
+
+    def strand(length, n, x=0.0):
+        u = np.linspace(0, 1, n, dtype=np.float32) ** 1.5
+        return np.column_stack((x + 0.04 * u**2, np.zeros(n, np.float32), length * u))
+
+    curves = [strand(0.12 + i * 0.013, 3 + i % 4) for i in range(11)]
+    curves[8] = np.zeros((2, 3), dtype=np.float32)
+    groom = create_curves_object("AuthoredGroom", curves)
+    data = groom.data
+
+    def attr(name, values, kind="INT", domain="CURVE"):
+        existing = data.attributes.get(name)
+        if existing is not None:
+            data.attributes.remove(existing)
+        a = data.attributes.new(name, kind, domain)
+        a.data.foreach_set("value", np.asarray(values, dtype={"BOOLEAN": bool, "FLOAT": np.float32, "INT": np.int32}[kind]))
+
+    attr("source_fold", [-1] * 3 + [0] * 8)
+    attr("groom_group_id", [1] * 9 + [2] * 2)
+    attr("clump_id", [7] * 7 + [8] * 2 + [-987654] * 2)
+    attr("is_guide", [0] * len(data.points), domain="POINT")
+    attr("groom_guide", [1.] * len(curves), kind="FLOAT")
+    attr("guide_curve_index", [0.] * len(curves), kind="FLOAT")
+    assert _read_authored_hair_guides(data) == (None, None)
+    attr("is_guide", [2] + [0] * 10)
+    assert _read_authored_hair_guides(data) == (None, None)
+    attr("groom_guide", [True] + [False] * 10, kind="BOOLEAN")
+    attr("is_guide", [0] * 4 + [1] + [0] * 6)
+    attr("guide_curve_index", [-1, 0, 3, 3, -987654, 3, 100, 8, 7, 100, -987654])
+    mask, producer = _read_authored_hair_guides(data)
+    np.testing.assert_array_equal(np.flatnonzero(mask), [0, 4])
+    locks = _read_hair_locks(data)
+    offsets = np.r_[0, np.cumsum([len(c) for c in curves])].astype(np.int32)
+    rest = np.vstack(curves)
+    k = 6
+    gb = build_hair_guide_binding(rest, offsets, Matrix.Identity(4), 5, k, locks,
+                                  guide_mask=mask, guide_curve_index=producer, root_pin_points=2)
+    donor_ids = gb.guide_curve_indices[np.stack((gb.curve_g0, gb.curve_g1, gb.curve_g2), axis=1) // k]
+    w = np.stack((gb.curve_w0, gb.curve_w1, gb.curve_w2), axis=1)
+    assert set(gb.guide_curve_indices) >= {0, 3, 4}
+    assert not (set(gb.guide_curve_indices) >= {7, 8})  # A cycle cannot certify a producer guide.
+    np.testing.assert_array_equal(locks[donor_ids], np.broadcast_to(locks[:, None], locks[donor_ids].shape))
+    np.testing.assert_array_equal(w.sum(axis=1), 1.0)
+    np.testing.assert_array_equal(w[:, 2], 0.0)
+    np.testing.assert_array_equal(donor_ids[[1, 5]], [[0, 0, 0], [3, 3, 3]])
+    np.testing.assert_array_equal(w[[1, 5]], [[1, 0, 0], [1, 0, 0]])
+    assert donor_ids[2, 0] == 0  # A valid index in another lock must not override the lock.
+    assert w[6, 1] > 0.0  # Unmapped curve in the two-donor group.
+    assert build_hair_guide_binding(rest, offsets, Matrix.Identity(4), 1, k, locks).num_guides == 4
+    np.testing.assert_array_equal(gb.guide_base_local[::k], rest[offsets[gb.guide_curve_indices]])
+    np.testing.assert_array_equal(gb.guide_base_local[k - 1::k], rest[offsets[gb.guide_curve_indices + 1] - 1])
+    old_pin = np.diff(offsets)[gb.guide_curve_indices] - 1
+    left = offsets[gb.guide_curve_indices] + old_pin // (k - 1)
+    np.testing.assert_allclose(gb.guide_base_local[1::k], rest[left] + (rest[left + 1] - rest[left]) *
+                               (old_pin % (k - 1))[:, None] / (k - 1), atol=1e-7)
+
+    assert "FINISHED" in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="HAIR")
+    b = find_gn_cloth_binding(groom)
+    b.set_value("Live Timeline", False)
+    b.set_value("Deform on Surface", False)
+    assert extract_cloth_topology(groom, bpy.context.evaluated_depsgraph_get()).guide_binding is None  # Below budget.
+    car = ensure_gn_carrier_object(bpy.context.scene, groom, gb.guide_rest_world, gb.guide_seg_tris, b, gb)
+    b.set_value("_Cache Active", True)
+    groom.update_tag()
+    np.testing.assert_array_equal(read_evaluated_curves_world(groom), rest)
+    moved = gb.guide_rest_world.copy()
+    slot = int(np.flatnonzero(gb.guide_curve_indices == 3)[0])
+    moved[slot * k + 2:slot * k + k, 0] += .012
+    car.data.vertices.foreach_set("co", moved.ravel())
+    car.data.update()
+    groom.update_tag()
+    posed = read_evaluated_curves_world(groom)
+    np.testing.assert_array_equal(posed[:offsets[3]], rest[:offsets[3]])
+    assert np.linalg.norm(posed[offsets[6] - 1] - rest[offsets[6] - 1]) > .008
+
+    # More than the GN socket's 64-guide minimum: verify evaluated metadata goes through extraction.
+    dense = create_curves_object("DenseAuthoredGroom", curves * 7)
+    data = dense.data
+    attr("groom_group_id", np.tile([1] * 9 + [2] * 2, 7))
+    attr("is_guide", np.arange(77) == 37, kind="BOOLEAN")
+    attr("guide_curve_index", np.where((np.arange(77) % 11) < 9, 37, -987654))
+    assert "FINISHED" in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="HAIR")
+    b = find_gn_cloth_binding(dense)
+    b.set_value("Max Guide Curves", 64)
+    item = extract_cloth_topology(dense, bpy.context.evaluated_depsgraph_get()).guide_binding
+    assert item.num_guides == 64
+    children = np.setdiff1d(np.flatnonzero((np.arange(77) % 11) < 9), item.guide_curve_indices)
+    assert children.size > 0
+    np.testing.assert_array_equal(item.guide_curve_indices[item.curve_g0[children] // item.guide_points], 37)
+    np.testing.assert_array_equal(item.curve_w0[children], 1.0)
+    print("  [PASS] Typed masks/maps, group coverage, donor isolation and exact GN rest identity")
+
+
+def test_groom_guide_sampling() -> None:
+    print("\n=== Physical length strata, curvature, and reusable donor domain ===")
+    lengths = np.array([.045, .049, .051, .055, .40, .43, .45, .46], np.float32)
+    counts = np.array([2, 6, 5, 7, 3, 6, 8, 5])
+    rows = [np.column_stack((np.zeros(n), np.zeros(n), size * np.linspace(0, 1, n)**2))
+            for n, size in zip(counts, lengths)]
+    points, offsets = np.vstack(rows).astype(np.float32), np.r_[0, counts.cumsum()].astype(np.int32)
+    gb = build_hair_guide_binding(points, offsets, Matrix.Identity(4), 2, 8)
+    primary = gb.guide_curve_indices[gb.curve_g0 // 8]
+    np.testing.assert_array_equal(lengths[primary] < .1, lengths < .1)
+    np.testing.assert_allclose(np.diff(gb.guide_base_local.reshape(2, 8, 3)[:, :, 2]),
+                               np.broadcast_to(lengths[gb.guide_curve_indices, None] / 7, (2, 7)), atol=.003)
+
+    # The corner is not at an integer-index slot; arc placement can land near it.
+    corner = np.array([[0, 0, 0], [.04, 0, 0], [.20, 0, 0], [.20, .2, 0], [.20, .30, 0]], np.float32)
+    zero = np.repeat(corner[-1:], 2, axis=0)
+    source = HairGuideSource(np.vstack((corner, zero)), np.array([0, 5, 7], np.int32), np.array([-1, 4]))
+    external = build_hair_guide_binding(points, offsets, Matrix.Identity(4), 1, 6,
+                                       np.where(lengths < .1, -1, 4), donors=source)
+    assert external.num_guides == 2 and external.uses_external_source
+    assert external.src_i1.max() == 6 and external.render_curve_offsets[-1] == len(points)
+    np.testing.assert_array_equal(external.guide_base_local[6:], np.broadcast_to(corner[-1], (6, 3)))
+    assert np.linalg.norm(np.diff(external.guide_base_local[:6], axis=0), axis=1).sum() > .49
+    try:
+        build_hair_guide_binding(points, offsets, Matrix.Identity(4), 1, 6, np.zeros(8, np.int32), donors=source)
+    except ValueError as exc:
+        assert "No external hair guide donor" in str(exc)
+    else:
+        raise AssertionError("Missing external donor lock was silently bridged")
+    print("  [PASS] Length strata, curvature and endpoint/degenerate handling")
+
+
+def test_guide_clearance_grid() -> None:
+    print("\n=== Grid rest clearance vs. brute force ===")
+    # Independent double-precision oracle: evaluate the unconstrained point and all four sides.
+    rng = np.random.default_rng(93)
+    k, n = 4, 42
+    roots = rng.uniform(-.015, .015, (n, 1, 3))
+    points = (roots + rng.uniform(-.018, .018, (n, k, 3)).cumsum(axis=1)).reshape(-1, 3).astype(np.float32)
+    points[2] = points[1]  # No capsule for a coincident link.
+    a = (np.arange(n)[:, None] * k + np.arange(k - 1)).ravel().astype(np.int32)
+    triangles = np.column_stack((a, a + 1, a + 1))
+    pins = np.zeros(len(points), dtype=np.float32)
+    pins[::k] = 1
+    pins[-k:] = 1
+    taper = np.tile(np.linspace(1, .32, k, dtype=np.float32), n)
+    radius = .003
+    p = points.astype(np.float64)
+    expected = np.ones(len(p))
+    for ii, i in enumerate(a):
+        for j in a[ii + 1:]:
+            if i // k == j // k:
+                continue
+            x, y, d = p[i + 1] - p[i], p[j + 1] - p[j], p[i] - p[j]
+            aa, bb, cc = x @ x, x @ y, y @ y
+            if min(aa, cc) < 1e-16:
+                continue
+            f, g = x @ d, y @ d
+            det = aa * cc - bb * bb
+            cand = [(0., np.clip(g / cc, 0, 1)), (1., np.clip((g + bb) / cc, 0, 1)),
+                    (np.clip(-f / aa, 0, 1), 0.), (np.clip((bb - f) / aa, 0, 1), 1.)]
+            if det > 0:
+                s, t = (bb * g - cc * f) / det, (aa * g - bb * f) / det
+                if 0 <= s <= 1 and 0 <= t <= 1:
+                    cand.append((s, t))
+            s, t = min(cand, key=lambda pair: np.linalg.norm(d + pair[0]*x - pair[1]*y))
+            if not any(w > 0 and pins[h] < .999 for h, w in ((i, 1-s), (i+1, s), (j, 1-t), (j+1, t))):
+                continue
+            contact = radius * ((1-s)*taper[i] + s*taper[i+1] + (1-t)*taper[j] + t*taper[j+1])
+            ids = [i, i+1, j, j+1]
+            expected[ids] = np.minimum(expected[ids], np.linalg.norm(d + s*x - t*y) / contact)
+    got = _cap_guide_radii(points, triangles, k, radius, taper, pins)
+    np.testing.assert_allclose(got, taper * np.maximum(.5, expected), atol=2e-6)
+    # Very shallow interior crossing: a near-parallel cutoff at sin^2(theta)=1e-8 misses it.
+    shallow = np.array([[0, 0, 0], [1, 0, 0], [0, -2e-5, 0], [1, 2e-5, 0]], np.float32)
+    shallow *= 10  # The four endpoints all have more clearance than the radius floor.
+    got = _cap_guide_radii(shallow, np.array([[0, 1, 1], [2, 3, 3]]), 2, 1e-4, None, np.zeros(4))
+    np.testing.assert_array_equal(got, .5)
+    # For parallel overlap, keep the legacy first-boundary tie break. Using the
+    # other endpoint of the overlap would sample a different tapered radius.
+    parallel = np.array([[0, 0, 0], [2, 0, 0], [1, .115, 0], [3, .115, 0]], np.float32)
+    taper = np.array([1., .5, 1., .5], np.float32)
+    got = _cap_guide_radii(parallel, np.array([[0, 1, 1], [2, 3, 3]]), 2, .1, taper, np.zeros(4))
+    np.testing.assert_allclose(got, taper * .92, atol=2e-7)
+    print("  [PASS] Padded pair coverage, closest points, pin filter, floor and taper")
+
+
 def test_carrier_rotation_and_schema_migration(tmp_dir: Path) -> None:
     print("\n=== Carrier tangent, rigid motion, random seeks and saved-schema migration ===")
     clear_scene()
@@ -711,14 +909,27 @@ def test_carrier_rotation_and_schema_migration(tmp_dir: Path) -> None:
     bridge = ensure_gpu_hair_cache_bridge_group()
     bridge.use_fake_user = True
     groups = (NG_HAIR_DYNAMICS, NG_HAIR_CACHE_BRIDGE, NG_HAIR_CARRIER_DEFORM)
-    expected_sockets = {name: socket_ids(bpy.data.node_groups[name]) for name in groups}
+    expected_sockets = {
+        name: {k: v for k, v in socket_ids(bpy.data.node_groups[name]).items()
+               if k[1] not in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE)}
+        for name in groups
+    }
     groom_name, carrier_name = groom.name, carrier.name
     evaluate(rest_guides)
     b.set_value("Pinned Root Points", 2)
-    for schema in (7, 8):
+    pc2 = tmp_dir / "legacy_carrier.pc2"
+    with Pc2StreamWriter(pc2, len(rest_guides), 1, 1) as stream:
+        stream.append_frame(rest_guides)
+    ensure_mesh_cache_modifier(carrier, pc2, 1)
+    for schema in (7, 8, 9):
+        b.ensure_cache_active(True)
         for name in groups:
-            bpy.data.node_groups[name]["gpuxpbd_schema"] = schema
-            bpy.data.node_groups[name].nodes.new("NodeFrame").label = "Legacy schema marker"
+            group = bpy.data.node_groups[name]
+            for socket in list(group.interface.items_tree):
+                if socket.item_type == 'SOCKET' and socket.name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE):
+                    group.interface.remove(socket)
+            group["gpuxpbd_schema"] = schema
+            group.nodes.new("NodeFrame").label = "Legacy schema marker"
         if schema == 7:
             main = b.cloth_group
             deform = next(n for n in main.nodes if n.type == "GROUP" and n.node_tree.name == NG_HAIR_CARRIER_DEFORM)
@@ -731,10 +942,12 @@ def test_carrier_rotation_and_schema_migration(tmp_dir: Path) -> None:
         bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False)
         for name in groups:
             group = bpy.data.node_groups[name]
-            assert group["gpuxpbd_schema"] == 9 and socket_ids(group) == expected_sockets[name]
+            assert group["gpuxpbd_schema"] == HAIR_GN_SCHEMA_VERSION
+            assert expected_sockets[name].items() <= socket_ids(group).items()
             assert not any(n.label == "Legacy schema marker" for n in group.nodes)
         groom, carrier = bpy.data.objects[groom_name], bpy.data.objects[carrier_name]
         b = find_gn_cloth_binding(groom)
+        assert b.is_baked_pc2_active() and b.get_value(HAIR_SOURCE) is None
         assert b.get_carrier_object() == carrier and b.get_value("Pinned Root Points") == 2
         assert b.get_value("_Cache Active") is True
         for active in (True, False, True):
@@ -744,6 +957,360 @@ def test_carrier_rotation_and_schema_migration(tmp_dir: Path) -> None:
             assert (ATTR_PIN in attrs) == (not active)
             if not active:
                 assert attrs[ATTR_PIN].domain == "POINT"
+
+
+def _groom_asset_modifier(obj, asset, label, **inputs):
+    lib = Path(bpy.utils.resource_path("LOCAL")) / "datafiles/assets/nodes/procedural_hair_node_assets.blend"
+    with bpy.data.libraries.load(str(lib), link=False) as (_, out):
+        out.node_groups = [asset]
+    mod = obj.modifiers.new(label, 'NODES')
+    mod.node_group = out.node_groups[0]
+    for identifier, value in inputs.items():
+        getattr(mod.properties.inputs, identifier).value = value
+    return mod
+
+
+def _stage_test_strands():
+    z = np.linspace(0, 0.13, 7, dtype=np.float32)
+    return [np.column_stack((x + 1.4 * z * z, y + 0.03 * z, z))
+            for x, y in ((-.12, -.12), (-.12, .12), (.12, -.12), (.12, .12))]
+
+
+def _surf_modifier(groom):
+    group = bpy.data.node_groups.new("Fixture Surface Attachment", 'GeometryNodeTree')
+    for side in ('INPUT', 'OUTPUT'):
+        group.interface.new_socket(name='Geometry', in_out=side, socket_type='NodeSocketGeometry')
+    inp, out = group.nodes.new('NodeGroupInput'), group.nodes.new('NodeGroupOutput')
+    nd = group.nodes.new('GeometryNodeDeformCurvesOnSurface')
+    group.links.new(inp.outputs[0], nd.inputs['Curves'])
+    group.links.new(nd.outputs['Curves'], out.inputs[0])
+    mod = groom.modifiers.new("Scalp Attachment", 'NODES')
+    mod.node_group = group
+    return mod
+
+
+def _bake_stage(groom, count=8):
+    with SimulationSession(bpy.context, groom, for_bake=True, f_start=1).open(bpy.context) as sess:
+        for frame in range(1, count + 1):
+            sess.step_bake_frame(bpy.context, frame)
+        sess.finalize_bake(count)
+    return find_hair_stage(groom)
+
+
+def test_stock_groom_stage(backends, tmp_dir):
+    print("\n=== Stock groom stage, timeline/bridge live, mirrored transforms and PC2 ===")
+    for backend in backends:
+        for bridge in (False, True):
+            clear_scene()
+            scene = bpy.context.scene
+            scene.gpuxpbd.compute_backend = backend
+            scene.frame_start, scene.frame_end = 1, 8
+            bpy.ops.mesh.primitive_plane_add(size=.4)
+            scalp = bpy.context.object
+            scalp.scale = (-1.2, .75, 1.5)
+            scalp.rotation_euler = (.12, -.22, .3)
+            scalp.add_rest_position_attribute = True
+            strands = _stage_test_strands()
+            groom = create_curves_object("Stage Groom", strands, scalp)
+            groom.scale, groom.rotation_euler = scalp.scale, scalp.rotation_euler
+            groom.data.surface_uv_map = scalp.data.uv_layers.active.name
+            uv = groom.data.attributes.new("surface_uv_coordinate", 'FLOAT2', 'CURVE')
+            uv.data.foreach_set("vector", ((np.asarray(strands)[:, 0, :2] / .4) + .5).astype(np.float32).ravel())
+            attach = _surf_modifier(groom)
+            if bridge:
+                spawn = _groom_asset_modifier(groom, "Duplicate Hair Curves", "Custom Children", Input_2=4, Input_5=.008)
+            else:
+                spawn = _groom_asset_modifier(groom, "Interpolate Hair Curves", "Custom Children", Input_15=1200.)
+            clump = _groom_asset_modifier(groom, "Clump Hair Curves", "Custom Finish", Input_7=.18, Input_8=False)
+            frizz = _groom_asset_modifier(groom, "Frizz Hair Curves", "Custom Noise", Input_11=.002)
+            frizz.show_render = False
+            suffix = (spawn, clump, frizz)
+            flags = [(m.show_viewport, m.show_render) for m in suffix]
+            cfg = groom.gpuxpbd
+            cfg.hair_guide_stage = 'GUIDES'
+            cfg.role = 'HAIR'
+            cfg.pre_roll_frames = 0
+            cfg.enable_body_collision = False
+            path = tmp_dir / f"groom_stage_{backend}_{bridge}.pc2"
+            cfg.custom_cache_path = str(path)
+            rest = read_evaluated_curves_world(groom)
+            assert len(rest) > 7 * len(strands), (backend, bridge, len(rest))
+            if bridge:
+                with SimulationSession(bpy.context, groom, for_bake=False).open(bpy.context) as sess:
+                    b = find_hair_stage(groom)
+                    assert sess.cloth_datas[0].base_local_pos.shape == (28, 3)
+                    car = sess.gn_carriers[0]
+                    update_gn_carrier_frame(car, sess.cloth_datas[0].rest_world_pos)
+                    b.ensure_cache_active(True)
+                    rest_error = np.linalg.norm(read_evaluated_curves_world(groom) - rest, axis=1).max()
+                    pose, _ = sess.step_live_frame(bpy.context)
+                    update_gn_carrier_frame(car, pose)
+                    assert np.max(np.abs(read_evaluated_curves_world(groom) - rest)) > 1e-5
+            else:
+                assert 'FINISHED' in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind='HAIR')
+                assert "Resting Surface" in groom[HAIR_STATUS]
+                b = find_hair_stage(groom)
+                assert spawn.properties.inputs.Input_12.value is True
+                b.set_value('Surface Collision', False)
+                b.set_value('Self Collision', False)
+                b.set_value('Wind', True)
+                b.set_value('Wind Velocity', (4., .6, -.1))
+                scene.frame_set(1)
+                assert len(b.get_carrier_object().data.vertices) == 28
+                rest_error = np.linalg.norm(read_evaluated_curves_world(groom) - rest, axis=1).max()
+                for f in range(2, 9):
+                    scene.frame_set(f)
+                assert np.max(np.abs(read_evaluated_curves_world(groom) - rest)) > 1e-4
+            assert rest_error < 4e-7, rest_error
+            assert list(groom.modifiers) == [attach, b.modifier, *suffix]
+            if bridge:
+                b.modifier.name = "Renamed Cache Boundary"
+            b = _bake_stage(groom)
+            assert list(groom.modifiers) == [attach, b.modifier, *suffix]
+            assert b.is_baked_pc2_active()
+            assert [(m.show_viewport, m.show_render) for m in suffix] == flags
+            scene.frame_set(8)
+            played = read_evaluated_curves_world(groom)
+            assert played.shape == rest.shape and np.max(np.abs(played - rest)) > 1e-4
+            car = b.get_carrier_object()
+            groom.modifiers.move(1, len(groom.modifiers) - 1)
+            bpy.context.view_layer.update()
+            assert not b.get_value('_Cache Active') and CACHE_MODIFIER_NAME not in car.modifiers
+            assert path.is_file(), 'Invalidating a cache must not unlink the PC2 file'
+            groom.modifiers.remove(b.modifier)
+            late_attach = _surf_modifier(groom)
+            assert 'FINISHED' in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind='HAIR')
+            assert list(groom.modifiers)[-2:] == [late_attach, find_hair_stage(groom).modifier]
+            print(f"  [{backend} {'bridge' if bridge else 'GN'}] 28 guide points -> {len(rest)} output points; rest error={rest_error:.3g} BU")
+
+
+def _add_reverse_sort(groom):
+    group = bpy.data.node_groups.new('Order Fixture', 'GeometryNodeTree')
+    for side in ('INPUT', 'OUTPUT'):
+        group.interface.new_socket(name='Geometry', in_out=side, socket_type='NodeSocketGeometry')
+    sign = group.interface.new_socket(name='Sort Sign', in_out='INPUT', socket_type='NodeSocketFloat')
+    sign.default_value = 1.0
+    inp, out = group.nodes.new('NodeGroupInput'), group.nodes.new('NodeGroupOutput')
+    order = group.nodes.new('GeometryNodeSortElements')
+    order.domain = 'CURVE'
+    idx = group.nodes.new('GeometryNodeInputIndex')
+    scale = group.nodes.new('ShaderNodeMath')
+    scale.operation = 'MULTIPLY'
+    group.links.new(idx.outputs[0], scale.inputs[0])
+    group.links.new(inp.outputs['Sort Sign'], scale.inputs[1])
+    group.links.new(scale.outputs[0], order.inputs['Sort Weight'])
+    group.links.new(inp.outputs['Geometry'], order.inputs['Geometry'])
+    group.links.new(order.outputs['Geometry'], out.inputs['Geometry'])
+    mod = groom.modifiers.new('Equal-size reorder', 'NODES')
+    mod.node_group = group
+    return getattr(mod.properties.inputs, sign.identifier)
+
+
+def _animated_curve_offset(groom, dx_per_frame):
+    group = bpy.data.node_groups.new('Animated local pose', 'GeometryNodeTree')
+    for side in ('INPUT', 'OUTPUT'):
+        group.interface.new_socket(name='Geometry', in_out=side, socket_type='NodeSocketGeometry')
+    inp, out = group.nodes.new('NodeGroupInput'), group.nodes.new('NodeGroupOutput')
+    time = group.nodes.new('GeometryNodeInputSceneTime')
+    linear = group.nodes.new('ShaderNodeMath')
+    linear.operation = 'MULTIPLY_ADD'
+    linear.inputs[1].default_value = dx_per_frame
+    linear.inputs[2].default_value = -dx_per_frame
+    xyz = group.nodes.new('ShaderNodeCombineXYZ')
+    move = group.nodes.new('GeometryNodeSetPosition')
+    group.links.new(time.outputs['Frame'], linear.inputs[0])
+    group.links.new(linear.outputs[0], xyz.inputs['X'])
+    group.links.new(xyz.outputs[0], move.inputs['Offset'])
+    group.links.new(inp.outputs[0], move.inputs['Geometry'])
+    group.links.new(move.outputs['Geometry'], out.inputs[0])
+    groom.modifiers.new('Animated local pose', 'NODES').node_group = group
+
+
+def test_external_groom_guides(backends, tmp_dir):
+    print("\n=== External evaluated guide donor, stable order and invalidation ===")
+    for backend in backends:
+        clear_scene()
+        scene = bpy.context.scene
+        scene.gpuxpbd.compute_backend = backend
+        scene.frame_start, scene.frame_end = 1, 8
+        strands = _stage_test_strands()
+        donor = create_curves_object('Guide Curves', strands)
+        donor.location = (.2, -.15, .06)
+        donor.rotation_euler = (-.2, .1, .25)
+        donor.scale = (.72, -1.25, 1.05)
+        _animated_curve_offset(donor, .002)
+        donor.keyframe_insert(data_path='location', frame=1)
+        donor.location = (.27, -.15, .09)
+        donor.keyframe_insert(data_path='location', frame=8)
+        transform = Matrix.Translation((.16, -.12, .02)) @ Matrix.Rotation(.2, 4, 'Z') @ Matrix.Diagonal((-1.3, .8, 1.2, 1.))
+        scene.frame_set(1)
+        relative = transform.inverted() @ donor.matrix_world
+        dense = [np.asarray([relative @ Vector(p) for p in s]) + (i * .006, .005, 0) for s in strands for i in range(4)]
+        groom = create_curves_object('Render Curves', dense)
+        groom.matrix_world = transform
+        sort_sign = _add_reverse_sort(groom)
+        _animated_curve_offset(groom, -.003)  # Must not be applied a second time on top of external skinning.
+        groom.gpuxpbd.pre_roll_frames = 0
+        groom.gpuxpbd.custom_cache_path = str(tmp_dir / f'external_{backend}.pc2')
+        assert 'FINISHED' in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind='HAIR')
+        b = find_hair_stage(groom)
+        b.set_value('Live Timeline', False)
+        b.set_value('Surface Collision', False)
+        b.set_value('Shape Retention', .9)
+        b.set_value('Pinned Root Points', 2)
+        rest = read_evaluated_curves_world(groom)
+        reference_donor = read_evaluated_curves_world(donor)
+        donor.hide_set(True)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+
+        def expect_bad(obj, text):
+            b.set_value(HAIR_SOURCE, obj)
+            try:
+                extract_cloth_topology(groom, depsgraph)
+            except HairGuideTopologyError as exc:
+                assert text in str(exc), str(exc)
+            else:
+                raise AssertionError(f'Accepted invalid guide source: {text}')
+
+        expect_bad(groom, 'different Hair Curves object')
+        bpy.ops.mesh.primitive_plane_add()
+        expect_bad(bpy.context.object, 'different Hair Curves object')
+        empty = bpy.data.objects.new('Empty Guide', bpy.data.hair_curves.new('Empty Guide'))
+        scene.collection.objects.link(empty)
+        expect_bad(empty, 'evaluated to no Hair Curves')
+        donor.parent = groom
+        expect_bad(donor, 'dependency cycle')
+        donor.parent = None
+        dep_node = donor.modifiers[0].node_group.nodes.new('GeometryNodeObjectInfo')
+        dep_node.inputs['Object'].default_value = groom
+        expect_bad(donor, 'dependency cycle')
+        donor.modifiers[0].node_group.nodes.remove(dep_node)
+        b.set_value(HAIR_SOURCE, donor)
+        scene.frame_set(1)
+        with SimulationSession(bpy.context, groom, for_bake=False).open(bpy.context) as sess:
+            cd = sess.cloth_datas[0]
+            gb = cd.guide_binding
+            assert gb.uses_external_source and gb.num_guides == 4 and gb.num_render_curves == len(dense)
+            car = sess.gn_carriers[0]
+            update_gn_carrier_frame(car, cd.rest_world_pos)
+            b.ensure_cache_active(True)
+            rest_error = np.linalg.norm(read_evaluated_curves_world(groom) - rest, axis=1).max()
+            assert rest_error < 4e-7, rest_error
+            r = np.asarray(Quaternion(Vector((.4, .8, -.25)), .7).to_matrix(), dtype=np.float32)
+            translate = np.array([.05, .04, -.02], dtype=np.float32)
+            update_gn_carrier_frame(car, cd.rest_world_pos @ r.T + translate)
+            rigid_error = np.linalg.norm(read_evaluated_curves_world(groom) - (rest @ r.T + translate), axis=1).max()
+            assert rigid_error < 2e-6, rigid_error
+            update_gn_carrier_frame(car, cd.rest_world_pos)
+            scene.frame_set(8)
+            pose, _ = sess.step_live_frame(bpy.context)
+            donor_world = read_evaluated_curves_world(donor)
+            roots = np.arange(0, len(pose), gb.guide_points)
+            np.testing.assert_allclose(pose[roots], donor_world[gb.src_i0[roots]], rtol=0., atol=2.4e-7)
+            np.testing.assert_allclose(sess.pin_buf, donor_world[gb.src_i0] * (1. - gb.src_alpha[:, None])
+                                       + donor_world[gb.src_i1] * gb.src_alpha[:, None], rtol=0., atol=2.4e-7)
+            update_gn_carrier_frame(car, pose)
+        b = _bake_stage(groom)
+        scene.frame_set(8)
+        assert b.is_baked_pc2_active() and b.get_value(HAIR_BOUND_SOURCE) == donor
+        played = read_evaluated_curves_world(groom)
+        shift = donor_world[0] - reference_donor[0]
+        assert np.linalg.norm(shift) > .04
+        np.testing.assert_allclose(played[::7], rest[::7] + shift, atol=2e-6, rtol=0.)
+        path = tmp_dir / f'external_bind_{backend}.blend'
+        bpy.ops.wm.save_as_mainfile(filepath=str(path))
+        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False, use_scripts=False)
+        scene = bpy.context.scene
+        groom, donor = scene.objects['Render Curves'], scene.objects['Guide Curves']
+        b = find_hair_stage(groom)
+        assert b.is_baked_pc2_active() and b.get_value(HAIR_BOUND_SOURCE) == donor
+        np.testing.assert_array_equal(read_evaluated_curves_world(groom), played)
+        # A different object can copy the hidden sockets, but must not detach this object's PC2.
+        clone = groom.copy()
+        scene.collection.objects.link(clone)
+        bpy.context.view_layer.update()
+        assert b.is_baked_pc2_active() and not find_hair_stage(clone).is_baked_pc2_active()
+        bpy.data.objects.remove(clone, do_unlink=True)
+        sort_mod = groom.modifiers['Equal-size reorder']
+        sort_sign = getattr(sort_mod.properties.inputs, sort_mod.node_group.interface.items_tree['Sort Sign'].identifier)
+        sort_sign.value = -1.0  # Same number of curves and points with different order.
+        groom.update_tag()
+        bpy.context.view_layer.update()
+        assert not b.get_value('_Cache Active') and not b.has_baked_pc2_modifier()
+        assert 'changed' in groom[HAIR_STATUS]
+        b = _bake_stage(groom, 2)
+        assert b.is_baked_pc2_active()
+        swap = create_curves_object('Replacement Guide', strands)
+        b.set_value(HAIR_SOURCE, swap)
+        groom.update_tag()
+        bpy.context.view_layer.update()
+        assert not b.get_value('_Cache Active') and b.get_value(HAIR_BOUND_SOURCE) is None
+        b = _bake_stage(groom, 2)
+        assert b.get_value(HAIR_BOUND_SOURCE) == swap
+        bpy.data.objects.remove(swap, do_unlink=True)
+        bpy.context.view_layer.update()
+        assert not b.get_value('_Cache Active') and not b.has_baked_pc2_modifier()
+        groom.modifiers.remove(b.modifier)
+        groom.gpuxpbd.guide_curves_object = donor
+        b = _bake_stage(groom, 2)
+        assert b.get_value(HAIR_SOURCE) == donor and b.get_value(HAIR_BOUND_SOURCE) == donor and b.is_baked_pc2_active()
+        groom.gpuxpbd.guide_curves_object = None
+        assert not b.get_value('_Cache Active') and not b.has_baked_pc2_modifier()
+        print(f"  [{backend}] External donor rest={rest_error:.3g} BU, rigid={rigid_error:.3g} BU; pose, reload and invalidation passed")
+
+
+def test_generated_curve_order(backends, tmp_dir):
+    print("\n=== Equal-size upstream reorder with regenerated POINT IDs ===")
+    for backend in backends:
+        clear_scene()
+        bpy.context.scene.gpuxpbd.compute_backend = backend
+        groom = create_curves_object('Post-stack reorder', _stage_test_strands())
+        sign = _add_reverse_sort(groom)
+        _groom_asset_modifier(groom, 'Duplicate Hair Curves', 'Stock duplication', Input_2=24, Input_5=.008)
+        groom.gpuxpbd.pre_roll_frames = 0
+        groom.gpuxpbd.custom_cache_path = str(tmp_dir / f'generated_order_{backend}.pc2')
+        assert 'FINISHED' in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind='HAIR')
+        b = find_hair_stage(groom)
+        b.set_value('Live Timeline', False)
+        b.set_value('Max Guide Curves', 64)
+        b.set_value('Surface Collision', False)
+        b = _bake_stage(groom, 2)
+        assert b.is_baked_pc2_active() and b.get_carrier_object().data.get('gpuxpbd_guide_sig')
+        sign.value = -1.0
+        groom.update_tag()
+        bpy.context.view_layer.update()
+        assert not b.get_value('_Cache Active') and not b.has_baked_pc2_modifier()
+
+        # Custom GN DuplicateElements (e.g. Mesh to Groom Finish) clones seeded HAIR_POINT_ID without native 'id'.
+        clear_scene()
+        bpy.context.scene.gpuxpbd.compute_backend = backend
+        groom2 = create_curves_object('Custom-dup reorder', _stage_test_strands())
+        sign2 = _add_reverse_sort(groom2)
+        dup_tree = bpy.data.node_groups.new('CustomRawDuplicate', 'GeometryNodeTree')
+        dup_tree.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+        dup_tree.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        gi = dup_tree.nodes.new('NodeGroupInput')
+        go = dup_tree.nodes.new('NodeGroupOutput')
+        dup = dup_tree.nodes.new('GeometryNodeDuplicateElements')
+        dup.domain = 'SPLINE'
+        dup.inputs['Amount'].default_value = 3
+        dup_tree.links.new(gi.outputs['Geometry'], dup.inputs['Geometry'])
+        dup_tree.links.new(dup.outputs['Geometry'], go.inputs['Geometry'])
+        dup_mod = groom2.modifiers.new('FinishDup', 'NODES')
+        dup_mod.node_group = dup_tree
+        groom2.gpuxpbd.pre_roll_frames = 0
+        groom2.gpuxpbd.custom_cache_path = str(tmp_dir / f'custom_dup_order_{backend}.pc2')
+        assert 'FINISHED' in bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind='HAIR')
+        b2 = find_hair_stage(groom2)
+        b2.set_value('Live Timeline', False)
+        b2.set_value('Max Guide Curves', 16)
+        b2.set_value('Surface Collision', False)
+        b2 = _bake_stage(groom2, 2)
+        assert b2.is_baked_pc2_active()
+        sign2.value = -1.0
+        groom2.update_tag()
+        bpy.context.view_layer.update()
+        assert not b2.get_value('_Cache Active') and not b2.has_baked_pc2_modifier()
 
 
 def test_open_rim_attached_groom(backends: Sequence[str], tmp_dir: Path) -> None:
@@ -882,7 +1449,13 @@ def main() -> None:
             test_blender53_quick_fur_upgrade_and_deforming_head(backends, tmp_dir)
             test_two_way_hair_cloth_body_cosim_and_i18n(backends, tmp_dir)
             test_guide_proxy_high_density_groom_and_parity(backends, tmp_dir)
+            test_authored_groom_guides()
+            test_groom_guide_sampling()
+            test_guide_clearance_grid()
             test_carrier_rotation_and_schema_migration(tmp_dir)
+            test_stock_groom_stage(backends, tmp_dir)
+            test_external_groom_guides(backends, tmp_dir)
+            test_generated_curve_order(backends, tmp_dir)
             test_open_rim_attached_groom(backends, tmp_dir)
             test_pin_local_stability_telemetry()
         print("\n================================================================")

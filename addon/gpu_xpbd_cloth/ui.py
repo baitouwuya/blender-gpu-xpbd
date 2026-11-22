@@ -12,7 +12,11 @@ import bpy
 from .core.binding import GpuDeviceInfo, query_gpu_device
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME
 from .geonodes import (
+    HAIR_SOURCE,
+    HAIR_STATUS,
+    _socket_id_map,
     find_gn_cloth_binding,
+    find_hair_stage,
     find_native_blender_cloth_gn_modifier,
     find_native_blender_hair_gn_modifier,
     has_active_gn_cloth,
@@ -241,6 +245,22 @@ class GPUXPBD_PT_main(GPUXPBD_PanelBase, bpy.types.Panel):
             op_o = _op(gn_row, "gpuxpbd.add_gn_modifier", text="GPU Collider Node", icon="MOD_PHYSICS")
             op_o.modifier_kind = "COLLIDER"
 
+        if obj.type == "CURVES" and (cfg.role == "HAIR" or gn_b is not None):
+            stage = gn_box.column(align=True)
+            stage.enabled = not (scfg.bake_running or scfg.live_running)
+            row = stage.row(align=True)
+            _prop(row, cfg, "hair_guide_stage")
+            if find_hair_stage(obj) is not None:
+                _op(row, "gpuxpbd.place_hair_stage", text="Apply", icon="SORTSIZE")
+            if gn_b is None:
+                _prop(stage, cfg, "guide_curves_object")
+            elif gn_b.is_top_level_modifier:
+                sid = _socket_id_map(gn_b.cloth_group).get(HAIR_SOURCE)
+                if sid is not None:
+                    _prop(stage, getattr(gn_b.modifier.properties.inputs, sid), "value", text=HAIR_SOURCE)
+            if note := obj.get(HAIR_STATUS):
+                _label(gn_box, note, raw_dynamic=True, icon="ERROR")
+
         if obj.type == "MESH" and cfg.role == "COLLIDER" and gn_b is None:
             cbox = layout.box()
             _prop(cbox, cfg, "collider_enabled", text="Active Scene Collider Obstacle")
@@ -405,7 +425,7 @@ class GPUXPBD_PT_material(GPUXPBD_PanelBase, bpy.types.Panel):
             layout.separator()
             gcol = layout.column(align=True)
             _prop(gcol, cfg, "hair_use_guide_proxy")
-            if cfg.hair_use_guide_proxy:
+            if cfg.hair_use_guide_proxy or cfg.guide_curves_object is not None:
                 _prop(gcol, cfg, "hair_max_guide_curves")
                 _prop(gcol, cfg, "hair_guide_points")
             return

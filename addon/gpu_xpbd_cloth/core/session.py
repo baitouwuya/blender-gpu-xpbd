@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Unified GPU Cloth, Hair & Multi-Garment Simulation Session (Blender 5.3+ v0.2.5).
+Unified GPU Cloth, Hair & Multi-Garment Simulation Session (Blender 5.3+ v0.2.6).
 Shared by both Timeline Cache Baking (synchronous & modal) and Real-Time Live Drape:
   - Canonical order-independent multi-garment discovery & per-garment GPU material configs
   - Native C++ per-garment UV-seam welding (eliminates duplicate Python KDTree welding)
@@ -138,61 +138,6 @@ def close_all_active_sessions() -> int:
     return closed
 
 
-def _has_groom_geometry_users(
-    groom: bpy.types.Object, users: dict[bpy.types.ID, set[bpy.types.ID]],
-) -> bool:
-    """Follow collection membership and distinguish shading links from geometry consumers."""
-    pending: List[bpy.types.ID] = [groom]
-    seen = set()
-    while pending:
-        item = pending.pop()
-        if item in seen:
-            continue
-        seen.add(item)
-        is_collection = isinstance(item, bpy.types.Collection)
-        for user in users[item]:
-            if isinstance(user, bpy.types.Collection):
-                members = user.children if is_collection else user.objects
-                if members.get(item.name) != item or user.user_of_id(item) != 1:
-                    return True
-                pending.append(user)
-            elif isinstance(user, bpy.types.Scene):
-                # user_map attributes master-collection links and weak ViewLayer references to Scene.
-                root = user.collection
-                if is_collection:
-                    # user_of_id also counts the embedded ownership link and layer roots.
-                    membership_uses = 1 if item == root else int(root.children.get(item.name) == item)
-                    layers = [vl.layer_collection for vl in user.view_layers]
-                    while layers:
-                        layer = layers.pop()
-                        membership_uses += layer.collection == item
-                        layers.extend(layer.children)
-                else:
-                    membership_uses = int(root.objects.get(item.name) == item) + sum(
-                        vl.objects.get(item.name) == item for vl in user.view_layers
-                    )
-                if user.user_of_id(item) != membership_uses:
-                    return True
-                if item != root:
-                    pending.append(root)
-            else:
-                if is_collection and isinstance(user, bpy.types.Object):
-                    ll = user.light_linking
-                    ll_uses = int(ll.receiver_collection == item) + int(ll.blocker_collection == item)
-                    if ll_uses and user.user_of_id(item) == ll_uses:
-                        continue
-                return True
-    return False
-
-
-def _restore_groom_viewport(groom: bpy.types.Object, muted_uids: set[int]) -> None:
-    # A modal bake can outlive individual modifiers; resolve them from the original object.
-    if is_rna_alive(groom):
-        for modifier in groom.modifiers:
-            if modifier.persistent_uid in muted_uids:
-                modifier.show_viewport = True
-
-
 class SimulationSession:
     """Lifecycle-managed multi-garment GPU XPBD session used by both Bake and Live Drape."""
 
@@ -264,17 +209,23 @@ class SimulationSession:
     def open(self, context: bpy.types.Context) -> "SimulationSession":
         from ..geonodes import (
             close_gn_timeline_session,
-            ensure_curves_cache_modifier,
             ensure_gn_carrier_object,
             find_gn_cloth_binding,
+            find_hair_stage,
             resolve_gn_cloth_settings,
-            set_curves_cache_active,
+            validate_hair_source,
         )
         from .pc2_io import remove_mesh_cache_modifier
 
+        for session in _ACTIVE_SESSIONS:
+            if any(g in session.garment_objs for g in self.garment_objs):
+                raise RuntimeError("A GPU XPBD session already owns one of these garments.")
         close_gn_timeline_session()
         _ACTIVE_SESSIONS.add(self)
         try:
+            for g in self.garment_objs:
+                if g.type == "CURVES" and (boundary := find_hair_stage(g)) is not None:
+                    validate_hair_source(boundary)
             if self.for_bake:
                 self.scene.frame_set(self.f_start)
                 context.view_layer.update()
@@ -290,10 +241,8 @@ class SimulationSession:
 
             if self.for_bake:
                 for g, b in zip(self.garment_objs, self.gn_bindings):
-                    if b is not None:
+                    if b is not None and g.type != "CURVES":
                         b.set_value("_Cache Active", False)
-                    elif g.type == "CURVES":
-                        set_curves_cache_active(g, False)
 
             init_stack = self._stack if self.for_bake else ExitStack()
             with ExitStack() as temp_live_stack:
@@ -322,6 +271,7 @@ class SimulationSession:
                     )
                     for g in self.garment_objs
                 ]
+                depsgraph = context.evaluated_depsgraph_get()
 
                 garment_ptrs = {g.as_pointer() for g in self.garment_objs}
                 coll_seen = set()
@@ -373,24 +323,18 @@ class SimulationSession:
                     densities.append(float(rs.fabric_density))
                     weld_tols.append(0.0002 if rs.weld_uv_seams else 0.0)
                     car = ensure_gn_carrier_object(
-                        self.scene, g, cd.rest_world_pos, cd.triangles, binding=gn_b, guide_binding=cd.guide_binding
+                        self.scene, g, cd.rest_world_pos, cd.triangles, binding=gn_b,
+                        guide_binding=cd.guide_binding, hair_stage=cd.hair_stage,
                     )
-                    if self.for_bake:
+                    if self.for_bake and cd.hair_stage is None:
                         remove_mesh_cache_modifier(car, delete_file=False)
                     self.gn_carriers[gi] = car
                 elif g.type == "CURVES":
                     densities.append(float(g.gpuxpbd.fabric_density))
                     weld_tols.append(0.0)
                     car = ensure_gn_carrier_object(
-                        self.scene, g, cd.rest_world_pos, cd.triangles, guide_binding=cd.guide_binding
-                    )
-                    if self.for_bake:
-                        remove_mesh_cache_modifier(car, delete_file=False)
-                    ensure_curves_cache_modifier(
-                        g,
-                        carrier_obj=car,
-                        active=False,
-                        deform_on_surface=bool(g.gpuxpbd.hair_deform_on_surface),
+                        self.scene, g, cd.rest_world_pos, cd.triangles, binding=find_hair_stage(g),
+                        guide_binding=cd.guide_binding, hair_stage=cd.hair_stage,
                     )
                     self.gn_carriers[gi] = car
                 else:
@@ -400,27 +344,6 @@ class SimulationSession:
                     self.last_cloth_mws[gi] = np.asarray(g.matrix_world, dtype=np.float32).copy()
                 self.render_slices.append((v_off, v_off + nv))
                 v_off += nv
-
-            if self.for_bake:
-                rigid_grooms = [
-                    g for g, cd in zip(self.garment_objs, self.cloth_datas)
-                    if g.type == "CURVES" and not cd.has_pre_deformers
-                    and (g.field is None or g.field.type == "NONE")
-                ]
-                if rigid_grooms:
-                    # Audit the fixed bake inputs once, including indirect GN collection users.
-                    users = bpy.data.user_map(subset=[
-                        *rigid_grooms, *bpy.data.collections, *(s.collection for s in bpy.data.scenes),
-                    ])
-                    for groom in rigid_grooms:
-                        if _has_groom_geometry_users(groom, users):
-                            continue
-                        muted_uids: set[int] = set()
-                        self._stack.callback(_restore_groom_viewport, groom, muted_uids)
-                        for modifier in groom.modifiers:
-                            if modifier.show_viewport:
-                                modifier.show_viewport = False
-                                muted_uids.add(modifier.persistent_uid)
 
             comb_rest = np.ascontiguousarray(np.vstack(rest_chunks), dtype=np.float32)
             comb_tris = np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32)
@@ -626,12 +549,6 @@ class SimulationSession:
         assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
         self.scene.frame_set(frame)
         depsgraph = context.evaluated_depsgraph_get()
-        self.sync_parameters()
-        self.solver.set_force_effectors(
-            extract_force_effectors_for_garments(
-                self.scene, self.garment_objs, self.gn_bindings, depsgraph, float(frame), self.fps
-            )
-        )
 
         for gi, (auto_arm, arm_mw0) in enumerate(zip(self.auto_arms, self.arm_start_mws)):
             if auto_arm is not None and arm_mw0 is not None and not self.arm_moved_flags[gi]:
@@ -650,10 +567,18 @@ class SimulationSession:
                 scratch_1d=self._cloth_scratch_1d,
                 last_mw=self.last_cloth_mws[gi],
                 guide_binding=cd.guide_binding,
+                hair_stage=cd.hair_stage,
             )
             if moved:
                 any_pins_moved = True
 
+        self.sync_parameters()
+        depsgraph = context.evaluated_depsgraph_get()
+        self.solver.set_force_effectors(
+            extract_force_effectors_for_garments(
+                self.scene, self.garment_objs, self.gn_bindings, depsgraph, float(frame), self.fps
+            )
+        )
         any_coll_moved = False
         if self.coll_set.objects:
             self.coll_buf, any_coll_moved = update_collider_world_verts_ex(
@@ -688,7 +613,6 @@ class SimulationSession:
         from ..geonodes import extract_force_effectors_for_garments
 
         assert self.solver is not None and self.pin_buf is not None and self.coll_set is not None
-        self.sync_parameters()
         self._live_step_idx += 1
         eff_frame = float(self.scene.frame_current) + float(self._live_step_idx)
 
@@ -698,7 +622,7 @@ class SimulationSession:
         if any_deform:
             with ExitStack() as sample_stack:
                 for g, cd in zip(self.garment_objs, self.cloth_datas):
-                    if cd.has_pre_deformers:
+                    if cd.has_pre_deformers and cd.hair_stage is None:
                         # Temporarily unmute ARMATURE & mute post-cloth modifiers + live shapekey to sample posed pins
                         for m in g.modifiers:
                             if m.type == "ARMATURE":
@@ -719,16 +643,17 @@ class SimulationSession:
                         scratch_1d=self._cloth_scratch_1d,
                         last_mw=self.last_cloth_mws[gi],
                         guide_binding=cd.guide_binding,
+                        hair_stage=cd.hair_stage,
                     )
                     if moved:
                         any_pins_moved = True
                 if self.coll_set.objects:
                     self.coll_buf, any_coll_moved = update_collider_world_verts_ex(
-                        self.coll_set, depsgraph, self.coll_buf, scratch_1d=self._coll_scratch_1d
+                        self.coll_set, context.evaluated_depsgraph_get(), self.coll_buf, scratch_1d=self._coll_scratch_1d
                     )
             # Re-mute ARMATURE on cloth garments so live shape key isn't double-transformed
             for g, cd in zip(self.garment_objs, self.cloth_datas):
-                if cd.has_pre_deformers:
+                if cd.has_pre_deformers and cd.hair_stage is None:
                     for m in g.modifiers:
                         if m.type == "ARMATURE":
                             m.show_viewport = False
@@ -746,6 +671,7 @@ class SimulationSession:
                     scratch_1d=self._cloth_scratch_1d,
                     last_mw=self.last_cloth_mws[gi],
                     guide_binding=cd.guide_binding,
+                    hair_stage=cd.hair_stage,
                 )
                 if moved:
                     any_pins_moved = True
@@ -757,6 +683,7 @@ class SimulationSession:
         if grab_override_cb is not None and grab_override_cb(self.pin_buf):
             any_pins_moved = True
 
+        self.sync_parameters()
         self.solver.set_force_effectors(
             extract_force_effectors_for_garments(
                 self.scene,
@@ -776,7 +703,16 @@ class SimulationSession:
         return sim_out, st.last_step_ms
 
     def finalize_bake(self, baked_frames: int) -> BakeFinalizeSummary:
+        from ..geonodes import find_hair_stage, update_gn_carrier_frame
+
         assert self.solver is not None
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        for g, cd in zip(self.garment_objs, self.cloth_datas):
+            if cd.hair_stage is not None:
+                sample_cloth_skinned_world_positions_ex(
+                    g, depsgraph, cd.base_local_pos, True, scratch_1d=self._cloth_scratch_1d,
+                    ignore_gn_carrier=True, guide_binding=cd.guide_binding, hair_stage=cd.hair_stage,
+                )
         final_stats = self.solver.get_stats()
         coll_rep = analyze_collider_topology(final_stats)
         avg_step_ms = float(np.mean(self.step_times)) if self.step_times else final_stats.last_step_ms
@@ -834,8 +770,6 @@ class SimulationSession:
         # Close solver & flush .pc2 files + restore suspended modifier/parent state BEFORE binding MeshCache
         self.close()
 
-        from ..geonodes import ensure_curves_cache_modifier, update_gn_carrier_frame
-
         for gi, (g, p_path, (r0, r1)) in enumerate(
             zip(self.garment_objs, self.pc2_paths, self.render_slices)
         ):
@@ -859,12 +793,7 @@ class SimulationSession:
                 if last_w is not None:
                     update_gn_carrier_frame(car, last_w, None)
                 ensure_mesh_cache_modifier(car, p_path, self.f_start)
-                ensure_curves_cache_modifier(
-                    g,
-                    carrier_obj=car,
-                    active=True,
-                    deform_on_surface=bool(g.gpuxpbd.hair_deform_on_surface),
-                )
+                find_hair_stage(g).ensure_cache_active(True)
                 g.update_tag()
             else:
                 if g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:

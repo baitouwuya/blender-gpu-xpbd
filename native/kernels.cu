@@ -1581,22 +1581,8 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
                         bool inter = ga != gu;
                         if (inter ? only_intra || !s.garments[ga].collide_other_garments : only_inter) continue;
 
-                        float wa = s.inv_mass_eff[a], wb = s.inv_mass_eff[b], wc = capsule ? 0.0f : s.inv_mass_eff[c];
-                        if (wi + wj + wa + wb + wc <= 0.0f) continue;
-
                         Vec3 pa = load_v3(s.pos, a), pb = load_v3(s.pos, b), pc = load_v3(s.pos, c);
                         Vec3 lo = v3_min(pa, v3_min(pb, pc)), hi = v3_max(pa, v3_max(pb, pc));
-
-                        if (comp == s.comp_id[a] && (sc_near_triangle(u_start, u_end, a, b, c, s.sc_nbr_ids) ||
-                            (EdgeQuery && sc_near_triangle(v_start, v_end, a, b, c, s.sc_nbr_ids)))) continue;
-
-                        Vec3 ab = v3_sub(pb, pa), ac = v3_sub(pc, pa);
-                        Vec3 x0 = v3_sub(p0, pa), x1 = EdgeQuery ? v3_sub(p1, pa) : x0;
-                        Vec3 fn = sc_cross(ab, ac);
-                        float fn2 = v3_len_sq(fn);
-                        float h0 = v3_dot(x0, fn), h1 = EdgeQuery ? v3_dot(x1, fn) : h0;
-                        float nearest_h = fminf(fabsf(h0), fabsf(h1));
-                        bool same_side = (h0 > 0.0f && h1 > 0.0f) || (h0 < 0.0f && h1 < 0.0f);
                         const GpuXpbdGarmentConfig gt = inter ? s.garments[ga] : gp;
                         float e1 = inter ? fmaxf(1e-5f, gt.avg_edge_length) : e0;
                         float base1 = inter ? fmaxf(1e-4f, gt.cloth_thickness) : base0;
@@ -1615,9 +1601,23 @@ __device__ __forceinline__ void sh_solve_cloth_contact(SelfCollisionArgs s, int 
                             target_rmax = fmaxf(target_rmax, floor1);
                         }
                         float d_bound = 1.000001f * fmaxf(inter_min, query_rmax + target_rmax);
+                        // Most shared-cell references are outside the actual contact reach.
                         if (pmax.x < lo.x - d_bound || pmin.x > hi.x + d_bound ||
                             pmax.y < lo.y - d_bound || pmin.y > hi.y + d_bound ||
                             pmax.z < lo.z - d_bound || pmin.z > hi.z + d_bound) continue;
+
+                        float wa = s.inv_mass_eff[a], wb = s.inv_mass_eff[b], wc = capsule ? 0.0f : s.inv_mass_eff[c];
+                        if (wi + wj + wa + wb + wc <= 0.0f) continue;
+                        if (comp == s.comp_id[a] && (sc_near_triangle(u_start, u_end, a, b, c, s.sc_nbr_ids) ||
+                            (EdgeQuery && sc_near_triangle(v_start, v_end, a, b, c, s.sc_nbr_ids)))) continue;
+
+                        Vec3 ab = v3_sub(pb, pa), ac = v3_sub(pc, pa);
+                        Vec3 x0 = v3_sub(p0, pa), x1 = EdgeQuery ? v3_sub(p1, pa) : x0;
+                        Vec3 fn = sc_cross(ab, ac);
+                        float fn2 = v3_len_sq(fn);
+                        float h0 = v3_dot(x0, fn), h1 = EdgeQuery ? v3_dot(x1, fn) : h0;
+                        float nearest_h = fminf(fabsf(h0), fabsf(h1));
+                        bool same_side = (h0 > 0.0f && h1 > 0.0f) || (h0 < 0.0f && h1 < 0.0f);
                         if (same_side && nearest_h * nearest_h > d_bound * d_bound * fn2) continue;
 
                         Vec3 zero = make_v3(0.0f, 0.0f, 0.0f), bary;

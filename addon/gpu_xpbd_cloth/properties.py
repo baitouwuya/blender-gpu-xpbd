@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth, Hair & Garment Solver (v0.2.5).
+Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth, Hair & Garment Solver (v0.2.6).
 """
 
 from __future__ import annotations
@@ -81,6 +81,30 @@ def _on_role_changed(self, context) -> None:
         _on_hair_preset_changed(self, context)
         if abs(float(self.collision_margin) - 0.008) < 1e-6:
             self.collision_margin = 0.004
+
+
+def _poll_guide_curves(self, obj):
+    return obj.type == "CURVES" and obj != self.id_data
+
+
+def _on_guide_curves_changed(self, _context):
+    from .geonodes import (
+        HAIR_SOURCE, find_hair_stage, invalidate_hair_binding, is_hair_cache_bridge_tree, validate_hair_source,
+    )
+
+    obj = self.id_data
+    if obj.type == "CURVES":
+        binding = find_hair_stage(obj)
+        if binding is not None and is_hair_cache_bridge_tree(binding.cloth_group):
+            try:
+                donor = validate_hair_source(binding)
+            except ValueError as exc:
+                invalidate_hair_binding(obj, binding, str(exc))
+                binding.set_value(HAIR_SOURCE, None)
+            else:
+                invalidate_hair_binding(obj, binding, "External Guide Curves changed; reset or rebake the groom.")
+                binding.set_value(HAIR_SOURCE, donor)
+            obj.update_tag()
 
 
 class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
@@ -173,6 +197,21 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         name="Guide Proxy",
         description="Simulate representative guides when the groom exceeds the guide budget",
         default=True,
+    )
+    guide_curves_object: PointerProperty(
+        name="External Guide Curves",
+        description="Use an independently evaluated Hair Curves object as the simulated guide source",
+        type=bpy.types.Object,
+        poll=_poll_guide_curves,
+        update=_on_guide_curves_changed,
+    )
+    hair_guide_stage: EnumProperty(
+        name="Groom Stage",
+        items=(
+            ("POST", "Post Stack", "Simulate the groom after its procedural modifiers"),
+            ("GUIDES", "Before Children", "Simulate sculpted guides before the first compatible child generator"),
+        ),
+        default="POST",
     )
     hair_max_guide_curves: IntProperty(
         name="Max Guide Curves",

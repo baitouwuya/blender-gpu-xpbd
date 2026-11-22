@@ -292,6 +292,52 @@ struct PreparedClothTopology {
     std::vector<float> tether_dist;
 };
 
+inline void append_strand_collision_queries(PreparedClothTopology& topo, size_t capsule_start) {
+    const auto& tris = topo.sim_tris;
+    if (capsule_start == tris.size()) return;
+    auto center = [&](size_t i, size_t axis) {
+        return 0.5 * (static_cast<double>(topo.sim_pos[3 * static_cast<size_t>(tris[i]) + axis]) +
+                      topo.sim_pos[3 * static_cast<size_t>(tris[i + 1]) + axis]);
+    };
+    std::array<double, 3> lo, hi;
+    for (size_t k = 0; k < 3; ++k) lo[k] = hi[k] = center(capsule_start, k);
+    for (size_t i = capsule_start + 3; i < tris.size(); i += 3) {
+        for (size_t k = 0; k < 3; ++k) {
+            const double c = center(i, k);
+            lo[k] = std::min(lo[k], c);
+            hi[k] = std::max(hi[k], c);
+        }
+    }
+    const double extent = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+    const double scale = extent > 0.0 ? 1023.0 / extent : 0.0;
+    auto spread = [](uint32_t x) {
+        x = (x | (x << 16)) & 0x030000ffu;
+        x = (x | (x << 8)) & 0x0300f00fu;
+        x = (x | (x << 4)) & 0x030c30c3u;
+        return (x | (x << 2)) & 0x09249249u;
+    };
+    struct Query { uint32_t morton; int u, v; };
+    std::vector<Query> queries;
+    queries.reserve((tris.size() - capsule_start) / 3);
+    for (size_t i = capsule_start; i < tris.size(); i += 3) {
+        uint32_t morton = 0;
+        for (size_t k = 0; k < 3; ++k) {
+            morton |= spread(static_cast<uint32_t>((center(i, k) - lo[k]) * scale)) << k;
+        }
+        queries.push_back({morton, tris[i], tris[i + 1]});
+    }
+    // Nearby queries tend to read the same hash buckets in one wave. Only the worklist
+    // changes: the endpoint IDs still own each pair and responses accumulate as integers.
+    std::sort(queries.begin(), queries.end(), [](const auto& a, const auto& b) {
+        if (a.morton != b.morton) return a.morton < b.morton;
+        return a.u != b.u ? a.u < b.u : a.v < b.v;
+    });
+    for (const auto& q : queries) {
+        topo.sc_edge_pairs.push_back(q.u);
+        topo.sc_edge_pairs.push_back(q.v);
+    }
+}
+
 inline bool prepare_cloth_topology(
     int num_render_verts,
     const float* rest_positions,
@@ -799,6 +845,7 @@ inline bool prepare_cloth_topology(
 
     // A recognized split quad contributes its perimeter; a strand contributes its capsule once.
     out.sc_edge_pairs.reserve(num_edges * 2);
+    const size_t capsule_start = out.sim_tris.size();
     for (size_t e_idx = 0; e_idx < num_edges; ++e_idx) {
         if (is_diag_edge[e_idx]) continue;
         const auto& ue = unique_edges[e_idx];
@@ -829,8 +876,6 @@ inline bool prepare_cloth_topology(
             }
             continue;
         }
-        out.sc_edge_pairs.push_back(u);
-        out.sc_edge_pairs.push_back(v);
         out.sim_tris.push_back(u);
         out.sim_tris.push_back(v);
         out.sim_tris.push_back(v);
@@ -839,6 +884,7 @@ inline bool prepare_cloth_topology(
         mass[u] += half_mass;
         mass[v] += half_mass;
     }
+    append_strand_collision_queries(out, capsule_start);
     out.num_sim_tris = static_cast<int>(out.sim_tris.size() / 3);
 
     // Rest geometry statistic; the collision hash measures its reach on live positions.
