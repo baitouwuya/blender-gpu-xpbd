@@ -2,7 +2,7 @@
 // High-Performance Native Apple Silicon Metal Compute Backend (GPUXPBD_BACKEND_METAL)
 //
 // Zero-MoltenVK-Dependency macOS Fast Path:
-//   - Compiles embedded Metal Shading Language 2.3 kernels directly via Metal.framework
+//   - Compiles embedded native Metal Shading Language kernels directly via Metal.framework
 //   - Sub-allocates all solver buffers in a single Unified Memory (MTLResourceStorageModeShared) arena
 //   - Zero staging copies (direct UMA CPU <-> GPU shared pages)
 //   - Encodes every frame (all substeps, clears, scans, GS colors, BVH refit) into a SINGLE
@@ -18,7 +18,9 @@
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 
-#include "embedded_msl.h"
+#include <sys/xattr.h>
+#include "metal_apple_dynamics_msl.h"
+#include "metal_apple_volume_msl.h"
 #include "metal_apple_constraints_msl.h"
 #include "metal_apple_kernels.h"
 #include "metal_apple_contact_msl.h"
@@ -72,13 +74,42 @@ enum MtlKernelId : int {
 };
 
 struct MtlKernelSpec {
-    const char* msl_src;
+    const char* entry_point;
     uint32_t num_ssbos;
     uint32_t push_bytes;
     uint32_t pref_tg_size;
     uint32_t required_simd_width = 0;
-    const char* entry_point = "main0";
 };
+
+static std::string cloth_msl_source() {
+    // Pins already supplies the common garment ABI and strand predicate.
+    std::string src(g_apple_msl_pins_tethers.data());
+    for (const char* part : {apple_msl_collider_common, apple_msl_interp_collider,
+             apple_msl_build_coll_leaves, apple_msl_norm_coll, apple_msl_refit_bvh_level,
+             apple_msl_contact_garments, apple_msl_contact_query, apple_msl_init_cloth_side,
+             apple_msl_detect_contacts, apple_msl_solve_contacts, apple_msl_sc_grid,
+             apple_msl_sh_hash_push, apple_msl_sh_count, apple_msl_sh_scatter,
+             apple_msl_sh_solve_helpers, apple_msl_sh_point_entry, apple_msl_sh_solve,
+             apple_msl_sh_edge_entry, apple_msl_sh_solve, apple_msl_sh_apply_sc,
+             apple_msl_constraint_dist, apple_msl_constraint_bend,
+             "\n#define DistPC JacobiDistPC\n#define BendPC JacobiBendPC\n",
+             apple_msl_jacobi_mode, apple_msl_constraint_dist, apple_msl_constraint_bend,
+             "\n#undef DistPC\n#undef BendPC\n#undef XPBD_CONSTRAINT_JACOBI\n",
+             g_apple_msl_apply_jacobi.data(), apple_msl_dynamics, apple_msl_volume}) src += part;
+    // The eight original standalone sources call their entry main0.
+#define XPBD_APPEND_KERNEL(name) src += "\n#define main0 xpbd_" #name "\n"; \
+    src += g_apple_msl_##name; src += "\n#undef main0\n"
+    XPBD_APPEND_KERNEL(gather_pins);
+    XPBD_APPEND_KERNEL(sh_scan_blocks);
+    XPBD_APPEND_KERNEL(sh_scan_top);
+    XPBD_APPEND_KERNEL(sh_scan_add);
+    XPBD_APPEND_KERNEL(reduce_stretch);
+    XPBD_APPEND_KERNEL(scatter_render);
+    XPBD_APPEND_KERNEL(clear_u32);
+    XPBD_APPEND_KERNEL(copy_u32);
+#undef XPBD_APPEND_KERNEL
+    return src;
+}
 
 struct MetalSharedRuntime {
     std::mutex mtx;
@@ -174,51 +205,83 @@ struct MetalSharedRuntime {
         return h;
     }
 
+    // Metal can inspect an archive before it reports an NSError. Verify the bytes
+    // before handing it a URL; the checksum travels with the inode on rename.
+    static bool archive_checksum(NSURL* url, bool publish) {
+        constexpr char attr[] = "com.blender.gpu_xpbd_cloth.checksum";
+        uint64_t stored;
+        const char* path = url.fileSystemRepresentation;
+        if (!publish && getxattr(path, attr, &stored, sizeof stored, 0, 0) != sizeof stored) return false;
+        NSData* data = [NSData dataWithContentsOfURL:url];
+        if (!data.length) return false;
+        uint64_t hash = fnv1a_update(14695981039346656037ULL, data.bytes, data.length);
+        return publish ? setxattr(path, attr, &hash, sizeof hash, 0, 0) == 0 : hash == stored;
+    }
+
     bool compile_all_pipelines(std::string& err) {
         // Only the native scans and stretch reduction require an exact launch shape.
         const MtlKernelSpec specs[MTLK_COUNT] = {
-            {g_apple_msl_gather_pins,      3,  4, 256},
-            {g_apple_msl_interp_collider.data(),  6, 20, 256, 0, "xpbd_interp_collider"},
-            {g_apple_msl_build_coll_leaves.data(), 8, 8, 256, 0, "xpbd_build_coll_leaves"},
-            {g_apple_msl_norm_coll.data(),        2,  4, 256, 0, "xpbd_norm_coll"},
-            {g_apple_msl_refit_bvh_level.data(),   5,  8, 256, 0, "xpbd_refit_bvh_level"},
-            {g_apple_msl_init_cloth_side.data(), 19, sizeof(ClothSidePush), 256, 0, "xpbd_init_cloth_side"},
-            {g_apple_msl_detect_contacts.data(), 28, sizeof(DetectContactsPush), 256, 0, "xpbd_detect_contacts"},
-            {g_msl_aerodynamics,           6,  4, 256},
-            {g_msl_predict,               15, 16, 256},
-            {g_apple_msl_solve_dist_gs.data(),      9, 24, 256, 0, "xpbd_solve_dist_gs"},
-            {g_apple_msl_solve_dist_jacobi.data(), 11, 24, 256, 0, "xpbd_solve_dist_jacobi"},
-            {g_apple_msl_apply_jacobi.data(),       3,  8, 256, 0, "xpbd_apply_jacobi"},
-            {g_apple_msl_solve_bend_gs.data(),      9, 16, 256, 0, "xpbd_solve_bend_gs"},
-            {g_apple_msl_solve_bend_jacobi.data(), 11, 16, 256, 0, "xpbd_solve_bend_jacobi"},
-            {g_apple_msl_pins_tethers.data(),      12, 16, 256, 0, "xpbd_pins_tethers"},
-            {g_apple_msl_sh_count.data(),  5, sizeof(SelfCollisionHashPush), 256, 0, "xpbd_sh_count"},
-            {g_apple_msl_sh_scan_blocks,   3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
-            {g_apple_msl_sh_scan_top,      1,  4, apple_msl_fixed_threads, apple_msl_simd_width},
-            {g_apple_msl_sh_scan_add,      3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
-            {g_apple_msl_sh_scatter.data(), 4, sizeof(SelfCollisionHashPush), 256, 0, "xpbd_sh_scatter"},
-            {g_apple_msl_sh_solve_sc.data(), 18, sizeof(SelfCollisionSolvePush), 256, 0, "xpbd_sh_solve_sc"},
-            {g_apple_msl_sh_solve_ee.data(), 18, sizeof(SelfCollisionSolvePush), 256, 0, "xpbd_sh_solve_ee"},
-            {apple_msl_sh_apply_sc,        5, 8, 256, 0, "xpbd_sh_apply_sc"},
-            {g_apple_msl_solve_contacts.data(), 12, 12, 256, 0, "xpbd_solve_contacts"},
-            {g_msl_vol_accum,              7,  4, 256},
-            {g_msl_vol_denom,              6,  4, 256},
-            {g_msl_vol_apply,              7,  8, 256},
-            {g_msl_update_vel,            15, 16, 256},
-            {g_apple_msl_reduce_stretch,   6,  8, apple_msl_fixed_threads, apple_msl_simd_width},
-            {g_apple_msl_scatter_render,   5,  8, 256},
-            {g_apple_msl_clear_u32,        1,  8, 256},
-            {g_apple_msl_copy_u32,         2,  4, 256},
+            {"xpbd_gather_pins",      3,  4, 256},
+            {"xpbd_interp_collider",  6, 20, 256},
+            {"xpbd_build_coll_leaves", 8, 8, 256},
+            {"xpbd_norm_coll",        2,  4, 256},
+            {"xpbd_refit_bvh_level",   5,  8, 256},
+            {"xpbd_init_cloth_side", 19, sizeof(ClothSidePush), 256},
+            {"xpbd_detect_contacts", 28, sizeof(DetectContactsPush), 256},
+            {"xpbd_aerodynamics",           6,  4, 256},
+            {"xpbd_predict",               15, 16, 256},
+            {"xpbd_solve_dist_gs",      9, 24, 256},
+            {"xpbd_solve_dist_jacobi", 11, 24, 256},
+            {"xpbd_apply_jacobi",       3,  8, 256},
+            {"xpbd_solve_bend_gs",      9, 16, 256},
+            {"xpbd_solve_bend_jacobi", 11, 16, 256},
+            {"xpbd_pins_tethers",      12, 16, 256},
+            {"xpbd_sh_count",  5, sizeof(SelfCollisionHashPush), 256},
+            {"xpbd_sh_scan_blocks",   3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
+            {"xpbd_sh_scan_top",      1,  4, apple_msl_fixed_threads, apple_msl_simd_width},
+            {"xpbd_sh_scan_add",      3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
+            {"xpbd_sh_scatter", 4, sizeof(SelfCollisionHashPush), 256},
+            {"xpbd_sh_solve_sc", 18, sizeof(SelfCollisionSolvePush), 256},
+            {"xpbd_sh_solve_ee", 18, sizeof(SelfCollisionSolvePush), 256},
+            {"xpbd_sh_apply_sc",        5, 8, 256},
+            {"xpbd_solve_contacts", 12, 12, 256},
+            {"xpbd_vol_accum",              7,  4, 256},
+            {"xpbd_vol_denom",              6,  4, 256},
+            {"xpbd_vol_apply",              7,  8, 256},
+            {"xpbd_update_vel",            15, 16, 256},
+            {"xpbd_reduce_stretch",   6,  8, apple_msl_fixed_threads, apple_msl_simd_width},
+            {"xpbd_scatter_render",   5,  8, 256},
+            {"xpbd_clear_u32",        1,  8, 256},
+            {"xpbd_copy_u32",         2,  4, 256},
         };
 
-        uint64_t pso_hash = 14695981039346656037ULL;
+        std::string source = cloth_msl_source();
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, *)) opts.mathMode = MTLMathModeFast;
+        else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+        if (@available(macOS 13.0, *)) opts.languageVersion = MTLLanguageVersion2_4;
+        NSError* lib_error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
+                                                   options:opts error:&lib_error];
+        if (!lib) {
+            err = std::string("Metal shader compilation failed: ") + lib_error.localizedDescription.UTF8String;
+            return false;
+        }
+        uint64_t pso_hash = fnv1a_update(14695981039346656037ULL, source.data(), source.size());
+        const uint64_t options[] = {opts.languageVersion, MTLMathModeFast, YES /* multiple of SIMD width */,
+                                    device.registryID, TARGET_CPU_ARM64};
+        pso_hash = fnv1a_update(pso_hash, options, sizeof options);
         pso_hash = fnv1a_update(pso_hash, device_name.data(), device_name.size());
         NSOperatingSystemVersion osv = [NSProcessInfo processInfo].operatingSystemVersion;
         pso_hash = fnv1a_update(pso_hash, &osv, sizeof(osv));
         for (int k = 0; k < MTLK_COUNT; ++k) {
             push_bytes[k] = specs[k].push_bytes;
             tg_sizes[k] = specs[k].pref_tg_size;
-            pso_hash = fnv1a_update(pso_hash, specs[k].msl_src, std::strlen(specs[k].msl_src));
             pso_hash = fnv1a_update(pso_hash, specs[k].entry_point, std::strlen(specs[k].entry_point) + 1);
             pso_hash = fnv1a_update(pso_hash, &specs[k].pref_tg_size, sizeof(uint32_t));
         }
@@ -227,7 +290,13 @@ struct MetalSharedRuntime {
         NSURL* archive_url = nil;
         id<MTLBinaryArchive> bin_archive = nil;
         bool archive_loaded_from_disk = false;
-        if (@available(macOS 11.0, *)) {
+        bool validated = false;
+        NSDictionary* env = NSProcessInfo.processInfo.environment;
+        for (NSString* key in env) {
+            if ([key hasPrefix:@"MTL_DEBUG_LAYER"] || [key hasPrefix:@"MTL_SHADER_VALIDATION"] ||
+                [key hasPrefix:@"METAL_DEVICE_WRAPPER"]) validated = true;
+        }
+        if (!validated) {
             NSArray<NSString*>* cache_dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
             if (cache_dirs.count > 0) {
                 NSString* dir_path = [cache_dirs.firstObject stringByAppendingPathComponent:@"com.blender.gpu_xpbd_cloth"];
@@ -238,16 +307,12 @@ struct MetalSharedRuntime {
                 NSString* fname = [NSString stringWithFormat:@"pso_%016llx.binarchive", static_cast<unsigned long long>(pso_hash)];
                 archive_url = [NSURL fileURLWithPath:[dir_path stringByAppendingPathComponent:fname]];
                 MTLBinaryArchiveDescriptor* arch_desc = [[MTLBinaryArchiveDescriptor alloc] init];
-                if ([[NSFileManager defaultManager] fileExistsAtPath:archive_url.path]) {
+                if (archive_checksum(archive_url, false)) {
                     arch_desc.url = archive_url;
                     bin_archive = [device newBinaryArchiveWithDescriptor:arch_desc error:nil];
                     if (bin_archive) {
                         archive_loaded_from_disk = true;
                     }
-                }
-                if (!bin_archive) {
-                    arch_desc.url = nil;
-                    bin_archive = [device newBinaryArchiveWithDescriptor:arch_desc error:nil];
                 }
             }
         }
@@ -263,34 +328,15 @@ struct MetalSharedRuntime {
 
         std::string worker_errors[MTLK_COUNT];
         std::string* errors = worker_errors;
+        bool missed[MTLK_COUNT] = {};
+        bool* misses = missed;
 
         dispatch_apply(
             static_cast<size_t>(MTLK_COUNT),
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
             ^(size_t k) {
                 @autoreleasepool {
-                    NSString* src = [[NSString alloc] initWithUTF8String:specs_ptr[k].msl_src];
-                    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-                    if (@available(macOS 15.0, *)) {
-                        opts.mathMode = MTLMathModeFast;
-                    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                        opts.fastMathEnabled = YES;
-#pragma clang diagnostic pop
-                    }
-                    if (@available(macOS 13.0, *)) {
-                        opts.languageVersion = MTLLanguageVersion2_4;
-                    }
-
                     NSError* ns_err = nil;
-                    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&ns_err];
-                    if (!lib) {
-                        const char* msg = (ns_err && ns_err.localizedDescription)
-                            ? ns_err.localizedDescription.UTF8String : "unknown MSL error";
-                        errors[k] = std::string("Metal shader compilation failed: ") + msg;
-                        return;
-                    }
 
                     const char* entry_point = specs_ptr[k].entry_point;
                     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:entry_point]];
@@ -308,10 +354,11 @@ struct MetalSharedRuntime {
                     }
 
                     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc
-                                                                                         options:MTLPipelineOptionNone
+                                                                                         options:arch_from_disk ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone
                                                                                       reflection:nil
                                                                                            error:&ns_err];
                     if (!pso && arch_from_disk) {
+                        misses[k] = true;
                         desc.binaryArchives = nil;
                         pso = [dev newComputePipelineStateWithDescriptor:desc
                                                                  options:MTLPipelineOptionNone
@@ -352,19 +399,16 @@ struct MetalSharedRuntime {
             }
         }
 
-        if (bin_archive && !archive_loaded_from_disk && archive_url) {
-            bool added_any = false;
+        if (archive_url && (!arch_from_disk || std::any_of(missed, missed + MTLK_COUNT, [](bool v){ return v; }))) {
+            bin_archive = [device newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor alloc] init] error:nil];
             for (int k = 0; k < MTLK_COUNT; ++k) {
-                if (pso_descs[k]) {
-                    pso_descs[k].binaryArchives = nil;
-                    if ([bin_archive addComputePipelineFunctionsWithDescriptor:pso_descs[k] error:nil]) {
-                        added_any = true;
-                    }
-                }
+                pso_descs[k].binaryArchives = nil;
+                if (![bin_archive addComputePipelineFunctionsWithDescriptor:pso_descs[k] error:nil]) return true;
             }
-            if (added_any) {
-                [bin_archive serializeToURL:archive_url error:nil];
-            }
+            NSURL* tmp = [archive_url.URLByDeletingLastPathComponent URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            if ([bin_archive serializeToURL:tmp error:nil] && archive_checksum(tmp, true))
+                rename(tmp.fileSystemRepresentation, archive_url.fileSystemRepresentation);
+            unlink(tmp.fileSystemRepresentation);
         }
         return true;
     }
