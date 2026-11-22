@@ -2,7 +2,7 @@
 
 专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
 - **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
-- **Apple Silicon 芯片（macOS 默认首选）**：通过系统原生 `Metal.framework` 直接运行 Apple Silicon 专属 **SIMD-group MSL 2.4** 与内嵌 MSL 计算管线，基于统一内存架构（UMA `MTLResourceStorageModeShared` 零拷贝 NumPy 输出视图）、持久化 `MTLBinaryArchive` 管线缓存与整帧单次 `MTLComputeCommandEncoder` 提交（相比 MoltenVK 提速 **4x+**）。
+- **Apple Silicon 芯片（macOS 默认首选）**：通过系统原生 `Metal.framework` 直接运行 **32/32（100%）纯原生 Apple Silicon MSL** 布料/毛发管线（单 `MTLLibrary` 统一编译，彻底脱离 `embedded_msl.h`）及原生 MSL 3.0 液体管线，基于统一内存架构（UMA `MTLResourceStorageModeShared` 零拷贝 NumPy 视图与 GN 零拷贝 `.pc2` 写入）、验证模式隔离的严格 `MTLBinaryArchive` 管线缓存与整帧单次 `MTLComputeCommandEncoder` 提交（相比 MoltenVK 提速 **4x+**）。
 - **AMD / Intel / 跨厂商显卡（自动回退或手动切换）**：通过动态加载系统 `vulkan-1.dll` / `libvulkan` / `MoltenVK` 运行 30 个预编译内嵌 **SPIR-V** 计算管线、双 Arena 显存池化与可复用 `VkCommandBuffer` 整帧单次提交。
 - **零外部 Python 依赖、无需在 Blender 内 `pip install` 任何第三方库、无需单独安装 CUDA Toolkit、Xcode Metal Toolchain 或 Vulkan SDK**。
 
@@ -54,8 +54,8 @@
 | 三百万顶点超极限布料（300 万顶点） | 3,003,289 顶点 / 5,999,648 三角面 / ~3,000 万约束（Pure / Full `8×2`） | `8 Substeps × 2 GS` | **138.3 / 384.0 ms** | **7.2 / 2.6 FPS** | 双后端峰值拉伸精确一致 (`1.803x`) |
 | 高密度角色波波头毛发 (`Curves` 62k 根 / 198.4 万点) | 1,536 导发 (`18,432` 点) + 66,583 面蒙皮角色/服装 BVH + 胶囊自碰撞 | `12 Substeps × 4 GS` | **21.69 / 24.40 ms** | **46.1 / 41.0 FPS** | 跨发束泄漏 `0` 根，引导自碰撞提速 `30%–33%`，拉伸 `1.10x` |
 | CUDA Liquid v3 满容量海啸 | 276,136 / 300,000 活跃粒子 + 16 个 6-DOF 刚体 + 16 排液口 + 静态 BVH | `5 Substeps × 3 PBF` | **42.91 ms** | **23.3 FPS** | 显存 `+374 MB` / `32.2 M` 子步/秒 |
-| Apple M5 原生 Metal Liquid v3 满容量稳态飞溅 | 300,000 / 300,000 活跃粒子 + 双向 6-DOF 刚体 + 静态障碍物 + 涡量 + XSPH | `Substep Cell-Sorted float4` | **29.23 ms** | **34.2 FPS** | 计数排序 + 连续 `float4` 邻域相对链表提速 **13.33×** |
-| Apple M5 原生 Metal 布料 / 毛发自碰撞重负载 | 109,538 点动态布料 / 20,250 根 × 32 段（66.8 万点）全解算毛发 | 原生 Apple MSL 自碰撞 | **224.1 / 107.6 ms** | **4.5 / 9.3 FPS** | 原生 MSL 自碰撞核相对生成核提速 **30.7% / 30.6%**（4 万根 132 万点极限提速 **1.76×**） |
+| Apple M5 原生 Metal Liquid v3（300k 满容量） | 300,000 活跃粒子 + 双向 6-DOF 刚体 + 静态障碍物 + 涡量 + XSPH（Open / Solids / 极限溃坝） | 计数排序 + 连续 `float4` + 合并邻域剔除 | **16.29 / 26.38 / 47.78 ms** | **61.4 / 37.9 / 20.9 FPS** | 相对链表提速 **4.07×–13.33×+**；全量优化再降 **5.2%–10.5%**（24/24 全胜） |
+| Apple M5 原生 Metal 布料 / 毛发重负载与极限规模 | 109k 布料 / 668k 发丝 / 252k 极限布料 / 4 万根 132 万点极限毛发 | **32/32 纯原生 Apple MSL** | **152.7 / 93.6 / 541.2 / 566.6 ms** | **6.5 / 10.7 / 1.8 / 1.8 FPS** | 极限规模累计提速 **1.93×（布料）/ 2.70×（1.32M 毛发）**；dylib 瘦身 **-24.8%**（`998 KB`） |
 
 ---
 
@@ -73,8 +73,14 @@ gpu-xpbd-cloth/
 │   ├── vulkan_driver.h              # 零 SDK 依赖精简 Vulkan 1.1 计算加载器（含 macOS MoltenVK 扩展支持）
 │   ├── vulkan_backend.h             # 通用 Vulkan Compute 后端（双 Arena 池化 + 可复用 VkCommandBuffer）
 │   ├── vk_shaders.glsl              # 30 个 GLSL 450 通用计算着色器（兼容 Vulkan 1.1 与 Metal 31 槽上限）
-│   ├── metal_apple_kernels.h        # Apple Silicon 专属 MSL 2.4 SIMD-group 前缀和/归约与向量化内核
-│   ├── metal_backend.h              # macOS Apple Silicon 原生 Metal 后端（UMA 零拷贝 + MTLBinaryArchive + 单 Encoder）
+│   ├── metal_apple_kernels.h        # Apple Silicon 专属 MSL 核心前缀和/归约、GS 约束与自碰撞查询内核
+│   ├── metal_apple_collider_msl.h   # Apple Silicon 原生 MSL 碰撞体插值、叶节点、法线与 BVH 重拟合内核
+│   ├── metal_apple_contact_msl.h    # Apple Silicon 原生 MSL 侧向初始化、接触检测与碰撞响应内核
+│   ├── metal_apple_hash_msl.h       # Apple Silicon 原生 MSL 多层级空间哈希计数、散射与定点回写内核
+│   ├── metal_apple_constraints_msl.h # Apple Silicon 原生 MSL 软钉/LRA、Jacobi 约束求解与共享约束数学
+│   ├── metal_apple_dynamics_msl.h   # Apple Silicon 原生 MSL 空气动力学/空间力场、预测与速度更新内核
+│   ├── metal_apple_volume_msl.h     # Apple Silicon 原生 MSL 封闭体积/气压约束累加、分母与梯度回写内核
+│   ├── metal_backend.h              # macOS Apple Silicon 纯原生 Metal 后端（32/32 单库编译 + UMA 零拷贝 + 严格校验 MTLBinaryArchive）
 │   ├── metal_backend_stub.h         # 跨平台兼容转发头
 │   ├── topology_prep.h              # 逐件隔离 UV 焊接、封闭体积检测、二面角铰链提取、Welsh-Powell 图着色与测地线 Dijkstra
 │   ├── collider_bvh.h               # 3 轴 8-Bin SAH BVH 构建器与无死锁逐层重拟合索引
@@ -82,7 +88,7 @@ gpu-xpbd-cloth/
 │   ├── solver_host.cpp              # 多后端路由（Auto / CUDA / Metal / Vulkan）与 C ABI 导出
 │   ├── embedded_kernels.h           # 自动生成的内嵌 sm_89 CUBIN 与 compute_80 PTX 头文件
 │   ├── embedded_spirv.h             # 自动生成的内嵌 30 个 Vulkan SPIR-V 字节码头文件
-│   ├── embedded_msl.h               # 自动生成的内嵌 32 个 macOS Metal MSL 着色器头文件
+│   ├── embedded_msl.h               # 保留的历史参考 MSL 头文件（macOS 常规构建已不再依赖或生成）
 │   ├── fluid_types.h                # CUDA / Metal Liquid v3 C ABI (v3) 与粒子/6-DOF 刚体/喷口结构体定义
 │   ├── fluid_kernels.cu             # CUDA XPBD 液体核函数（Poly6/Spiky、涡量、XSPH、BVH 与 6x6 Schur 刚体耦合）
 │   ├── fluid_cuda_backend.h         # Windows / Linux CUDA Driver 液体执行后端
