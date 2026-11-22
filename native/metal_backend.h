@@ -20,6 +20,7 @@
 
 #include "embedded_msl.h"
 #include "metal_apple_kernels.h"
+#include "metal_apple_contact_msl.h"
 
 #include <algorithm>
 #include <bit>
@@ -74,6 +75,7 @@ struct MtlKernelSpec {
     uint32_t push_bytes;
     uint32_t pref_tg_size;
     uint32_t required_simd_width = 0;
+    const char* entry_point = "main0";
 };
 
 struct MetalSharedRuntime {
@@ -174,12 +176,12 @@ struct MetalSharedRuntime {
         // Only the native scans and stretch reduction require an exact launch shape.
         const MtlKernelSpec specs[MTLK_COUNT] = {
             {g_apple_msl_gather_pins,      3,  4, 256},
-            {g_msl_interp_collider,        6, 20, 256},
-            {g_msl_build_coll_leaves,      8,  8, 256},
-            {g_msl_norm_coll,              2,  4, 256},
-            {g_msl_refit_bvh_level,        5,  8, 256},
-            {g_msl_init_cloth_side,       19, sizeof(ClothSidePush), 256},
-            {g_msl_detect_contacts,       28, sizeof(DetectContactsPush), 256},
+            {g_apple_msl_interp_collider.data(),  6, 20, 256, 0, "xpbd_interp_collider"},
+            {g_apple_msl_build_coll_leaves.data(), 8, 8, 256, 0, "xpbd_build_coll_leaves"},
+            {g_apple_msl_norm_coll.data(),        2,  4, 256, 0, "xpbd_norm_coll"},
+            {g_apple_msl_refit_bvh_level.data(),   5,  8, 256, 0, "xpbd_refit_bvh_level"},
+            {g_apple_msl_init_cloth_side.data(), 19, sizeof(ClothSidePush), 256, 0, "xpbd_init_cloth_side"},
+            {g_apple_msl_detect_contacts.data(), 28, sizeof(DetectContactsPush), 256, 0, "xpbd_detect_contacts"},
             {g_msl_aerodynamics,           6,  4, 256},
             {g_msl_predict,               15, 16, 256},
             {g_apple_msl_solve_dist_gs.data(), 9, 24, 256},
@@ -196,7 +198,7 @@ struct MetalSharedRuntime {
             {g_apple_msl_sh_solve_sc.data(), 18, sizeof(SelfCollisionSolvePush), 256},
             {g_apple_msl_sh_solve_ee.data(), 18, sizeof(SelfCollisionSolvePush), 256},
             {g_msl_sh_apply_sc,            5,  8, 256},
-            {g_msl_solve_contacts,        12, 12, 256},
+            {g_apple_msl_solve_contacts.data(), 12, 12, 256, 0, "xpbd_solve_contacts"},
             {g_msl_vol_accum,              7,  4, 256},
             {g_msl_vol_denom,              6,  4, 256},
             {g_msl_vol_apply,              7,  8, 256},
@@ -215,6 +217,7 @@ struct MetalSharedRuntime {
             push_bytes[k] = specs[k].push_bytes;
             tg_sizes[k] = specs[k].pref_tg_size;
             pso_hash = fnv1a_update(pso_hash, specs[k].msl_src, std::strlen(specs[k].msl_src));
+            pso_hash = fnv1a_update(pso_hash, specs[k].entry_point, std::strlen(specs[k].entry_point) + 1);
             pso_hash = fnv1a_update(pso_hash, &specs[k].pref_tg_size, sizeof(uint32_t));
         }
 
@@ -287,9 +290,10 @@ struct MetalSharedRuntime {
                         return;
                     }
 
-                    id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+                    const char* entry_point = specs_ptr[k].entry_point;
+                    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:entry_point]];
                     if (!fn) {
-                        errors[k] = "Missing 'main0' entry point";
+                        errors[k] = std::string("Missing '") + entry_point + "' entry point";
                         return;
                     }
 
