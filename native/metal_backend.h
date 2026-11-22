@@ -19,6 +19,7 @@
 #import <dispatch/dispatch.h>
 
 #include "embedded_msl.h"
+#include "metal_apple_constraints_msl.h"
 #include "metal_apple_kernels.h"
 #include "metal_apple_contact_msl.h"
 #include "metal_apple_hash_msl.h"
@@ -185,12 +186,12 @@ struct MetalSharedRuntime {
             {g_apple_msl_detect_contacts.data(), 28, sizeof(DetectContactsPush), 256, 0, "xpbd_detect_contacts"},
             {g_msl_aerodynamics,           6,  4, 256},
             {g_msl_predict,               15, 16, 256},
-            {g_apple_msl_solve_dist_gs.data(), 9, 24, 256},
-            {g_msl_solve_dist_jacobi,     11, 24, 256},
-            {g_msl_apply_jacobi,           3,  8, 256},
-            {g_apple_msl_solve_bend_gs.data(), 9, 16, 256},
-            {g_msl_solve_bend_jacobi,     11, 16, 256},
-            {g_msl_pins_tethers,          12, 16, 256},
+            {g_apple_msl_solve_dist_gs.data(),      9, 24, 256, 0, "xpbd_solve_dist_gs"},
+            {g_apple_msl_solve_dist_jacobi.data(), 11, 24, 256, 0, "xpbd_solve_dist_jacobi"},
+            {g_apple_msl_apply_jacobi.data(),       3,  8, 256, 0, "xpbd_apply_jacobi"},
+            {g_apple_msl_solve_bend_gs.data(),      9, 16, 256, 0, "xpbd_solve_bend_gs"},
+            {g_apple_msl_solve_bend_jacobi.data(), 11, 16, 256, 0, "xpbd_solve_bend_jacobi"},
+            {g_apple_msl_pins_tethers.data(),      12, 16, 256, 0, "xpbd_pins_tethers"},
             {g_apple_msl_sh_count.data(),  5, sizeof(SelfCollisionHashPush), 256, 0, "xpbd_sh_count"},
             {g_apple_msl_sh_scan_blocks,   3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
             {g_apple_msl_sh_scan_top,      1,  4, apple_msl_fixed_threads, apple_msl_simd_width},
