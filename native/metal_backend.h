@@ -21,6 +21,7 @@
 #include "embedded_msl.h"
 #include "metal_apple_kernels.h"
 #include "metal_apple_contact_msl.h"
+#include "metal_apple_hash_msl.h"
 
 #include <algorithm>
 #include <bit>
@@ -190,14 +191,14 @@ struct MetalSharedRuntime {
             {g_apple_msl_solve_bend_gs.data(), 9, 16, 256},
             {g_msl_solve_bend_jacobi,     11, 16, 256},
             {g_msl_pins_tethers,          12, 16, 256},
-            {g_msl_sh_count,               5, 16, 256},
+            {g_apple_msl_sh_count.data(),  5, sizeof(SelfCollisionHashPush), 256, 0, "xpbd_sh_count"},
             {g_apple_msl_sh_scan_blocks,   3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
             {g_apple_msl_sh_scan_top,      1,  4, apple_msl_fixed_threads, apple_msl_simd_width},
             {g_apple_msl_sh_scan_add,      3,  0, apple_msl_fixed_threads, apple_msl_simd_width},
-            {g_msl_sh_scatter,             4, 16, 256},
-            {g_apple_msl_sh_solve_sc.data(), 18, sizeof(SelfCollisionSolvePush), 256},
-            {g_apple_msl_sh_solve_ee.data(), 18, sizeof(SelfCollisionSolvePush), 256},
-            {g_msl_sh_apply_sc,            5,  8, 256},
+            {g_apple_msl_sh_scatter.data(), 4, sizeof(SelfCollisionHashPush), 256, 0, "xpbd_sh_scatter"},
+            {g_apple_msl_sh_solve_sc.data(), 18, sizeof(SelfCollisionSolvePush), 256, 0, "xpbd_sh_solve_sc"},
+            {g_apple_msl_sh_solve_ee.data(), 18, sizeof(SelfCollisionSolvePush), 256, 0, "xpbd_sh_solve_ee"},
+            {apple_msl_sh_apply_sc,        5, 8, 256, 0, "xpbd_sh_apply_sc"},
             {g_apple_msl_solve_contacts.data(), 12, 12, 256, 0, "xpbd_solve_contacts"},
             {g_msl_vol_accum,              7,  4, 256},
             {g_msl_vol_denom,              6,  4, 256},

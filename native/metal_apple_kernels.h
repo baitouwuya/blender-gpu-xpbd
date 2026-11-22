@@ -654,31 +654,38 @@ kernel void main0(
 )MSL");
 
 
-// Point and edge queries use the same hash encoding, pair ownership and
-// fixed-point contact math as KERNEL_SH_SOLVE_SC/EE in vk_shaders.glsl.
-static constexpr char apple_msl_sh_solve[] = R"MSL(
+// Shared by hash placement, scatter, and the point/edge query variants.
+static constexpr char apple_msl_sc_grid[] = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
-struct SolvePC {
-    int num_items, inter_only, table_mask;
-    float intra_floor, max_diameter, inter_floor, intra_cap;
-};
-
-int sc_hash_coord(int3 cell, int level, int table_mask) {
+inline int sc_hash_coord(int3 cell, int level, int table_mask) {
     uint h = (uint(cell.x) * 92837111u) ^ (uint(cell.y) * 689287499u) ^
              (uint(cell.z) * 283923481u) ^ (uint(level) * 0x9e3779b9u);
     return int(h & uint(table_mask));
 }
 
-float sc_grid_inv_cell(float base, int level) {
+inline float sc_grid_inv_cell(float base, int level) {
     return level == 31 ? 0.0 : base * as_type<float>((127 - level) << 23);
 }
 
-int3 sc_grid_cell(float3 p, float inv_cell) {
+inline int3 sc_grid_cell(float3 p, float inv_cell) {
     if (inv_cell == 0.0) return int3(0);
     return int3(floor(clamp(p * inv_cell, float3(-8388608.0), float3(8388607.0))));
 }
+
+inline uint sc_ref_x(int ix, int level) { return (uint(ix) << 8) | (uint(level) << 3); }
+
+inline int sc_meta_base(int table_size) { return 4 + 2 * table_size; }
+)MSL";
+
+// Point and edge queries use the same pair ownership and fixed-point contact
+// math as KERNEL_SH_SOLVE_SC/EE in vk_shaders.glsl.
+static constexpr char apple_msl_sh_solve_helpers[] = R"MSL(
+struct SolvePC {
+    int num_items, inter_only, table_mask;
+    float intra_floor, max_diameter, inter_floor, intra_cap;
+};
 
 bool sc_clip_axis(float p0, float dp, float lo, float hi, thread float& t0, thread float& t1) {
     if (abs(dp) <= 1e-20) return p0 >= lo && p0 <= hi;
@@ -733,8 +740,6 @@ bool sc_tube_has_earlier_cell(
     }
     return false;
 }
-
-uint sc_ref_x(int ix, int level) { return (uint(ix) << 8) | (uint(level) << 3); }
 
 bool sc_is_in_sorted_2ring(device const int* sc_nbr_ids, int v_query, int start, int end) {
     int lo = start;
@@ -930,9 +935,10 @@ float3 closest_point_on_triangle(float3 p, float3 a, float3 b, float3 c, thread 
     out_u = u; out_v = v; out_w = w;
     return a + ab * v + ac * w;
 }
+)MSL";
 
-
-kernel void main0(
+static constexpr char apple_msl_sh_solve[] = R"MSL(
+kernel void XPBD_SH_SOLVE_ENTRY(
     device const int* garment_id [[buffer(0)]],
     device const int* comp_id [[buffer(1)]],
     constant GarmentConfig* garments [[buffer(2)]],
@@ -1005,6 +1011,11 @@ kernel void main0(
     if (edge_query) inter_pad = max(inter_pad, max(inter1, floor0));
     uint4 sum_u = uint4(0), sum_v = uint4(0);
 
+    // The host bounds each garment by its largest live thickness multiplier.
+    // Its max diameter bounds both the intra pair and the two largest distinct
+    // inter participants. Widen beyond the per-pair 1.000001 pad to cover rounding
+    // of the split host floors vs the device's combined inter floor.
+    float max_reach = pc.max_diameter * 1.00001f;
     int table_size = pc.table_mask + 1;
     while (levels != 0u) {
         int level = ctz(levels);
@@ -1053,20 +1064,20 @@ kernel void main0(
                     }
                     int start = cell_starts[h], end = start + count;
                     uint key_x = sc_ref_x(ix, level);
-                    // tri_first <= cell in each axis; so max(query_from, tri_first) == cell
-                    // iff no axis has both a nonzero reference offset and cell != query_from.
-                    uint reject = uint(ix != query_from.x) | (uint(iy != query_from.y) << 1) |
+                    // A box query owns max(query_from, tri_first). Reject any axis
+                    // with a nonzero reference offset unless the cell is query_from.
+                    uint reject = clip_tube ? 0u : uint(ix != query_from.x) | (uint(iy != query_from.y) << 1) |
                                   (uint(iz != query_from.z) << 2);
+                    uint3 key = uint3(key_x, uint(iy), uint(iz));
+                    uint3 key_mask = uint3(~7u | reject, ~0u, ~0u);
                     for (int k = start; k < end; ++k) {
                         uint4 entry = sorted_refs[k];
-                        if ((entry.x & ~7u) != key_x || entry.y != uint(iy) || entry.z != uint(iz)) continue;
+                        if (any(((entry.xyz ^ key) & key_mask) != uint3(0))) continue;
                         int t = int(entry.w);
-                        if (!clip_tube) {
-                            if ((entry.x & reject) != 0u) continue;
-                        } else {
+                        if (clip_tube) {
                             int3 tri_first = int3(ix - int(entry.x & 1u), iy - int((entry.x >> 1) & 1u),
                                                    iz - int((entry.x >> 2) & 1u));
-                            int meta = 4 + 2 * table_size + 4 * t;
+                            int meta = sc_meta_base(table_size) + 4 * t;
                             int code = cell_counts[meta + 3];
                             int3 tri_extent = int3(code & 1, (code >> 1) & 1, (code >> 2) & 1);
                             if (sc_tube_has_earlier_cell(
@@ -1084,6 +1095,7 @@ kernel void main0(
 
                         float3 pa = float3(pos[a]), pb = float3(pos[b]), pcv = float3(pos[c]);
                         float3 lo = min(pa, min(pb, pcv)), hi = max(pa, max(pb, pcv));
+                        if (any(pmax < lo - max_reach) || any(pmin > hi + max_reach)) continue;
                         constant GarmentConfig& gt = garments[ga];
                         float e1 = inter ? max(1e-5, gt.avg_edge_length) : e0;
                         float base1 = inter ? max(1e-4, gt.cloth_thickness) : base0;
@@ -1209,11 +1221,15 @@ kernel void main0(
     if (edge_query) sc_flush(sc_accum_xyz, sc_accum_cnt, v, sum_v);
 }
 
+#undef XPBD_SH_EDGE_QUERY
+#undef XPBD_SH_SOLVE_ENTRY
 )MSL";
 
+static constexpr char apple_msl_sh_point_entry[] = "#define XPBD_SH_EDGE_QUERY 0\n#define XPBD_SH_SOLVE_ENTRY xpbd_sh_solve_sc\n";
+static constexpr char apple_msl_sh_edge_entry[] = "#define XPBD_SH_EDGE_QUERY 1\n#define XPBD_SH_SOLVE_ENTRY xpbd_sh_solve_ee\n";
 static constexpr auto g_apple_msl_sh_solve_sc = apple_msl_source(
-    "#define XPBD_SH_EDGE_QUERY 0\n", apple_msl_garment_layout, apple_msl_sh_solve);
+    apple_msl_sc_grid, apple_msl_garment_layout, apple_msl_sh_solve_helpers, apple_msl_sh_point_entry, apple_msl_sh_solve);
 static constexpr auto g_apple_msl_sh_solve_ee = apple_msl_source(
-    "#define XPBD_SH_EDGE_QUERY 1\n", apple_msl_garment_layout, apple_msl_sh_solve);
+    apple_msl_sc_grid, apple_msl_garment_layout, apple_msl_sh_solve_helpers, apple_msl_sh_edge_entry, apple_msl_sh_solve);
 
 #endif // defined(__APPLE__) && defined(__OBJC__)
