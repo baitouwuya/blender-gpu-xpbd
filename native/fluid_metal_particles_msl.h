@@ -243,11 +243,11 @@ kernel void fluid_density(
     for (NeighborRanges n = neighbors(p, k.grid); n.z <= n.z1;) {
         const uint2 range = take_range(n, starts);
         for (uint j = range.x; j < range.y; ++j) {
-            if (tid == j) continue;
             const float3 r = p - sorted_pos[j].xyz;
             const float r2 = dot(r, r);
             const float w = poly6_base(r2);
-            if (w <= 0.0f) continue;
+            // One rejection branch per neighbor. Distinct coincident slots still interact.
+            if (w <= 0.0f || j == tid) continue;
             rho += w * w * w;
             const float3 g = spiky_gradient(r, r2, i, j, slots);
             grad_i += g;
@@ -280,11 +280,10 @@ kernel void fluid_correct(
         for (NeighborRanges n = neighbors(p, k.grid); n.z <= n.z1;) {
             const uint2 range = take_range(n, starts);
             for (uint j = range.x; j < range.y; ++j) {
-                if (tid == j) continue;
                 const float4 other = pos_delta[j];
                 const float3 r = p - other.xyz;
                 const float r2 = dot(r, r);
-                if (r2 >= SUPPORT_R2) continue;
+                if (r2 >= SUPPORT_R2 || j == tid) continue;
 
                 const float dl = own.w + other.w;
                 if (dl != 0.0f) dx += spiky_gradient(r, r2, i, j, slots) * dl;
@@ -383,10 +382,9 @@ kernel void fluid_vorticity(
     for (NeighborRanges n = neighbors(p, k.grid); n.z <= n.z1;) {
         const uint2 range = take_range(n, starts);
         for (uint j = range.x; j < range.y; ++j) {
-            if (tid == j) continue;
             const float3 r = p - sorted_pos[j].xyz;
             const float r2 = dot(r, r);
-            if (r2 >= SUPPORT_R2) continue;
+            if (r2 >= SUPPORT_R2 || j == tid) continue;
             const float3 g = spiky_gradient(r, r2, i, j, slots);
             curl += cross(g, sorted_vel[j].xyz - v);
         }
@@ -415,11 +413,10 @@ kernel void fluid_velocity_post(
     for (NeighborRanges n = neighbors(p, k.grid); n.z <= n.z1;) {
         const uint2 range = take_range(n, starts);
         for (uint j = range.x; j < range.y; ++j) {
-            if (tid == j) continue;
             const float3 r = p - sorted_pos[j].xyz;
             const float r2 = dot(r, r);
             const float base = poly6_base(r2);
-            if (base <= 0.0f) continue;
+            if (base <= 0.0f || j == tid) continue;
             ++nb_count;
             const float3 vj = sorted_vel[j].xyz;
             max_nb_speed2 = fmax(max_nb_speed2, dot(vj, vj));
