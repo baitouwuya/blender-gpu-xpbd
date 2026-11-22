@@ -54,6 +54,8 @@
 | 三百万顶点超极限布料（300 万顶点） | 3,003,289 顶点 / 5,999,648 三角面 / ~3,000 万约束（Pure / Full `8×2`） | `8 Substeps × 2 GS` | **138.3 / 384.0 ms** | **7.2 / 2.6 FPS** | 双后端峰值拉伸精确一致 (`1.803x`) |
 | 高密度角色波波头毛发 (`Curves` 62k 根 / 198.4 万点) | 1,536 导发 (`18,432` 点) + 66,583 面蒙皮角色/服装 BVH + 胶囊自碰撞 | `12 Substeps × 4 GS` | **21.69 / 24.40 ms** | **46.1 / 41.0 FPS** | 跨发束泄漏 `0` 根，引导自碰撞提速 `30%–33%`，拉伸 `1.10x` |
 | CUDA Liquid v3 满容量海啸 | 276,136 / 300,000 活跃粒子 + 16 个 6-DOF 刚体 + 16 排液口 + 静态 BVH | `5 Substeps × 3 PBF` | **42.91 ms** | **23.3 FPS** | 显存 `+374 MB` / `32.2 M` 子步/秒 |
+| Apple M5 原生 Metal Liquid v3 满容量稳态飞溅 | 300,000 / 300,000 活跃粒子 + 双向 6-DOF 刚体 + 静态障碍物 + 涡量 + XSPH | `Substep Cell-Sorted float4` | **29.23 ms** | **34.2 FPS** | 计数排序 + 连续 `float4` 邻域相对链表提速 **13.33×** |
+| Apple M5 原生 Metal 布料 / 毛发自碰撞重负载 | 109,538 点动态布料 / 20,250 根 × 32 段（66.8 万点）全解算毛发 | 原生 Apple MSL 自碰撞 | **224.1 / 107.6 ms** | **4.5 / 9.3 FPS** | 原生 MSL 自碰撞核相对生成核提速 **30.7% / 30.6%**（4 万根 132 万点极限提速 **1.76×**） |
 
 ---
 
@@ -81,15 +83,20 @@ gpu-xpbd-cloth/
 │   ├── embedded_kernels.h           # 自动生成的内嵌 sm_89 CUBIN 与 compute_80 PTX 头文件
 │   ├── embedded_spirv.h             # 自动生成的内嵌 30 个 Vulkan SPIR-V 字节码头文件
 │   ├── embedded_msl.h               # 自动生成的内嵌 32 个 macOS Metal MSL 着色器头文件
-│   ├── fluid_types.h                # CUDA Liquid v3 C ABI (v3) 与粒子/6-DOF 刚体/喷口结构体定义
+│   ├── fluid_types.h                # CUDA / Metal Liquid v3 C ABI (v3) 与粒子/6-DOF 刚体/喷口结构体定义
 │   ├── fluid_kernels.cu             # CUDA XPBD 液体核函数（Poly6/Spiky、涡量、XSPH、BVH 与 6x6 Schur 刚体耦合）
-│   └── fluid_host.cpp               # CUDA 液体会话管理、网格 SDF/惯量张量预计算与 C ABI 导出
+│   ├── fluid_cuda_backend.h         # Windows / Linux CUDA Driver 液体执行后端
+│   ├── fluid_metal_common_msl.h     # macOS Apple Silicon 液体共享数学、BVH 与紧凑 ABI 结构定义（MSL 3.0）
+│   ├── fluid_metal_particles_msl.h  # Apple Silicon 计数排序、连续 float4 邻域遍历与粒子核函数
+│   ├── fluid_metal_bodies_msl.h     # Apple Silicon SIMD-group atomic_float 6-DOF 刚体耦合核函数
+│   ├── fluid_metal_backend.h        # macOS 原生 Metal 液体宿主后端（UMA 零拷贝 + 单串行 Encoder）
+│   └── fluid_host.cpp               # 跨后端液体会话管理、网格 SDF/惯量张量预计算与 C ABI 导出
 ├── addon/
 │   └── gpu_xpbd_cloth/             # Blender 5.3 标准 Extension 包
 │       ├── blender_manifest.toml
 │       ├── __init__.py
-│       ├── fluid.py                 # CUDA 液体面板、模态烘焙、OpenVDB 液面几何节点与快捷建景算子
-│       ├── geonodes.py              # 原版风格几何节点组（GPU Cloth Dynamics / GPU Collider / GPU Pin Positions）与时间轴实时引擎
+│       ├── fluid.py                 # CUDA / Metal 液体面板、模态烘焙、OpenVDB 液面几何节点与快捷建景算子
+│       ├── geonodes.py              # 原版风格几何节点组（GPU Cloth / Hair Dynamics / Collider / Pin）与时间轴实时引擎
 │       ├── i18n.py                  # 中英双语国际化引擎（原生 bpy.app.translations + 独立界面语言切换）
 │       ├── presets.py               # 6 组物理标定面料预设
 │       ├── properties.py            # Object / Scene RNA 属性组与插件偏好设置
@@ -101,7 +108,7 @@ gpu-xpbd-cloth/
 │       ├── core/
 │       │   ├── binding.py           # 跨平台 ctypes 绑定、ABI 校验与多后端会话封装
 │       │   ├── hair_guides.py       # 高密度 Curves 毛发分层 FPS 导发采样与 k=3 最近邻绑定生成
-│       │   ├── fluid_binding.py     # CUDA Liquid v3 ctypes 绑定与零拷贝步进封装
+│       │   ├── fluid_binding.py     # CUDA / Metal Liquid v3 ctypes 绑定与零拷贝步进封装
 │       │   ├── fluid_scene.py       # 液体域体素采样、多发射源/排液口采样与 6-DOF 关键帧写回
 │       │   ├── mac_adapter.py       # 跨平台动态库命名与 macOS MoltenVK / Metal 适配入口
 │       │   ├── diagnostics.py       # 尺度无关碰撞体预检与 GPU 加速烘焙稳定性自检器 (StabilityMonitor)
@@ -110,15 +117,17 @@ gpu-xpbd-cloth/
 │       │   ├── realtime.py          # 迟滞防抖自适应帧率控制器与 3D 射线软钉抓拽会话
 │       │   └── session.py           # Bake 与 Live Drape 共享的统一多件套/骨骼模拟会话 (SimulationSession)
 │       └── bin/
-│           ├── gpu_xpbd.dll         # Windows 布料原生动态库（CUDA + Vulkan）
+│           ├── gpu_xpbd.dll         # Windows 布料/毛发原生动态库（CUDA + Vulkan）
 │           ├── gpu_xpbd_fluid.dll   # Windows CUDA 液体原生动态库（Fluid ABI v3）
-│           └── libgpu_xpbd.dylib    # macOS arm64 原生动态库（Metal + Vulkan）
+│           ├── libgpu_xpbd.dylib    # macOS arm64 布料/毛发原生动态库（Metal + Vulkan）
+│           └── libgpu_xpbd_fluid.dylib # macOS arm64 原生 Metal 液体动态库（Fluid ABI v3）
 └── tests/
     ├── test_blender53_e2e.py                       # 19 阶段 Blender 5.3 主端到端测试
     ├── test_cloth_coarse_and_penetration_e2e.py    # 3 阶段初始深穿插/口袋内衬、粗网格自碰撞与跨尺度哈希测试
     ├── test_collider_component_partition_e2e.py    # 闭合碰撞组件分区与多宿主毛发内衬掩码端到端测试
     ├── test_hair_e2e.py                            # 毛发 Curves 导发蒙皮、Groom 引导阶段/外部导发、Schema 10 与防抖端到端测试
-    └── test_cuda_liquid_e2e.py                     # 10 阶段 CUDA Liquid v3 全链路端到端测试
+    ├── test_cuda_liquid_e2e.py                     # 10 阶段 CUDA / Metal Liquid v3 全链路端到端测试
+    └── test_metal_extreme_stress.py                # Apple Silicon Metal 布料/毛发/液体极限规模压力与 A/B 验证测试
 ```
 
 ---
@@ -154,16 +163,16 @@ blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth
 - **添加修改器**：在 `添加修改器 > 物理`（或侧边栏快捷栏）直接添加 **`GPU Cloth Dynamics`**（布料）与 **`GPU Collider`**（碰撞体）；若物体已有原版 CPU `Cloth Dynamics` 修改器，可一键切换至 GPU。
 - **节点编辑器内连线**：在几何节点编辑器按 `Shift + A > 模拟 (Simulation)` 插入 **`GPU Cloth Dynamics`**、**`GPU Collider`** 或 **`GPU Pin Positions`**，支持上游程序化生成网格、用 Field 场连线驱动 `Pin Group` / `Stretchiness` / `Bendiness` / `Friction` / `Collision Radius`，向后游节点输出解算后 `Geometry` 与 `Residual Error`（拉伸比场），并支持按**空格键直接播放时间轴实时 GPU 解算**或一键烘焙 `.pc2` 缓存。
 
-#### CUDA 液体（v3 深化预览）
+#### CUDA / Metal 液体（v3 深化预览）
 
-液体用独立 CUDA Driver 模块（`gpu_xpbd_fluid.dll`，ABI v3）在 GPU 上解算：包含空间哈希网格邻域搜索、Poly6 密度 + Spiky 梯度单边 XPBD 约束、近距防聚团排斥、涡量约束（Vorticity Confinement）、XSPH 速度平滑、**任意三角网格静态障碍物 BVH 碰撞**、**6-DOF 多刚体浮力与旋转力矩双向耦合（$6\times 6$ Schur 补精确求解）**，以及**连续发射源（Inflow）与排液口（Outflow）无锁槽位回收**。不调用 Blender 的 CPU 流体求解器，也不改变现有布料 ABI 或后端选项。
+液体通过独立原生 GPU 模块（Windows/Linux: `gpu_xpbd_fluid.dll`/`.so` CUDA Driver；macOS Apple Silicon: `libgpu_xpbd_fluid.dylib` 原生 MSL 3.0，共享 ABI v3）在 GPU 上解算：包含空间哈希网格/计数排序连续邻域搜索、Poly6 密度 + Spiky 梯度单边 XPBD 约束、近距防聚团排斥、涡量约束（Vorticity Confinement）、XSPH 速度平滑、**任意三角网格静态障碍物 BVH 碰撞**、**6-DOF 多刚体浮力与旋转力矩双向耦合（$6\times 6$ Schur 补精确求解）**，以及**连续发射源（Inflow）与排液口（Outflow）无锁槽位回收**。不调用 Blender 的 CPU 流体求解器，也不改变现有布料 ABI 或后端选项。
 
-1. 保存 `.blend`，在目标起始帧准备液体源（闭合无自交网格）或连续发射源（网格喷口）。打开 `N > GPU 布料 > CUDA 液体`，点击「液体域」旁的立方体按钮创建无旋转盒形容器。
+1. 保存 `.blend`，在目标起始帧准备液体源（闭合无自交网格）或连续发射源（网格喷口）。打开 `N > GPU 布料 > CUDA / Metal 液体`，点击「液体域」旁的立方体按钮创建无旋转盒形容器。
 2. **连续发射与排液**：点击「发射源」或「排液口」旁的快捷按钮（或指定自定义网格/空物体）。发射源支持按物体朝向定向喷射与结束帧控制，排液口自动回收粒子槽位供发射源循环复用，预览版单次上限最高 **300,000** 粒子。
-3. **静态障碍物与 6-DOF 多浮体**：可指定任意静态三角网格（滑道、台阶、漏斗等，自动区分闭合实体与双面薄壳）作为障碍物；「6-DOF 浮体」与「多浮体集合」支持最多 **16** 个球形空物体或任意闭合流形网格（小船、木板、浮标等），在 CUDA 上自动积分精确四面体体积、质心、$3\times 3$ 转动惯量与局部 3D SDF，输出位置与四元数旋转关键帧并保留原网格材质与 UV。
-4. 点击「烘焙 CUDA 液体」（`Esc` 可随时取消并自动清理临时文件）。烘焙生成独立缓存物体与 `.pc2` 缓存，可通过 `XPBD Liquid Display` 修改器切换粒子点云与 OpenVDB 平滑液面网格（含 `Surface Smooth` 平滑迭代控制）。
+3. **静态障碍物与 6-DOF 多浮体**：可指定任意静态三角网格（滑道、台阶、漏斗等，自动区分闭合实体与双面薄壳）作为障碍物；「6-DOF 浮体」与「多浮体集合」支持最多 **16** 个球形空物体或任意闭合流形网格（小船、木板、浮标等），自动积分精确四面体体积、质心、$3\times 3$ 转动惯量与局部 3D SDF，输出位置与四元数旋转关键帧并保留原网格材质与 UV。
+4. 点击「烘焙 CUDA / Metal 液体」（`Esc` 可随时取消并自动清理临时文件）。烘焙生成独立缓存物体与 `.pc2` 缓存，可通过 `XPBD Liquid Display` 修改器切换粒子点云与 OpenVDB 平滑液面网格（含 `Surface Smooth` 平滑迭代控制）。
 
-要求 NVIDIA CUDA Compute Capability 7.5+（RTX 20 / 30 / 40 / 50 系列）。只重建液体模块与运行 9 阶段自动化测试（不改布料二进制）：
+Windows/Linux 要求 NVIDIA CUDA Compute Capability 7.5+（RTX 20 / 30 / 40 / 50 系列）；macOS 要求 Apple Silicon（M1–M5+，原生 Metal 3.0+）。只重建液体模块与运行自动化测试（不改布料二进制）：
 
 ```powershell
 python build.py --fluid-only
