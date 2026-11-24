@@ -20,3 +20,7 @@ __pycache__/
 *.blend2
 *.pc2
 blendcache_*/
+.cache/tools/slang/
+native/generated/*
+!native/generated/.gitkeep
+build/world/

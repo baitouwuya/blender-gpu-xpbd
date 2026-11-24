@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Unified XPBD Multi-Physics Engine (v1.0) — Dynamic 2x-Growable GPU State Pools
+//
+// Eliminates all v0.2.6 hard limits (300k particles, 16 rigid bodies, 16 outflows):
+//   - ParticlePool   : Unified SoA GPU buffers with on-demand fluid/pin allocations
+//   - RigidBodyPool  : Unbounded 6-DOF rigid bodies + separate SDF/hull pools + 6x6 Schur accumulators
+//   - ConstraintBank : Graph-colored constraints with writable rest_state & ACTIVE|BROKEN mask
+#pragma once
+
+#include "../include/xpbd_world_capi.h"
+#include "../rhi/rhi.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace xpbd::core {
+
+struct alignas(16) Float4 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 0.0f;
+};
+static_assert(sizeof(Float4) == 16);
+
+struct alignas(16) Uint4 {
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t z = 0;
+    uint32_t w = 0;
+};
+static_assert(sizeof(Uint4) == 16);
+
+// Unified 6-DOF Rigid Body GPU State (cleanly decoupled from SDF/hull pools)
+struct alignas(16) RigidBodyGpuState {
+    Float4 com_inv_mass{};         // xyz = COM, w = inv_mass
+    Float4 rot_xyzw{0, 0, 0, 1};   // unit quaternion xyzw
+    Float4 vel_flags{};            // xyz = linear vel, w = bitcast flags
+    Float4 omega_shape{};          // xyz = angular vel, w = bitcast shape kind
+    Float4 pred_com_sdf_off{};     // xyz = predicted COM, w = bitcast sdf_pool offset
+    Float4 pred_rot_xyzw{0, 0, 0, 1};
+    float inertia_body[9] = {};
+    float inv_inertia_body[9] = {};
+    uint32_t entity_id = 0;
+    uint32_t sdf_count = 0;
+    uint32_t hull_offset = 0;
+    uint32_t hull_count = 0;
+    uint32_t reserved[2] = {};
+};
+static_assert(sizeof(RigidBodyGpuState) % 16 == 0);
+
+// Constraint flags (Phase 3+ tearing / plasticity ready without graph recoloring)
+enum ConstraintFlags : uint32_t {
+    XPBD_CONSTRAINT_ACTIVE = 1u << 0,
+    XPBD_CONSTRAINT_TENSION_ONLY = 1u << 1,
+    XPBD_CONSTRAINT_BROKEN = 1u << 2,
+    XPBD_CONSTRAINT_PLASTIC = 1u << 3,
+};
+
+inline uint32_t next_grown_capacity(uint32_t current, uint32_t required, uint32_t floor_cap) {
+    if (required <= current) return current;
+    uint64_t cap = std::max<uint64_t>(current, floor_cap);
+    if (cap == 0) cap = floor_cap;
+    while (cap < required) {
+        cap *= 2ULL;
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(cap, 0x7FFFFFFFULL));
+}
+
+inline bool grow_gpu_buffer(
+    rhi::RhiDevice& dev,
+    rhi::RhiBuffer& buf,
+    size_t old_valid_bytes,
+    size_t new_byte_size,
+    const char* label,
+    std::string& err
+) {
+    rhi::RhiBuffer fresh = dev.create_buffer(new_byte_size, rhi::RHI_BUFFER_DEFAULT, label, err);
+    if (!fresh.valid()) return false;
+    if (buf.valid() && old_valid_bytes > 0) {
+        const size_t copy_bytes = std::min(old_valid_bytes, new_byte_size);
+        if (!dev.copy_buffer_sync(buf, 0, fresh, 0, copy_bytes, err)) {
+            dev.destroy_buffer(fresh);
+            return false;
+        }
+    }
+    dev.destroy_buffer(buf);
+    buf = fresh;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Unified Dynamic ParticlePool (SoA on GPU, 2x growth, on-demand optional arrays)
+// ---------------------------------------------------------------------------
+class ParticlePool {
+public:
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+    bool has_fluid_storage = false;
+    bool has_pin_storage = false;
+
+    // Core SoA buffers (always allocated when capacity > 0)
+    rhi::RhiBuffer pos{};
+    rhi::RhiBuffer prev_pos{};
+    rhi::RhiBuffer pred_pos{};
+    rhi::RhiBuffer vel{};
+    rhi::RhiBuffer ext_force{};
+    rhi::RhiBuffer meta{};
+
+    // On-demand optional SoA buffers (RFC memory-on-demand principle)
+    rhi::RhiBuffer lambda_density{}; // Fluid / Granular only
+    rhi::RhiBuffer free_slots{};     // Fluid inflow/outflow slot reuse
+    rhi::RhiBuffer free_top{};       // atomic_int top-of-stack counter
+    rhi::RhiBuffer pin_target{};     // Cloth / Hair / SoftBody pins only
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(pos);
+        dev->destroy_buffer(prev_pos);
+        dev->destroy_buffer(pred_pos);
+        dev->destroy_buffer(vel);
+        dev->destroy_buffer(ext_force);
+        dev->destroy_buffer(meta);
+        dev->destroy_buffer(lambda_density);
+        dev->destroy_buffer(free_slots);
+        dev->destroy_buffer(free_top);
+        dev->destroy_buffer(pin_target);
+        count = 0;
+        capacity = 0;
+        has_fluid_storage = false;
+        has_pin_storage = false;
+    }
+
+    bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= capacity) return true;
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot grow ParticlePool while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
+        const size_t valid_f4 = static_cast<size_t>(count) * sizeof(Float4);
+        const size_t valid_u4 = static_cast<size_t>(count) * sizeof(Uint4);
+        const size_t new_f4 = static_cast<size_t>(new_cap) * sizeof(Float4);
+        const size_t new_u4 = static_cast<size_t>(new_cap) * sizeof(Uint4);
+
+        if (!grow_gpu_buffer(dev, pos, valid_f4, new_f4, "ParticlePool.pos", err) ||
+            !grow_gpu_buffer(dev, prev_pos, valid_f4, new_f4, "ParticlePool.prev_pos", err) ||
+            !grow_gpu_buffer(dev, pred_pos, valid_f4, new_f4, "ParticlePool.pred_pos", err) ||
+            !grow_gpu_buffer(dev, vel, valid_f4, new_f4, "ParticlePool.vel", err) ||
+            !grow_gpu_buffer(dev, ext_force, valid_f4, new_f4, "ParticlePool.ext_force", err) ||
+            !grow_gpu_buffer(dev, meta, valid_u4, new_u4, "ParticlePool.meta", err)) {
+            return false;
+        }
+        if (has_fluid_storage) {
+            const size_t valid_f1 = static_cast<size_t>(count) * sizeof(float);
+            const size_t new_f1 = static_cast<size_t>(new_cap) * sizeof(float);
+            if (!grow_gpu_buffer(dev, lambda_density, valid_f1, new_f1, "ParticlePool.lambda_density", err) ||
+                !grow_gpu_buffer(dev, free_slots, valid_f1, new_f1, "ParticlePool.free_slots", err)) {
+                return false;
+            }
+        }
+        if (has_pin_storage) {
+            if (!grow_gpu_buffer(dev, pin_target, valid_f4, new_f4, "ParticlePool.pin_target", err)) {
+                return false;
+            }
+        }
+        capacity = new_cap;
+        return true;
+    }
+
+    bool enable_fluid_storage(rhi::RhiDevice& dev, std::string& err) {
+        if (has_fluid_storage) return true;
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot allocate fluid storage while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t cap = std::max(capacity, 256u);
+        if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
+        const size_t bytes_f1 = static_cast<size_t>(capacity) * sizeof(float);
+        if (!grow_gpu_buffer(dev, lambda_density, 0, bytes_f1, "ParticlePool.lambda_density", err) ||
+            !grow_gpu_buffer(dev, free_slots, 0, bytes_f1, "ParticlePool.free_slots", err) ||
+            !grow_gpu_buffer(dev, free_top, 0, sizeof(int32_t), "ParticlePool.free_top", err)) {
+            return false;
+        }
+        has_fluid_storage = true;
+        return true;
+    }
+
+    bool enable_pin_storage(rhi::RhiDevice& dev, std::string& err) {
+        if (has_pin_storage) return true;
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot allocate pin storage while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t cap = std::max(capacity, 256u);
+        if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
+        const size_t bytes_f4 = static_cast<size_t>(capacity) * sizeof(Float4);
+        if (!grow_gpu_buffer(dev, pin_target, 0, bytes_f4, "ParticlePool.pin_target", err)) {
+            return false;
+        }
+        has_pin_storage = true;
+        return true;
+    }
+
+    rhi::RhiBuffer buffer_for_semantic(XpbdBufferSemantic sem, uint32_t& out_stride) const {
+        switch (sem) {
+            case XPBD_BUFFER_POS: out_stride = sizeof(Float4); return pos;
+            case XPBD_BUFFER_PREV_POS: out_stride = sizeof(Float4); return prev_pos;
+            case XPBD_BUFFER_PRED_POS: out_stride = sizeof(Float4); return pred_pos;
+            case XPBD_BUFFER_VEL: out_stride = sizeof(Float4); return vel;
+            case XPBD_BUFFER_EXT_FORCE: out_stride = sizeof(Float4); return ext_force;
+            case XPBD_BUFFER_META: out_stride = sizeof(Uint4); return meta;
+            case XPBD_BUFFER_LAMBDA_DENSITY: out_stride = sizeof(float); return lambda_density;
+            case XPBD_BUFFER_PIN_TARGET: out_stride = sizeof(Float4); return pin_target;
+            default: out_stride = 0; return {};
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Unbounded Dynamic RigidBodyPool (6-DOF state + separate SDF/hull + 6x6 Schur)
+// ---------------------------------------------------------------------------
+class RigidBodyPool {
+public:
+    static constexpr uint32_t SCHUR_A_STRIDE = 21u; // Symmetric 6x6 upper triangle
+    static constexpr uint32_t SCHUR_G_STRIDE = 6u;  // 6-DOF RHS
+
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+    uint32_t sdf_count = 0;
+    uint32_t sdf_capacity = 0;
+    uint32_t hull_count = 0;
+    uint32_t hull_capacity = 0;
+
+    rhi::RhiBuffer states{};        // RigidBodyGpuState[capacity]
+    rhi::RhiBuffer schur_A{};       // uint32/float[capacity * 21]
+    rhi::RhiBuffer schur_g{};       // uint32/float[capacity * 6]
+    rhi::RhiBuffer drag_impulse{};  // uint32/float[capacity * 6]
+    rhi::RhiBuffer sdf_pool{};      // float[sdf_capacity] (decoupled 3D SDF data)
+    rhi::RhiBuffer hull_vertices{}; // Float4[hull_capacity] (decoupled convex hull pool)
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(states);
+        dev->destroy_buffer(schur_A);
+        dev->destroy_buffer(schur_g);
+        dev->destroy_buffer(drag_impulse);
+        dev->destroy_buffer(sdf_pool);
+        dev->destroy_buffer(hull_vertices);
+        count = capacity = 0;
+        sdf_count = sdf_capacity = 0;
+        hull_count = hull_capacity = 0;
+    }
+
+    bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= capacity) return true;
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot grow RigidBodyPool while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t new_cap = next_grown_capacity(capacity, required, 16u);
+        if (!grow_gpu_buffer(dev, states,
+                             static_cast<size_t>(count) * sizeof(RigidBodyGpuState),
+                             static_cast<size_t>(new_cap) * sizeof(RigidBodyGpuState),
+                             "RigidBodyPool.states", err) ||
+            !grow_gpu_buffer(dev, schur_A,
+                             static_cast<size_t>(count) * SCHUR_A_STRIDE * sizeof(uint32_t),
+                             static_cast<size_t>(new_cap) * SCHUR_A_STRIDE * sizeof(uint32_t),
+                             "RigidBodyPool.schur_A", err) ||
+            !grow_gpu_buffer(dev, schur_g,
+                             static_cast<size_t>(count) * SCHUR_G_STRIDE * sizeof(uint32_t),
+                             static_cast<size_t>(new_cap) * SCHUR_G_STRIDE * sizeof(uint32_t),
+                             "RigidBodyPool.schur_g", err) ||
+            !grow_gpu_buffer(dev, drag_impulse,
+                             static_cast<size_t>(count) * SCHUR_G_STRIDE * sizeof(uint32_t),
+                             static_cast<size_t>(new_cap) * SCHUR_G_STRIDE * sizeof(uint32_t),
+                             "RigidBodyPool.drag_impulse", err)) {
+            return false;
+        }
+        capacity = new_cap;
+        return true;
+    }
+
+    bool ensure_sdf_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= sdf_capacity) return true;
+        const uint32_t new_cap = next_grown_capacity(sdf_capacity, required, 1024u);
+        if (!grow_gpu_buffer(dev, sdf_pool,
+                             static_cast<size_t>(sdf_count) * sizeof(float),
+                             static_cast<size_t>(new_cap) * sizeof(float),
+                             "RigidBodyPool.sdf_pool", err)) {
+            return false;
+        }
+        sdf_capacity = new_cap;
+        return true;
+    }
+
+    bool ensure_hull_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= hull_capacity) return true;
+        const uint32_t new_cap = next_grown_capacity(hull_capacity, required, 256u);
+        if (!grow_gpu_buffer(dev, hull_vertices,
+                             static_cast<size_t>(hull_count) * sizeof(Float4),
+                             static_cast<size_t>(new_cap) * sizeof(Float4),
+                             "RigidBodyPool.hull_vertices", err)) {
+            return false;
+        }
+        hull_capacity = new_cap;
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// ConstraintBank (Graph-colored + Writable rest_state + ACTIVE|BROKEN mask)
+// ---------------------------------------------------------------------------
+class ConstraintBank {
+public:
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+
+    rhi::RhiBuffer indices{};                 // Uint4[capacity] (up to 4 particle/body indices)
+    rhi::RhiBuffer rest_state{};              // Float4[capacity] (writable rest len/angle/vol for plasticity)
+    rhi::RhiBuffer compliance_damping_limit{};// Float4[capacity] (compliance, damping, yield_limit, break_limit)
+    rhi::RhiBuffer flags{};                   // uint32_t[capacity] (ACTIVE | TENSION_ONLY | BROKEN | PLASTIC)
+    rhi::RhiBuffer lambdas{};                 // float[capacity]
+    std::vector<uint32_t> color_offsets;      // Welsh-Powell graph color segment boundaries
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(indices);
+        dev->destroy_buffer(rest_state);
+        dev->destroy_buffer(compliance_damping_limit);
+        dev->destroy_buffer(flags);
+        dev->destroy_buffer(lambdas);
+        color_offsets.clear();
+        count = 0;
+        capacity = 0;
+    }
+
+    bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= capacity) return true;
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot grow ConstraintBank while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
+        if (!grow_gpu_buffer(dev, indices,
+                             static_cast<size_t>(count) * sizeof(Uint4),
+                             static_cast<size_t>(new_cap) * sizeof(Uint4),
+                             "ConstraintBank.indices", err) ||
+            !grow_gpu_buffer(dev, rest_state,
+                             static_cast<size_t>(count) * sizeof(Float4),
+                             static_cast<size_t>(new_cap) * sizeof(Float4),
+                             "ConstraintBank.rest_state", err) ||
+            !grow_gpu_buffer(dev, compliance_damping_limit,
+                             static_cast<size_t>(count) * sizeof(Float4),
+                             static_cast<size_t>(new_cap) * sizeof(Float4),
+                             "ConstraintBank.compliance_damping_limit", err) ||
+            !grow_gpu_buffer(dev, flags,
+                             static_cast<size_t>(count) * sizeof(uint32_t),
+                             static_cast<size_t>(new_cap) * sizeof(uint32_t),
+                             "ConstraintBank.flags", err) ||
+            !grow_gpu_buffer(dev, lambdas,
+                             static_cast<size_t>(count) * sizeof(float),
+                             static_cast<size_t>(new_cap) * sizeof(float),
+                             "ConstraintBank.lambdas", err)) {
+            return false;
+        }
+        capacity = new_cap;
+        return true;
+    }
+};
+
+} // namespace xpbd::core

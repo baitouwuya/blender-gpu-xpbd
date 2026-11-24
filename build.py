@@ -33,6 +33,9 @@ ADDON_DIR = ROOT / "addon" / "gpu_xpbd_cloth"
 BIN_DIR = ADDON_DIR / "bin"
 BUILD_TMP = ROOT / "build"
 MACOS_FLUID_LIBRARY = "libgpu_xpbd_fluid.dylib"
+MACOS_WORLD_LIBRARY = "libgpu_xpbd_world.dylib"
+WINDOWS_WORLD_LIBRARY = "gpu_xpbd_world.dll"
+LINUX_WORLD_LIBRARY = "libgpu_xpbd_world.so"
 
 VULKAN_SHADER_KERNELS: list[tuple[str, str]] = [
     ("gather_pins", "KERNEL_GATHER_PINS"),
@@ -656,6 +659,150 @@ def verify_metal_fluid_library(lib_path: Path) -> None:
     print("      Verified Liquid ABI v3 and Metal compute pipelines")
 
 
+def compile_world_shaders(offline: bool = False) -> None:
+    """Compile single-source Slang world shaders into native/generated/world_shaders_*.h."""
+    script = ROOT / "tools" / "compile_shaders.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Missing Slang shader compiler script: {script}")
+    cmd = [sys.executable, str(script)]
+    if offline:
+        cmd.append("--offline")
+    subprocess.run(cmd, cwd=str(ROOT), check=True)
+
+
+def verify_world_library(lib_path: Path) -> None:
+    """Verify Unified XPBD World C ABI v1.0 library exports and ABI version."""
+    lib = ctypes.CDLL(str(lib_path))
+    required_exports = (
+        "xpbd_world_abi_version",
+        "xpbd_world_last_error",
+        "xpbd_world_create",
+        "xpbd_world_destroy",
+        "xpbd_world_get_info",
+        "xpbd_add_cloth",
+        "xpbd_add_hair",
+        "xpbd_add_fluid_domain",
+        "xpbd_add_rigid_body",
+        "xpbd_add_collider",
+        "xpbd_remove_entity",
+        "xpbd_update_collider_mesh",
+        "xpbd_update_pins",
+        "xpbd_set_force_fields",
+        "xpbd_set_coupling_matrix",
+        "xpbd_world_step",
+        "xpbd_map_entity_buffer",
+        "xpbd_unmap_entity_buffer",
+    )
+    for name in required_exports:
+        getattr(lib, name)
+    lib.xpbd_world_abi_version.argtypes = []
+    lib.xpbd_world_abi_version.restype = ctypes.c_uint32
+    actual_abi = int(lib.xpbd_world_abi_version())
+    if actual_abi != 10000:
+        raise RuntimeError(f"{lib_path}: xpbd_world_abi_version returned {actual_abi}, expected 10000")
+    print(f"      Verified Unified World ABI v{actual_abi} ({len(required_exports)} C ABI exports)")
+
+
+def build_world_library(offline_slang: bool = False) -> Path:
+    """Compile Slang shaders and build the Unified XPBD Multi-Physics World library."""
+    print("[World 1/2] Compiling Unified XPBD Slang shaders (MSL + SPIR-V + CUDA) ...")
+    compile_world_shaders(offline=offline_slang)
+
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    world_build = BUILD_TMP / "world"
+    world_build.mkdir(parents=True, exist_ok=True)
+
+    rhi_vulkan = NATIVE_DIR / "rhi" / "rhi_vulkan.cpp"
+    rhi_cuda = NATIVE_DIR / "rhi" / "rhi_cuda.cpp"
+    rhi_metal = NATIVE_DIR / "rhi" / "rhi_metal.mm"
+    world_cpp = NATIVE_DIR / "core" / "world.cpp"
+
+    if sys.platform == "darwin":
+        out_lib = BIN_DIR / MACOS_WORLD_LIBRARY
+        print("[World 2/2] Compiling libgpu_xpbd_world.dylib (Metal + Vulkan + CUDA RHI) via Apple Clang ...")
+        common_flags = [
+            "-std=c++20", "-O3", "-DNDEBUG", "-mmacosx-version-min=13.0",
+            "-fvisibility=hidden", f"-I{NATIVE_DIR}", f"-I{NATIVE_DIR / 'include'}",
+        ]
+        objs: list[Path] = []
+        compile_units = [
+            (rhi_metal, world_build / "rhi_metal.o", ["-x", "objective-c++", "-fobjc-arc"]),
+            (rhi_vulkan, world_build / "rhi_vulkan.o", ["-x", "c++"]),
+            (rhi_cuda, world_build / "rhi_cuda.o", ["-x", "c++"]),
+            (world_cpp, world_build / "world.o", ["-x", "c++"]),
+        ]
+        for src, obj, extra in compile_units:
+            proc = subprocess.run(
+                ["clang++", *extra, *common_flags, "-c", str(src), "-o", str(obj)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Apple Clang failed compiling {src.name}:\n{proc.stderr}")
+            if proc.stderr.strip():
+                print(proc.stderr.strip(), file=sys.stderr)
+            objs.append(obj)
+
+        proc = subprocess.run(
+            [
+                "clang++", "-dynamiclib", "-mmacosx-version-min=13.0",
+                "-install_name", f"@rpath/{MACOS_WORLD_LIBRARY}",
+                "-Wl,-rpath,@loader_path", "-Wl,-dead_strip",
+                *[str(o) for o in objs],
+                "-framework", "Metal", "-framework", "Foundation",
+                "-o", str(out_lib),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Apple Clang failed linking {out_lib.name}:\n{proc.stderr}")
+        mvk_src = locate_moltenvk_dylib()
+        if mvk_src is not None:
+            mvk_dst = BIN_DIR / "libMoltenVK.dylib"
+            if not mvk_dst.is_file() or mvk_dst.stat().st_size != mvk_src.stat().st_size:
+                shutil.copy2(mvk_src, mvk_dst)
+    elif sys.platform == "win32":
+        vcvars = locate_vcvars64()
+        out_lib = BIN_DIR / WINDOWS_WORLD_LIBRARY
+        print("[World 2/2] Compiling gpu_xpbd_world.dll (CUDA + Vulkan RHI) via MSVC ...")
+        bat_file = world_build / "compile_world_msvc.bat"
+        bat_file.write_text(
+            "@echo off\r\n"
+            f'call "{vcvars}" >nul\r\n'
+            "if errorlevel 1 exit /b 1\r\n"
+            f'cl.exe /nologo /O2 /Oi /Ot /DNDEBUG /DXPBD_WORLD_BUILD_DLL /std:c++20 /EHsc /MD /LD '
+            f'/I"{NATIVE_DIR}" /I"{NATIVE_DIR / "include"}" '
+            f'"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" '
+            f'/Fo"{world_build}\\\\" '
+            f'/link /IMPLIB:"{world_build}\\gpu_xpbd_world.lib" /OUT:"{out_lib}"\r\n',
+            encoding="utf-8",
+        )
+        proc = subprocess.run([str(bat_file)], capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"MSVC world build failed:\n{proc.stdout}\n{proc.stderr}")
+    else:
+        out_lib = BIN_DIR / LINUX_WORLD_LIBRARY
+        cxx = shutil.which("clang++") or shutil.which("g++") or "c++"
+        print(f"[World 2/2] Compiling {LINUX_WORLD_LIBRARY} (CUDA + Vulkan RHI) via {cxx} ...")
+        proc = subprocess.run(
+            [
+                cxx, "-std=c++20", "-O3", "-DNDEBUG", "-shared", "-fPIC", "-pthread",
+                "-fvisibility=hidden", f"-I{NATIVE_DIR}", f"-I{NATIVE_DIR / 'include'}",
+                "-x", "c++", str(rhi_metal), str(rhi_vulkan), str(rhi_cuda), str(world_cpp),
+                "-ldl", "-o", str(out_lib),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Linux world build failed:\n{proc.stderr}")
+
+    print(f"      Built Unified World library: {out_lib} ({out_lib.stat().st_size:,} bytes)")
+    verify_world_library(out_lib)
+    return out_lib
+
+
 def audit_sibling_binaries_static(exclude: Path | None = None) -> None:
     """Audits non-host binaries in `bin/` (e.g. `libgpu_xpbd.dylib` when on Windows) for stale ABI symbols."""
     if not BIN_DIR.is_dir():
@@ -809,12 +956,22 @@ if __name__ == "__main__":
         )
         sys.exit(0)
 
+    if "--compile-world-shaders-only" in sys.argv:
+        compile_world_shaders(offline="--offline" in sys.argv)
+        sys.exit(0)
+
+    if "--world-only" in sys.argv:
+        build_world_library(offline_slang="--offline" in sys.argv)
+        sys.exit(0)
+
     if "--fluid-only" in sys.argv:
         build_fluid_library()
     else:
         build_host_library()
         if sys.platform == "darwin" or locate_nvrtc_dll() is not None:
             build_fluid_library()
+        if (ROOT / "tools" / "compile_shaders.py").is_file():
+            build_world_library(offline_slang="--offline" in sys.argv)
     if "--package" in sys.argv:
         manifest = _parse_manifest((ADDON_DIR / "blender_manifest.toml").read_text(encoding="utf-8"))
         ver = manifest["version"]
