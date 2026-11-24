@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../core/pools.h"
+#include "../core/shared_bvh.h"
 #include "../include/xpbd_world_capi.h"
 #include "../rhi/rhi.h"
 
@@ -22,16 +23,19 @@ struct XpbdModuleContext {
     core::ParticlePool* particles = nullptr;
     core::RigidBodyPool* rigids = nullptr;
     core::ConstraintBank* constraints = nullptr;
+    core::DynamicSAHBVH* shared_bvh = nullptr;
     rhi::RhiBuffer smoke_accumulator{};
 
     const XpbdStepParams* step_params = nullptr;
     const XpbdCouplingConfig* coupling = nullptr;
     const std::vector<XpbdForceField>* force_fields = nullptr;
+    bool phase1_cloth_hair_active = false;
 
     float gravity[3] = {0.0f, 0.0f, -9.81f};
     float substep_dt = 1.0f / 240.0f;
     uint32_t substep_index = 0;
     uint32_t substep_count = 1;
+    uint32_t self_collision_interval = 1;
     uint32_t frame_index = 0;
 };
 
@@ -46,6 +50,7 @@ public:
     virtual bool on_broadphase(XpbdModuleContext& /*ctx*/, std::string& /*err*/) { return true; }
     virtual bool on_solve_iter(XpbdModuleContext& /*ctx*/, uint32_t /*iter*/, std::string& /*err*/) { return true; }
     virtual bool on_post_vel(XpbdModuleContext& /*ctx*/, std::string& /*err*/) { return true; }
+    virtual bool on_frame_finish(XpbdModuleContext& /*ctx*/, std::string& /*err*/) { return true; }
 };
 
 } // namespace xpbd::modules

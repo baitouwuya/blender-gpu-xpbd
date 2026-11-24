@@ -66,6 +66,8 @@ typedef enum XpbdBufferSemantic {
     XPBD_BUFFER_LAMBDA_DENSITY = 7,
     XPBD_BUFFER_PIN_TARGET = 8,
     XPBD_BUFFER_RIGID_STATE = 9,
+    XPBD_BUFFER_RENDER_POS = 10,
+    XPBD_BUFFER_RESIDUAL_ERROR = 11,
 } XpbdBufferSemantic;
 
 typedef enum XpbdForceFieldType {
@@ -93,6 +95,38 @@ enum {
     XPBD_PHASE_GRANULAR = 1u << 4,
     XPBD_PARTICLE_ACTIVE = 1u << 8,
     XPBD_PARTICLE_PINNED = 1u << 9,
+};
+
+// Force-field flags carry the entity phase mask without changing the v1.0
+// descriptor size. Zero means all particle phases.
+enum {
+    XPBD_FORCE_MASK_CLOTH = XPBD_PHASE_CLOTH,
+    XPBD_FORCE_MASK_HAIR = XPBD_PHASE_HAIR,
+    XPBD_FORCE_MASK_FLUID = XPBD_PHASE_FLUID,
+    XPBD_FORCE_MASK_RIGID = 1u << 5,
+    XPBD_FORCE_MASK_ALL = 0xFFFFFFFFu,
+};
+
+enum {
+    XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION = 1u << 0,
+    XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION = 1u << 1,
+    XPBD_CLOTH_FLAG_ENABLE_GROUND = 1u << 2,
+    XPBD_CLOTH_FLAG_ENABLE_PRESSURE = 1u << 3,
+    XPBD_CLOTH_FLAG_ENABLE_TETHER = 1u << 4,
+    XPBD_CLOTH_FLAG_HARD_PINS = 1u << 5,
+};
+
+enum {
+    XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION = 1u << 0,
+    XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION = 1u << 1,
+    XPBD_HAIR_FLAG_ENABLE_GROUND = 1u << 2,
+    XPBD_HAIR_FLAG_ENABLE_TETHER = 1u << 3,
+};
+
+enum {
+    XPBD_COLLIDER_FLAG_STATIC = 1u << 0,
+    XPBD_COLLIDER_FLAG_RIGID = 1u << 1,
+    XPBD_COLLIDER_FLAG_THIN_SHELL = 1u << 2,
 };
 
 // Rigid body flags
@@ -128,6 +162,38 @@ typedef struct XpbdClothDesc {
     const float* positions_xyz;
     const float* velocities_xyz;
     const float* inverse_masses;
+
+    // Optional Phase 1A extension. The first 40 bytes remain the Phase 0
+    // descriptor; callers may pass the legacy struct_size and omit everything
+    // below. positions_xyz is the render/rest vertex stream when topology is
+    // supplied, and the topology preprocessor creates the welded sim stream.
+    uint32_t render_vertex_count;
+    uint32_t triangle_count;
+    const uint32_t* triangle_indices;
+    uint32_t sewing_edge_count;
+    const uint32_t* sewing_edge_indices;
+    const float* pin_weights;
+    const float* stretch_weights;
+    const float* bend_weights;
+    const float* friction_weights;
+    const float* thickness_weights;
+    const float* mass_weights;
+    const float* shrink_weights;
+    float weld_tolerance;
+    float stretch_compliance;
+    float bend_compliance;
+    float sew_compliance;
+    float pin_compliance;
+    float constraint_damping;
+    float thickness;
+    float friction;
+    float tether_max_scale;
+    float tether_stiffness;
+    float volume_compliance;
+    float volume_scale;
+    float pressure;
+    float air_drag;
+    float air_lift;
 } XpbdClothDesc;
 
 typedef struct XpbdHairDesc {
@@ -138,6 +204,27 @@ typedef struct XpbdHairDesc {
     const float* positions_xyz;
     const float* velocities_xyz;
     const float* inverse_masses;
+
+    // Optional Phase 1A extension. Hair segments are encoded as (i0, i1, i1)
+    // records for the shared topology preparer; if omitted, points are joined
+    // sequentially in one strand.
+    uint32_t strand_count;
+    const uint32_t* strand_offsets;
+    uint32_t segment_count;
+    const uint32_t* segment_indices;
+    const float* radii;
+    const float* pin_weights;
+    float root_stiffness;
+    float shape_retention;
+    float tip_taper;
+    float self_collision_radius;
+    float friction;
+    float thickness;
+    float constraint_damping;
+    float tether_max_scale;
+    float tether_stiffness;
+    float air_drag;
+    float air_lift;
 } XpbdHairDesc;
 
 typedef struct XpbdFluidDesc {
@@ -170,6 +257,13 @@ typedef struct XpbdColliderDesc {
     const float* vertices_xyz;
     float position[3];
     float radius;
+
+    // Optional Phase 1A extension. Legacy mesh descriptors use a triangle-list
+    // vertex stream when triangle_indices is omitted.
+    uint32_t triangle_count;
+    const uint32_t* triangle_indices;
+    float margin;
+    float friction;
 } XpbdColliderDesc;
 
 typedef struct XpbdForceField {
@@ -199,6 +293,8 @@ typedef struct XpbdStepParams {
     float dt;
     uint32_t substeps;
     uint32_t solver_iterations;
+    // Optional Phase 1A extension. Values below the base size use interval 1.
+    uint32_t self_collision_interval;
 } XpbdStepParams;
 
 typedef struct XpbdStepStats {
@@ -290,15 +386,22 @@ static_assert(std::is_standard_layout_v<XpbdStepStats>);
 static_assert(std::is_standard_layout_v<XpbdMappedView>);
 static_assert(std::is_standard_layout_v<XpbdWorldInfo>);
 
+static_assert(offsetof(XpbdClothDesc, positions_xyz) == 16);
+static_assert(offsetof(XpbdHairDesc, positions_xyz) == 16);
+static_assert(offsetof(XpbdColliderDesc, vertices_xyz) == 16);
+static_assert(sizeof(XpbdClothDesc) % 8 == 0);
+static_assert(sizeof(XpbdHairDesc) % 8 == 0);
+static_assert(sizeof(XpbdColliderDesc) % 8 == 0);
+
 static_assert(sizeof(XpbdWorldDesc) == 48);
-static_assert(sizeof(XpbdClothDesc) == 40);
-static_assert(sizeof(XpbdHairDesc) == 40);
+static_assert(sizeof(XpbdClothDesc) >= 40);
+static_assert(sizeof(XpbdHairDesc) >= 40);
 static_assert(sizeof(XpbdFluidDesc) == 40);
 static_assert(sizeof(XpbdRigidBodyDesc) == 100);
-static_assert(sizeof(XpbdColliderDesc) == 40);
+static_assert(sizeof(XpbdColliderDesc) >= 40);
 static_assert(sizeof(XpbdForceField) == 52);
 static_assert(sizeof(XpbdCouplingConfig) == 24);
-static_assert(sizeof(XpbdStepParams) == 20);
+static_assert(sizeof(XpbdStepParams) == 24);
 static_assert(sizeof(XpbdStepStats) == 56);
 static_assert(sizeof(XpbdMappedView) == 32);
 static_assert(sizeof(XpbdWorldInfo) == 440);

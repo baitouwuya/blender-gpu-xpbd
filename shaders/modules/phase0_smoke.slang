@@ -1,4 +1,5 @@
 // Unified XPBD Multi-Physics Engine (v1.0) — Phase 0 Cross-Backend Smoke Kernels
+#define XPBD_DECLARE_PHASE0_PARAMS 1
 #include "../common/platform.slang"
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<float4> particle_positions;

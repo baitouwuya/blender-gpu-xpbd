@@ -83,6 +83,189 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             push_constant_bytes=32,
         ),
     ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_PREDICT",
+        logical_name="cloth_hair_predict",
+        source="shaders/modules/cloth_hair_predict.slang",
+        entry="cloth_hair_predict",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_CLEAR_FORCE",
+        logical_name="cloth_hair_clear_force",
+        source="shaders/modules/cloth_hair_predict.slang",
+        entry="cloth_hair_clear_force",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_AERODYNAMICS",
+        logical_name="cloth_hair_aerodynamics",
+        source="shaders/modules/cloth_hair_aero.slang",
+        entry="cloth_hair_aerodynamics",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_DISTANCE",
+        logical_name="cloth_hair_solve_distance",
+        source="shaders/modules/cloth_hair_constraints.slang",
+        entry="cloth_hair_solve_distance",
+        metal_override=OverrideSpec(
+            path="shaders/overrides/metal/cloth_hair_distance.metal",
+            entry="cloth_hair_solve_distance_override",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_BEND",
+        logical_name="cloth_hair_solve_bend",
+        source="shaders/modules/cloth_hair_constraints.slang",
+        entry="cloth_hair_solve_bend",
+        metal_override=OverrideSpec(
+            path="shaders/overrides/metal/cloth_hair_bend.metal",
+            entry="cloth_hair_solve_bend_override",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_PINS_LRA",
+        logical_name="cloth_hair_solve_pins_lra",
+        source="shaders/modules/cloth_hair_constraints.slang",
+        entry="cloth_hair_solve_pins_lra",
+        metal_override=OverrideSpec(
+            path="shaders/overrides/metal/cloth_hair_pins.metal",
+            entry="cloth_hair_solve_pins_lra_override",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_COLLISION",
+        logical_name="cloth_hair_solve_collision",
+        source="shaders/modules/cloth_hair_collision.slang",
+        entry="cloth_hair_solve_collision",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_VOLUME",
+        logical_name="cloth_hair_solve_volume",
+        source="shaders/modules/cloth_hair_volume.slang",
+        entry="cloth_hair_solve_volume",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_VOLUME_DENOM",
+        logical_name="cloth_hair_volume_denom",
+        source="shaders/modules/cloth_hair_volume.slang",
+        entry="cloth_hair_volume_denom",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_VOLUME_APPLY",
+        logical_name="cloth_hair_volume_apply",
+        source="shaders/modules/cloth_hair_volume.slang",
+        entry="cloth_hair_volume_apply",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_VOLUME_CLEAR",
+        logical_name="cloth_hair_volume_clear",
+        source="shaders/modules/cloth_hair_volume.slang",
+        entry="cloth_hair_volume_clear",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_COMMIT",
+        logical_name="cloth_hair_commit",
+        source="shaders/modules/cloth_hair_post.slang",
+        entry="cloth_hair_commit",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SCATTER_RESIDUAL",
+        logical_name="cloth_hair_scatter_residual",
+        source="shaders/modules/cloth_hair_post.slang",
+        entry="cloth_hair_scatter_residual",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_RESIDUAL",
+        logical_name="cloth_hair_residual",
+        source="shaders/modules/cloth_hair_post.slang",
+        entry="cloth_hair_residual",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SELF_HASH_CLEAR",
+        logical_name="cloth_hair_self_hash_clear",
+        source="shaders/modules/cloth_hair_self_hash_clear.slang",
+        entry="cloth_hair_self_hash_clear",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SELF_HASH_COUNT",
+        logical_name="cloth_hair_self_hash_count",
+        source="shaders/modules/cloth_hair_self_hash_count.slang",
+        entry="cloth_hair_self_hash_count",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SELF_HASH_SCAN",
+        logical_name="cloth_hair_self_hash_scan_blocks",
+        source="shaders/modules/cloth_hair_self_hash_scan.slang",
+        entry="cloth_hair_self_hash_scan_blocks",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SELF_HASH_SCAN_TOP",
+        logical_name="cloth_hair_self_hash_scan_top",
+        source="shaders/modules/cloth_hair_self_hash_scan.slang",
+        entry="cloth_hair_self_hash_scan_top",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SELF_HASH_SCAN_ADD",
+        logical_name="cloth_hair_self_hash_scan_add",
+        source="shaders/modules/cloth_hair_self_hash_scan.slang",
+        entry="cloth_hair_self_hash_scan_add",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SELF_HASH_SCATTER",
+        logical_name="cloth_hair_self_hash_scatter",
+        source="shaders/modules/cloth_hair_self_hash_scatter.slang",
+        entry="cloth_hair_self_hash_scatter",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_SELF_COLLISION",
+        logical_name="cloth_hair_solve_self_collision",
+        source="shaders/modules/cloth_hair_self_collision.slang",
+        entry="cloth_hair_solve_self_collision",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SHARED_BVH_REFIT_LEVEL",
+        logical_name="shared_bvh_refit_level",
+        source="shaders/modules/shared_acceleration.slang",
+        entry="shared_bvh_refit_level",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COUNTING_SORT_CLEAR",
+        logical_name="counting_sort_clear",
+        source="shaders/modules/counting_sort_grid.slang",
+        entry="counting_sort_clear",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COUNTING_SORT_COUNT",
+        logical_name="counting_sort_count",
+        source="shaders/modules/counting_sort_grid.slang",
+        entry="counting_sort_count",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COUNTING_SORT_SCAN",
+        logical_name="counting_sort_scan",
+        source="shaders/modules/counting_sort_grid.slang",
+        entry="counting_sort_scan",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COUNTING_SORT_SCATTER",
+        logical_name="counting_sort_scatter",
+        source="shaders/modules/counting_sort_grid.slang",
+        entry="counting_sort_scatter",
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_COLLISION_GROUND",
+        logical_name="cloth_hair_solve_collision_ground",
+        source="shaders/modules/cloth_hair_collision_ground.slang",
+        entry="cloth_hair_solve_collision_ground",
+    ),
 )
 
 
@@ -193,7 +376,21 @@ def format_c_u32_array(var_name: str, data: bytes) -> str:
     return "\n".join(lines)
 
 
-def strip_duplicate_metal_preamble(code: str) -> str:
+def uniquify_generated_symbols(code: str, source_id: int) -> str:
+    if source_id == 0:
+        return code
+    # Slang gives internal helper/context symbols local suffixes such as
+    # `KernelContext_0` and `xpbd_eval_force_0` for each translation unit.
+    # The runtime concatenates those units into one Metal/CUDA module, so make
+    # the generated symbols translation-unit-unique before concatenation.
+    return re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*_\d+)\b",
+        rf"xpbd_m{source_id}_\1",
+        code,
+    )
+
+
+def strip_duplicate_metal_preamble(code: str, source_id: int = 0) -> str:
     cleaned: list[str] = []
     for line in code.splitlines():
         stripped = line.strip()
@@ -205,16 +402,17 @@ def strip_duplicate_metal_preamble(code: str) -> str:
         }:
             continue
         cleaned.append(line)
-    return "\n".join(cleaned).strip()
+    return uniquify_generated_symbols("\n".join(cleaned).strip(), source_id)
 
 
-def sanitize_cuda_source(code: str) -> str:
+def sanitize_cuda_source(code: str, source_id: int = 0) -> str:
     # Replace machine-specific absolute slang-cuda-prelude.h path with portable include.
-    return re.sub(
+    sanitized = re.sub(
         r'#include\s+"[^"]*slang-cuda-prelude\.h"',
         '#include "slang-cuda-prelude.h"',
         code,
     )
+    return uniquify_generated_symbols(sanitized, source_id)
 
 
 def kernel_enum_block() -> str:
@@ -363,6 +561,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 "-target", "metal",
                 "-fp-mode", "precise",
                 "-line-directive-mode", "none",
+                "-module-name", f"xpbd_world_msl_{src_idx}",
                 "-DXPBD_TARGET_METAL=1",
                 "-reflection-json", str(out_refl),
                 "-o", str(out_metal),
@@ -373,9 +572,9 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
 
             metal_text = out_metal.read_text(encoding="utf-8").strip()
             if src_idx == 0:
-                msl_sections.append(metal_text)
+                msl_sections.append(uniquify_generated_symbols(metal_text, src_idx))
             else:
-                msl_sections.append(strip_duplicate_metal_preamble(metal_text))
+                msl_sections.append(strip_duplicate_metal_preamble(metal_text, src_idx))
 
             refl = json.loads(out_refl.read_text(encoding="utf-8"))
             pc_size, pc_fields = extract_push_constant_layout(refl)
@@ -458,6 +657,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 "-target", "cuda",
                 "-fp-mode", "precise",
                 "-line-directive-mode", "none",
+                "-module-name", f"xpbd_world_cuda_{src_idx}",
                 "-DXPBD_TARGET_CUDA=1",
                 "-reflection-json", str(out_refl),
                 "-o", str(out_cu),
@@ -466,7 +666,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 args.extend(["-entry", s.entry])
             run_slangc(slangc, args)
 
-            cu_text = sanitize_cuda_source(out_cu.read_text(encoding="utf-8").strip())
+            cu_text = sanitize_cuda_source(out_cu.read_text(encoding="utf-8").strip(), src_idx)
             cuda_sections.append(cu_text)
 
             refl = json.loads(out_refl.read_text(encoding="utf-8"))

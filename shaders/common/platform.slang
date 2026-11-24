@@ -25,7 +25,10 @@ static const int XPBD_FP_SCALE_INT = 1048576;
 static const float XPBD_FP_SCALE = 1048576.0;
 static const float XPBD_INV_FP_SCALE = 1.0 / 1048576.0;
 
-// 32-byte cross-backend push-constant payload (identical layout on C++, Metal, SPIR-V, CUDA).
+// 32-byte Phase 0 push-constant payload (identical layout on C++, Metal,
+// SPIR-V, CUDA). Phase 1A modules declare their own explicit-scalar payloads;
+// keeping this declaration opt-in prevents a source unit from exposing two
+// push-constant blocks to slangc reflection.
 struct Phase0Params {
     uint particle_count;
     float dt;
@@ -37,7 +40,13 @@ struct Phase0Params {
     float accum_scale;
 };
 
+#ifndef XPBD_DECLARE_PHASE0_PARAMS
+#define XPBD_DECLARE_PHASE0_PARAMS 0
+#endif
+
+#if XPBD_DECLARE_PHASE0_PARAMS
 [[vk::push_constant]] ConstantBuffer<Phase0Params> phase0_params;
+#endif
 
 #if XPBD_TARGET_VULKAN
 // Signed 32-bit fixed-point (Q11.20, scale = 2^20 = 1048576) avoids Vulkan float32 atomic extensions
@@ -55,7 +64,7 @@ bool wave_is_leader() {
     return WaveIsFirstLane();
 }
 
-void atomic_add_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index, float value) {
+void xpbd_atomic_add_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index, float value) {
 #if XPBD_TARGET_VULKAN
     int fixed_value = (int)round(value * XPBD_FP_SCALE);
     InterlockedAdd(target[index], fixed_value);
@@ -64,10 +73,18 @@ void atomic_add_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index, f
 #endif
 }
 
-float decode_atomic_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index) {
+float xpbd_atomic_decode_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index) {
 #if XPBD_TARGET_VULKAN
     return (float)target[index] * XPBD_INV_FP_SCALE;
 #else
     return target[index];
 #endif
+}
+
+void atomic_add_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index, float value) {
+    xpbd_atomic_add_float(target, index, value);
+}
+
+float decode_atomic_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index) {
+    return xpbd_atomic_decode_float(target, index);
 }

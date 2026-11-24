@@ -24,6 +24,13 @@ struct alignas(16) Float4 {
     float y = 0.0f;
     float z = 0.0f;
     float w = 0.0f;
+
+    float& operator[](size_t index) {
+        return (&x)[index];
+    }
+    const float& operator[](size_t index) const {
+        return (&x)[index];
+    }
 };
 static_assert(sizeof(Float4) == 16);
 

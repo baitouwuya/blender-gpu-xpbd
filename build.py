@@ -716,6 +716,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
     rhi_cuda = NATIVE_DIR / "rhi" / "rhi_cuda.cpp"
     rhi_metal = NATIVE_DIR / "rhi" / "rhi_metal.mm"
     world_cpp = NATIVE_DIR / "core" / "world.cpp"
+    cloth_hair_cpp = NATIVE_DIR / "modules" / "cloth_hair_module.cpp"
 
     if sys.platform == "darwin":
         out_lib = BIN_DIR / MACOS_WORLD_LIBRARY
@@ -730,6 +731,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             (rhi_vulkan, world_build / "rhi_vulkan.o", ["-x", "c++"]),
             (rhi_cuda, world_build / "rhi_cuda.o", ["-x", "c++"]),
             (world_cpp, world_build / "world.o", ["-x", "c++"]),
+            (cloth_hair_cpp, world_build / "cloth_hair_module.o", ["-x", "c++"]),
         ]
         for src, obj, extra in compile_units:
             proc = subprocess.run(
@@ -773,7 +775,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             "if errorlevel 1 exit /b 1\r\n"
             f'cl.exe /nologo /O2 /Oi /Ot /DNDEBUG /DXPBD_WORLD_BUILD_DLL /std:c++20 /EHsc /MD /LD '
             f'/I"{NATIVE_DIR}" /I"{NATIVE_DIR / "include"}" '
-            f'"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" '
+            f'"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" '
             f'/Fo"{world_build}\\\\" '
             f'/link /IMPLIB:"{world_build}\\gpu_xpbd_world.lib" /OUT:"{out_lib}"\r\n',
             encoding="utf-8",
@@ -789,7 +791,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             [
                 cxx, "-std=c++20", "-O3", "-DNDEBUG", "-shared", "-fPIC", "-pthread",
                 "-fvisibility=hidden", f"-I{NATIVE_DIR}", f"-I{NATIVE_DIR / 'include'}",
-                "-x", "c++", str(rhi_metal), str(rhi_vulkan), str(rhi_cuda), str(world_cpp),
+                "-x", "c++", str(rhi_metal), str(rhi_vulkan), str(rhi_cuda), str(world_cpp), str(cloth_hair_cpp),
                 "-ldl", "-o", str(out_lib),
             ],
             capture_output=True,

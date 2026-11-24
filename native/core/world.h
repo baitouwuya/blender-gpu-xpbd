@@ -6,12 +6,17 @@
 #include "../modules/module_interface.h"
 #include "../rhi/rhi.h"
 #include "pools.h"
+#include "shared_bvh.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace xpbd::modules {
+class ClothHairModule;
+}
 
 namespace xpbd::core {
 
@@ -40,6 +45,10 @@ struct EntityRecord {
     std::vector<float> collider_verts_xyz;
     float collider_position[3] = {};
     float collider_radius = 0.0f;
+    uint32_t collider_flags = XPBD_COLLIDER_FLAG_STATIC;
+    float collider_margin = 0.0f;
+    float collider_friction = 0.0f;
+    std::vector<uint32_t> collider_triangles;
 };
 
 class XpbdWorld {
@@ -80,6 +89,7 @@ private:
         float uniform_w,
         std::string& err
     );
+    bool rebuild_shared_bvh(std::string& err);
 
     std::unique_ptr<rhi::RhiDevice> device_;
     std::unique_ptr<rhi::RhiCommandBatch> batch_;
@@ -87,6 +97,7 @@ private:
     ParticlePool particles_;
     RigidBodyPool rigids_;
     ConstraintBank constraints_;
+    DynamicSAHBVH shared_bvh_;
     rhi::RhiBuffer smoke_accumulator_{};
 
     std::vector<std::unique_ptr<modules::IXpbdModule>> modules_;
@@ -97,9 +108,11 @@ private:
     float gravity_[3] = {0.0f, 0.0f, -9.81f};
     float fixed_dt_ = 1.0f / 60.0f;
     uint32_t frame_index_ = 0;
+    bool phase1_cloth_hair_active_ = false;
 
     XpbdCouplingConfig coupling_{};
     std::vector<XpbdForceField> force_fields_;
+    modules::ClothHairModule* cloth_hair_module_ = nullptr;
 };
 
 } // namespace xpbd::core

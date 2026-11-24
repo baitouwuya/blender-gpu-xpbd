@@ -2,15 +2,22 @@
 // Unified XPBD Multi-Physics Engine (v1.0) — Unified World Core & C ABI v1.0 Exports
 
 #include "world.h"
+#include "../modules/cloth_hair_module.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 
 namespace xpbd::core {
 namespace {
+
+template <typename T>
+bool descriptor_has(uint32_t struct_size, size_t offset) {
+    return struct_size >= offset + sizeof(T);
+}
 
 // Kernel enum IDs emitted by tools/compile_shaders.py (must match world_shaders_*.h)
 constexpr uint32_t KERNEL_PHASE0_PREDICT = 0u;
@@ -24,6 +31,7 @@ public:
     const char* name() const override { return "phase0_smoke"; }
 
     bool on_frame_prep(modules::XpbdModuleContext& ctx, std::string& err) override {
+        if (ctx.phase1_cloth_hair_active) return true;
         if (!ctx.batch->fill_zero(ctx.smoke_accumulator, 0, 6u * sizeof(uint32_t), err)) {
             return false;
         }
@@ -32,6 +40,7 @@ public:
     }
 
     bool on_predict(modules::XpbdModuleContext& ctx, std::string& err) override {
+        if (ctx.phase1_cloth_hair_active) return true;
         if (ctx.particles->count == 0) return true;
         const rhi::RhiPipeline* predict = ctx.device->get_pipeline(KERNEL_PHASE0_PREDICT);
         if (!predict) {
@@ -60,6 +69,7 @@ public:
     }
 
     bool on_post_vel(modules::XpbdModuleContext& ctx, std::string& err) override {
+        if (ctx.phase1_cloth_hair_active) return true;
         // Run wave-reduction + atomic accumulation & hot-kernel override on the final substep.
         if (ctx.substep_index + 1u != ctx.substep_count) return true;
 
@@ -177,6 +187,7 @@ XpbdWorld::~XpbdWorld() {
         particles_.release(device_.get());
         rigids_.release(device_.get());
         constraints_.release(device_.get());
+        shared_bvh_.release(device_.get());
     }
     batch_.reset();
     device_.reset();
@@ -225,7 +236,10 @@ bool XpbdWorld::init(const XpbdWorldDesc& desc, std::string& err) {
         if (!constraints_.ensure_capacity(*device_, desc.initial_constraint_capacity, err)) return false;
     }
 
-    return register_module(std::make_unique<Phase0SmokeModule>(), err);
+    if (!register_module(std::make_unique<Phase0SmokeModule>(), err)) return false;
+    auto cloth_hair = std::make_unique<modules::ClothHairModule>();
+    cloth_hair_module_ = cloth_hair.get();
+    return register_module(std::move(cloth_hair), err);
 }
 
 bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::string& err) {
@@ -239,9 +253,11 @@ bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::
     ctx.particles = &particles_;
     ctx.rigids = &rigids_;
     ctx.constraints = &constraints_;
+    ctx.shared_bvh = &shared_bvh_;
     ctx.smoke_accumulator = smoke_accumulator_;
     ctx.coupling = &coupling_;
     ctx.force_fields = &force_fields_;
+    ctx.phase1_cloth_hair_active = phase1_cloth_hair_active_;
     ctx.gravity[0] = gravity_[0];
     ctx.gravity[1] = gravity_[1];
     ctx.gravity[2] = gravity_[2];
@@ -311,6 +327,8 @@ XpbdEntityId XpbdWorld::add_particle_entity(
         !device_->upload_buffer(particles_.meta, u4_off, meta_pack.data(), u4_bytes, err)) {
         return 0;
     }
+    if (!device_->zero_buffer(particles_.ext_force, f4_off, f4_bytes, err)) return 0;
+    if (particles_.has_pin_storage && !device_->upload_buffer(particles_.pin_target, f4_off, pos_pack.data(), f4_bytes, err)) return 0;
 
     particles_.count = required;
     EntityRecord rec{};
@@ -325,27 +343,55 @@ XpbdEntityId XpbdWorld::add_particle_entity(
 }
 
 XpbdEntityId XpbdWorld::add_cloth(const XpbdClothDesc& desc, std::string& err) {
-    if (desc.struct_size != sizeof(XpbdClothDesc)) {
+    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdClothDesc)) {
         err = "XpbdClothDesc struct_size mismatch";
         return 0;
     }
-    return add_particle_entity(
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return 0;
+    }
+    modules::PreparedClothHair prepared;
+    if (!cloth_hair_module_->prepare_cloth(desc, prepared, err)) return 0;
+    const XpbdEntityId id = add_particle_entity(
         XPBD_ENTITY_CLOTH, XPBD_PHASE_CLOTH,
-        desc.vertex_count, desc.material_id,
-        desc.positions_xyz, desc.velocities_xyz, desc.inverse_masses, 1.0f, err
+        static_cast<uint32_t>(prepared.topology.num_sim_verts), desc.material_id,
+        prepared.topology.sim_pos.data(), nullptr, prepared.topology.inv_mass.data(), 1.0f, err
     );
+    if (id == 0) return 0;
+    auto it = entities_.find(id);
+    if (it == entities_.end() || !cloth_hair_module_->add_entity(id, XPBD_ENTITY_CLOTH, it->second.particle_offset, prepared, &desc, nullptr, err)) {
+        entities_.erase(id);
+        return 0;
+    }
+    if (prepared.has_topology) phase1_cloth_hair_active_ = true;
+    return id;
 }
 
 XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
-    if (desc.struct_size != sizeof(XpbdHairDesc)) {
+    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdHairDesc)) {
         err = "XpbdHairDesc struct_size mismatch";
         return 0;
     }
-    return add_particle_entity(
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return 0;
+    }
+    modules::PreparedClothHair prepared;
+    if (!cloth_hair_module_->prepare_hair(desc, prepared, err)) return 0;
+    const XpbdEntityId id = add_particle_entity(
         XPBD_ENTITY_HAIR, XPBD_PHASE_HAIR,
-        desc.point_count, desc.material_id,
-        desc.positions_xyz, desc.velocities_xyz, desc.inverse_masses, 1.0f, err
+        static_cast<uint32_t>(prepared.topology.num_sim_verts), desc.material_id,
+        prepared.topology.sim_pos.data(), nullptr, prepared.topology.inv_mass.data(), 1.0f, err
     );
+    if (id == 0) return 0;
+    auto it = entities_.find(id);
+    if (it == entities_.end() || !cloth_hair_module_->add_entity(id, XPBD_ENTITY_HAIR, it->second.particle_offset, prepared, nullptr, &desc, err)) {
+        entities_.erase(id);
+        return 0;
+    }
+    if (prepared.has_topology) phase1_cloth_hair_active_ = true;
+    return id;
 }
 
 XpbdEntityId XpbdWorld::add_fluid_domain(const XpbdFluidDesc& desc, std::string& err) {
@@ -414,7 +460,7 @@ XpbdEntityId XpbdWorld::add_rigid_body(const XpbdRigidBodyDesc& desc, std::strin
 }
 
 XpbdEntityId XpbdWorld::add_collider(const XpbdColliderDesc& desc, std::string& err) {
-    if (desc.struct_size != sizeof(XpbdColliderDesc)) {
+    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdColliderDesc)) {
         err = "XpbdColliderDesc struct_size mismatch";
         return 0;
     }
@@ -428,11 +474,41 @@ XpbdEntityId XpbdWorld::add_collider(const XpbdColliderDesc& desc, std::string& 
     rec.collider_position[1] = desc.position[1];
     rec.collider_position[2] = desc.position[2];
     rec.collider_radius = desc.radius;
+    rec.collider_flags = desc.flags;
+    rec.collider_margin = descriptor_has<float>(desc.struct_size, offsetof(XpbdColliderDesc, margin)) ? std::max(0.0f, desc.margin) : 0.0f;
+    rec.collider_friction = descriptor_has<float>(desc.struct_size, offsetof(XpbdColliderDesc, friction)) ? std::max(0.0f, desc.friction) : 0.0f;
     if (desc.vertex_count > 0 && desc.vertices_xyz) {
         rec.collider_verts_xyz.assign(desc.vertices_xyz, desc.vertices_xyz + static_cast<size_t>(desc.vertex_count) * 3u);
     }
+    const uint32_t tri_count = descriptor_has<uint32_t>(desc.struct_size, offsetof(XpbdColliderDesc, triangle_count)) ? desc.triangle_count : 0u;
+    const uint32_t* tri_ptr = descriptor_has<const uint32_t*>(desc.struct_size, offsetof(XpbdColliderDesc, triangle_indices)) ? desc.triangle_indices : nullptr;
+    if (tri_count > 0 && tri_ptr) rec.collider_triangles.assign(tri_ptr, tri_ptr + static_cast<size_t>(tri_count) * 3u);
     entities_.emplace(id, std::move(rec));
+    if (!rebuild_shared_bvh(err)) {
+        entities_.erase(id);
+        return 0;
+    }
     return id;
+}
+
+bool XpbdWorld::rebuild_shared_bvh(std::string& err) {
+    std::vector<SharedBvhColliderInput> inputs;
+    for (const auto& [id, entity] : entities_) {
+        if (!entity.alive || entity.kind != XPBD_ENTITY_COLLIDER || entity.collider_verts_xyz.empty()) continue;
+        SharedBvhColliderInput input{};
+        input.entity_id = id;
+        input.flags = entity.collider_flags;
+        input.margin = entity.collider_margin;
+        input.friction = entity.collider_friction;
+        input.vertices_xyz = entity.collider_verts_xyz;
+        input.triangle_indices = entity.collider_triangles;
+        if (input.triangle_indices.empty()) {
+            const uint32_t vertex_count = static_cast<uint32_t>(input.vertices_xyz.size() / 3u);
+            if (vertex_count % 3u != 0u) continue;
+        }
+        inputs.push_back(std::move(input));
+    }
+    return shared_bvh_.build(inputs, err);
 }
 
 XpbdStatus XpbdWorld::remove_entity(XpbdEntityId id, std::string& err) {
@@ -442,6 +518,8 @@ XpbdStatus XpbdWorld::remove_entity(XpbdEntityId id, std::string& err) {
         return XPBD_STATUS_INVALID_HANDLE;
     }
     it->second.alive = false;
+    if (cloth_hair_module_) cloth_hair_module_->remove_entity(id);
+    if (it->second.kind == XPBD_ENTITY_COLLIDER && !rebuild_shared_bvh(err)) return XPBD_STATUS_BACKEND_FAILURE;
     return XPBD_STATUS_OK;
 }
 
@@ -456,6 +534,9 @@ XpbdStatus XpbdWorld::update_collider_mesh(XpbdEntityId id, const float* verts, 
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
     it->second.collider_verts_xyz.assign(verts, verts + static_cast<size_t>(count) * 3u);
+    if (!shared_bvh_.update_collider_vertices(id, verts, count, fixed_dt_, err)) {
+        if (!rebuild_shared_bvh(err)) return XPBD_STATUS_BACKEND_FAILURE;
+    }
     return XPBD_STATUS_OK;
 }
 
@@ -506,7 +587,8 @@ XpbdStatus XpbdWorld::set_coupling_matrix(const XpbdCouplingConfig& cfg, std::st
 }
 
 XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stats, std::string& err) {
-    if (params.struct_size != sizeof(XpbdStepParams)) {
+    if (params.struct_size < offsetof(XpbdStepParams, self_collision_interval) ||
+        params.struct_size > sizeof(XpbdStepParams)) {
         err = "XpbdStepParams struct_size mismatch";
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
@@ -526,15 +608,20 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.particles = &particles_;
     ctx.rigids = &rigids_;
     ctx.constraints = &constraints_;
+    ctx.shared_bvh = &shared_bvh_;
     ctx.smoke_accumulator = smoke_accumulator_;
     ctx.step_params = &params;
     ctx.coupling = &coupling_;
     ctx.force_fields = &force_fields_;
+    ctx.phase1_cloth_hair_active = phase1_cloth_hair_active_;
     ctx.gravity[0] = gravity_[0];
     ctx.gravity[1] = gravity_[1];
     ctx.gravity[2] = gravity_[2];
     ctx.substep_dt = sub_dt;
     ctx.substep_count = substeps;
+    ctx.self_collision_interval = descriptor_has<uint32_t>(
+        params.struct_size, offsetof(XpbdStepParams, self_collision_interval))
+        ? std::max<uint32_t>(1u, params.self_collision_interval) : 1u;
     ctx.frame_index = frame_index_;
 
     if (!batch_->begin(err)) return XPBD_STATUS_BACKEND_FAILURE;
@@ -559,6 +646,10 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
         for (auto& mod : modules_) {
             if (!mod->on_post_vel(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
         }
+    }
+
+    for (auto& mod : modules_) {
+        if (!mod->on_frame_finish(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
     }
 
     if (!batch_->submit_and_wait(err)) return XPBD_STATUS_BACKEND_FAILURE;
@@ -648,7 +739,13 @@ XpbdStatus XpbdWorld::map_entity_buffer(
     size_t byte_size = 0;
     uint32_t stride = 0;
 
-    if (sem == XPBD_BUFFER_RIGID_STATE) {
+    if (sem == XPBD_BUFFER_RENDER_POS || sem == XPBD_BUFFER_RESIDUAL_ERROR) {
+        if (!cloth_hair_module_ || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
+            !cloth_hair_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
+            if (err.empty()) err = "Requested render semantic requires a Cloth/Hair entity";
+            return XPBD_STATUS_INVALID_ARGUMENT;
+        }
+    } else if (sem == XPBD_BUFFER_RIGID_STATE) {
         if (rec.kind != XPBD_ENTITY_RIGID_BODY) {
             err = "XPBD_BUFFER_RIGID_STATE requires a rigid body entity";
             return XPBD_STATUS_INVALID_ARGUMENT;
