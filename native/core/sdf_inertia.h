@@ -40,18 +40,6 @@ inline Vec3 cross(Vec3 a, Vec3 b) {
 }
 inline double length_sq(Vec3 a) { return dot(a, a); }
 
-inline bool descriptor_has(uint32_t struct_size, size_t offset, size_t bytes) {
-    return struct_size >= offset + bytes;
-}
-
-template <typename T>
-inline T descriptor_value(const XpbdRigidBodyDesc& desc, size_t offset, T fallback = T{}) {
-    if (!descriptor_has(desc.struct_size, offset, sizeof(T))) return fallback;
-    T value{};
-    std::memcpy(&value, reinterpret_cast<const uint8_t*>(&desc) + offset, sizeof(T));
-    return value;
-}
-
 inline Float4 quat_normalize(const float q[4]) {
     const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     if (n2 <= 1e-20f) return Float4{0.0f, 0.0f, 0.0f, 1.0f};
@@ -133,10 +121,10 @@ inline bool invert_sym3(const double m[3][3], float out[9]) {
 }
 
 inline bool prepare_mesh(const XpbdRigidBodyDesc& desc, PreparedRigidShape& out, std::string& err) {
-    const uint32_t vertex_count = descriptor_value<uint32_t>(desc, offsetof(XpbdRigidBodyDesc, vertex_count), 0u);
-    const uint32_t triangle_count = descriptor_value<uint32_t>(desc, offsetof(XpbdRigidBodyDesc, triangle_count), 0u);
-    const float* vertices_xyz = descriptor_value<const float*>(desc, offsetof(XpbdRigidBodyDesc, vertices_xyz), nullptr);
-    const uint32_t* triangle_indices = descriptor_value<const uint32_t*>(desc, offsetof(XpbdRigidBodyDesc, triangle_indices), nullptr);
+    const uint32_t vertex_count = desc.vertex_count;
+    const uint32_t triangle_count = desc.triangle_count;
+    const float* vertices_xyz = desc.vertices_xyz;
+    const uint32_t* triangle_indices = desc.triangle_indices;
     if (vertex_count < 4u || triangle_count < 4u || !vertices_xyz || !triangle_indices) {
         err = "Rigid body mesh requires at least four vertices/faces and valid geometry pointers";
         return false;
@@ -222,8 +210,7 @@ inline bool prepare_mesh(const XpbdRigidBodyDesc& desc, PreparedRigidShape& out,
         }
     }
     cov[1][0] = cov[0][1]; cov[2][0] = cov[0][2]; cov[2][1] = cov[1][2];
-    const float density = descriptor_value<float>(desc, offsetof(XpbdRigidBodyDesc, density), 1.0f) > 0.0f
-        ? descriptor_value<float>(desc, offsetof(XpbdRigidBodyDesc, density), 1.0f) : 1.0f;
+    const float density = desc.density > 0.0f ? desc.density : 1.0f;
     const double mass = volume * density;
     const double trace = cov[0][0] + cov[1][1] + cov[2][2];
     const double reg = std::max(1e-9, 1e-8 * trace) * density;
@@ -324,8 +311,8 @@ inline bool prepare_mesh(const XpbdRigidBodyDesc& desc, PreparedRigidShape& out,
 }
 
 inline void prepare_sphere(const XpbdRigidBodyDesc& desc, PreparedRigidShape& out) {
-    const float radius = std::max(1e-4f, descriptor_value<float>(desc, offsetof(XpbdRigidBodyDesc, radius), 0.05f));
-    const float density = std::max(1e-4f, descriptor_value<float>(desc, offsetof(XpbdRigidBodyDesc, density), 1.0f));
+    const float radius = std::max(1e-4f, desc.radius > 0.0f ? desc.radius : 0.05f);
+    const float density = std::max(1e-4f, desc.density > 0.0f ? desc.density : 1.0f);
     const float mass = 4.188790204786f * radius * radius * radius * density;
     const float inertia = 0.4f * mass * radius * radius;
     out.state.shape_type = XPBD_RIGID_SHAPE_SPHERE;
@@ -344,15 +331,10 @@ inline bool append_to_pool(
     std::string& err
 ) {
     PreparedRigidShape prepared{};
-    const XpbdRigidShapeType shape = descriptor_value<XpbdRigidShapeType>(desc, offsetof(XpbdRigidBodyDesc, shape_type), XPBD_RIGID_SHAPE_SPHERE);
-    if (shape == XPBD_RIGID_SHAPE_MESH) {
+    if (desc.shape_type == XPBD_RIGID_SHAPE_MESH) {
         if (!prepare_mesh(desc, prepared, err)) return false;
     } else {
         prepare_sphere(desc, prepared);
-        if (!descriptor_has(desc.struct_size, offsetof(XpbdRigidBodyDesc, shape_type), sizeof(XpbdRigidShapeType))) {
-            prepared.state.com_inv_mass.w = desc.inverse_mass;
-            std::memcpy(prepared.state.inv_inertia_body, desc.inverse_inertia_body, sizeof(prepared.state.inv_inertia_body));
-        }
     }
     const Float4 q = quat_normalize(desc.orientation_xyzw);
     const Vec3 world_com = rotate(q, prepared.center_of_mass);

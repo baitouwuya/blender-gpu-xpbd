@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Unified XPBD Multi-Physics Engine (v1.0) — Vulkan 1.1 Compute RHI
 //
-// Zero-SDK-Dependency dynamic loader reusing native/vulkan_driver.h (VulkanApiTable):
+// Zero-SDK-Dependency dynamic loader reusing native/rhi/vulkan_driver.h (VulkanApiTable):
 //   - macOS: discovers sibling addon/gpu_xpbd_cloth/bin/libMoltenVK.dylib automatically
 //   - Windows/Linux: discovers system vulkan-1.dll / libvulkan.so.1
 //   - Strictly Vulkan 1.1 Core (SPIR-V 1.3 + Subgroup ops, ZERO float32 atomic extensions)
@@ -9,7 +9,7 @@
 #include "rhi.h"
 
 #include "../generated/world_shaders_spirv.h"
-#include "../vulkan_driver.h"
+#include "vulkan_driver.h"
 
 #include <algorithm>
 #include <array>

@@ -4,7 +4,7 @@
 
 #include "../core/counting_sort_grid.h"
 #include "../core/shared_bvh.h"
-#include "../topology_prep.h"
+#include "../core/topology_prep.h"
 #include "module_interface.h"
 
 #include <cstddef>

@@ -26,11 +26,6 @@ constexpr uint32_t KERNEL_COUPLING_RIGID_VELOCITY = 60u;
 constexpr uint32_t KERNEL_COUPLING_ATTACHMENT_VELOCITY = 61u;
 constexpr uint32_t KERNEL_COUPLING_RIGID_DRAG_APPLY = 62u;
 
-template <typename T>
-bool descriptor_has(uint32_t struct_size, size_t offset) {
-    return struct_size >= offset + sizeof(T);
-}
-
 uint32_t next_pow2(uint32_t value) {
     uint32_t result = 1u;
     while (result < std::max(value, 1u)) result <<= 1u;
@@ -215,7 +210,7 @@ bool CouplingModule::has_surface_phase(uint32_t phase_mask) const {
 }
 
 bool CouplingModule::fluid_cloth_active(const XpbdCouplingConfig& cfg) const {
-    if (!fluid_module_ || !fluid_module_->has_phase1b_entity()) return false;
+    if (!fluid_module_ || !fluid_module_->has_fluid_entity()) return false;
     return ((cfg.flags & XPBD_COUPLING_ENABLE_FLUID_CLOTH) != 0u && has_surface_phase(XPBD_PHASE_CLOTH)) ||
            ((cfg.flags & XPBD_COUPLING_ENABLE_FLUID_HAIR) != 0u && has_surface_phase(XPBD_PHASE_HAIR));
 }
@@ -334,7 +329,7 @@ CouplingParamsHost CouplingModule::make_params(const XpbdModuleContext& ctx, uin
     p.fluid_inv_mass = 1.0f / std::max(fluid_mass, 1e-8f);
     p.surface_cell_size = std::max(max_prim_r * 1.15f + fluid_r * 2.5f + p.surface_thickness, 0.05f);
 
-    if (fluid_module_ && fluid_module_->has_phase1b_entity()) {
+    if (fluid_module_ && fluid_module_->has_fluid_entity()) {
         float dmin[3] = {-1.0e6f, -1.0e6f, -1.0e6f};
         float dmax[3] = {1.0e6f, 1.0e6f, 1.0e6f};
         fluid_module_->active_domain_bounds(dmin, dmax);
@@ -348,16 +343,15 @@ CouplingParamsHost CouplingModule::make_params(const XpbdModuleContext& ctx, uin
 
     if (ctx.coupling) {
         const XpbdCouplingConfig& cfg = *ctx.coupling;
-        const bool has_tail = descriptor_has<float>(cfg.struct_size, offsetof(XpbdCouplingConfig, fluid_cloth_compliance));
-        p.compliance = has_tail ? std::max(0.0f, cfg.fluid_cloth_compliance) : std::max(0.0f, cfg.compliance);
-        p.fluid_drag = has_tail ? std::max(0.0f, cfg.fluid_cloth_drag) : std::max(0.0f, cfg.damping);
-        p.buoyancy = has_tail ? cfg.fluid_buoyancy : 0.0f;
-        p.wetness_rate = has_tail ? std::max(0.0f, cfg.wetness_accumulation_rate) : 0.0f;
-        p.wetness_mass_multiplier = has_tail ? std::max(0.0f, cfg.wetness_mass_multiplier) : std::max(0.0f, cfg.wetness_mass_gain);
-        p.max_effective_mass_ratio = has_tail ? std::max(1.0f, cfg.max_effective_mass_ratio) : 8.0f;
-        p.rigid_compliance = has_tail ? std::max(0.0f, cfg.cloth_rigid_compliance) : std::max(0.0f, cfg.compliance);
-        p.rigid_friction = has_tail ? std::max(0.0f, cfg.cloth_rigid_friction) : std::max(0.0f, cfg.damping);
-        p.max_rigid_mass_ratio = has_tail ? std::max(1.0f, cfg.max_rigid_mass_ratio) : 8.0f;
+        p.compliance = std::max(0.0f, cfg.fluid_cloth_compliance);
+        p.fluid_drag = std::max(0.0f, cfg.fluid_cloth_drag);
+        p.buoyancy = cfg.fluid_buoyancy;
+        p.wetness_rate = std::max(0.0f, cfg.wetness_accumulation_rate);
+        p.wetness_mass_multiplier = std::max(0.0f, cfg.wetness_mass_multiplier);
+        p.max_effective_mass_ratio = std::max(1.0f, cfg.max_effective_mass_ratio);
+        p.rigid_compliance = std::max(0.0f, cfg.cloth_rigid_compliance);
+        p.rigid_friction = std::max(0.0f, cfg.cloth_rigid_friction);
+        p.max_rigid_mass_ratio = std::max(1.0f, cfg.max_rigid_mass_ratio);
         p.max_position_correction = std::max(0.0f, cfg.max_position_correction);
     }
     p.gravity_x = ctx.gravity[0];

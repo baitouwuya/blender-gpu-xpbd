@@ -220,6 +220,7 @@ class RigidBodyGpuState(C.Structure):
         ("sdf_ny", C.c_uint32),
         ("sdf_nz", C.c_uint32),
         ("shape_type", C.c_uint32),
+        ("_pad_tail", C.c_uint32 * 2),
     ]
 
 
@@ -314,7 +315,10 @@ class MappedView(C.Structure):
 
 
 def load_library() -> C.CDLL:
-    name = "libgpu_xpbd_world.dylib" if sys.platform == "darwin" else "libgpu_xpbd_world.so"
+    name = (
+        "libgpu_xpbd_world.dylib" if sys.platform == "darwin"
+        else ("gpu_xpbd_world.dll" if sys.platform == "win32" else "libgpu_xpbd_world.so")
+    )
     lib = C.CDLL(str(BIN / name))
     lib.xpbd_world_abi_version.restype = C.c_uint32
     lib.xpbd_world_last_error.restype = C.c_char_p

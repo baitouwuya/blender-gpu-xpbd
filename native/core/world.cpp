@@ -17,99 +17,63 @@
 namespace xpbd::core {
 namespace {
 
-template <typename T>
-bool descriptor_has(uint32_t struct_size, size_t offset) {
-    return struct_size >= offset + sizeof(T);
-}
-
 // Kernel enum IDs emitted by tools/compile_shaders.py (must match world_shaders_*.h)
 constexpr uint32_t KERNEL_PHASE0_PREDICT = 0u;
 constexpr uint32_t KERNEL_PHASE0_ACCUMULATE = 1u;
 constexpr uint32_t KERNEL_PHASE0_HOT_KERNEL = 2u;
 constexpr float XPBD_INV_FP_SCALE = 1.0f / 1048576.0f;
 
-// Phase 0 default smoke module verifying end-to-end Slang single-source + override pipeline.
-class Phase0SmokeModule final : public modules::IXpbdModule {
-public:
-    const char* name() const override { return "phase0_smoke"; }
+// RHI / hot-kernel override diagnostic step (invoked only when XPBD_STEP_FLAG_RHI_DIAGNOSTIC
+// or XPBD_STEP_FLAG_PROBE_OVERRIDE is explicitly requested by unit verification).
+bool run_rhi_diagnostic_step(modules::XpbdModuleContext& ctx, std::string& err) {
+    if (!ctx.batch->fill_zero(ctx.smoke_accumulator, 0, 6u * sizeof(uint32_t), err)) {
+        return false;
+    }
+    ctx.batch->barrier();
 
-    bool on_frame_prep(modules::XpbdModuleContext& ctx, std::string& err) override {
-        if (ctx.phase1_cloth_hair_active) return true;
-        if (!ctx.batch->fill_zero(ctx.smoke_accumulator, 0, 6u * sizeof(uint32_t), err)) {
-            return false;
-        }
-        ctx.batch->barrier();
-        return true;
+    const rhi::RhiPipeline* predict = ctx.device->get_pipeline(KERNEL_PHASE0_PREDICT);
+    const rhi::RhiPipeline* accum = ctx.device->get_pipeline(KERNEL_PHASE0_ACCUMULATE);
+    const rhi::RhiPipeline* hot = ctx.device->get_pipeline(KERNEL_PHASE0_HOT_KERNEL);
+    if (!predict || !accum || !hot) {
+        err = "Missing RHI diagnostic pipelines";
+        return false;
     }
 
-    bool on_predict(modules::XpbdModuleContext& ctx, std::string& err) override {
-        if (ctx.phase1_cloth_hair_active) return true;
-        if (ctx.particles->count == 0) return true;
-        const rhi::RhiPipeline* predict = ctx.device->get_pipeline(KERNEL_PHASE0_PREDICT);
-        if (!predict) {
-            err = "Missing phase0_predict pipeline";
-            return false;
-        }
-        Phase0ParamsHost params{};
-        params.particle_count = ctx.particles->count;
-        params.dt = ctx.substep_dt;
-        params.override_mode = (ctx.step_params && (ctx.step_params->flags & XPBD_STEP_FLAG_PROBE_OVERRIDE)) ? 1u : 0u;
-        params.gravity_x = ctx.gravity[0];
-        params.gravity_y = ctx.gravity[1];
-        params.gravity_z = ctx.gravity[2];
-        params.accum_scale = 1.0f / static_cast<float>(std::max<uint32_t>(1u, ctx.particles->count));
+    Phase0ParamsHost params{};
+    params.particle_count = ctx.particles->count;
+    params.dt = ctx.substep_dt;
+    params.override_mode = (ctx.step_params && (ctx.step_params->flags & XPBD_STEP_FLAG_PROBE_OVERRIDE)) ? 1u : 0u;
+    params.gravity_x = ctx.gravity[0];
+    params.gravity_y = ctx.gravity[1];
+    params.gravity_z = ctx.gravity[2];
+    params.accum_scale = 1.0f / static_cast<float>(std::max<uint32_t>(1u, ctx.particles->count));
 
-        const rhi::RhiBuffer bufs[3] = {
-            ctx.particles->pos,
-            ctx.particles->vel,
-            ctx.smoke_accumulator,
-        };
-        if (!ctx.batch->dispatch(*predict, ctx.particles->count, bufs, 3u, &params, sizeof(params), err)) {
-            return false;
-        }
-        ctx.batch->barrier();
-        return true;
-    }
+    const rhi::RhiBuffer bufs[3] = {
+        ctx.particles->pos,
+        ctx.particles->vel,
+        ctx.smoke_accumulator,
+    };
 
-    bool on_post_vel(modules::XpbdModuleContext& ctx, std::string& err) override {
-        if (ctx.phase1_cloth_hair_active) return true;
-        // Run wave-reduction + atomic accumulation & hot-kernel override on the final substep.
-        if (ctx.substep_index + 1u != ctx.substep_count) return true;
-
-        const rhi::RhiPipeline* accum = ctx.device->get_pipeline(KERNEL_PHASE0_ACCUMULATE);
-        const rhi::RhiPipeline* hot = ctx.device->get_pipeline(KERNEL_PHASE0_HOT_KERNEL);
-        if (!accum || !hot) {
-            err = "Missing phase0_accumulate or phase0_hot_kernel pipeline";
-            return false;
-        }
-
-        Phase0ParamsHost params{};
-        params.particle_count = ctx.particles->count;
-        params.dt = ctx.substep_dt;
-        params.override_mode = (ctx.step_params && (ctx.step_params->flags & XPBD_STEP_FLAG_PROBE_OVERRIDE)) ? 1u : 0u;
-        params.gravity_x = ctx.gravity[0];
-        params.gravity_y = ctx.gravity[1];
-        params.gravity_z = ctx.gravity[2];
-        params.accum_scale = 1.0f / static_cast<float>(std::max<uint32_t>(1u, ctx.particles->count));
-
-        const rhi::RhiBuffer bufs[3] = {
-            ctx.particles->pos,
-            ctx.particles->vel,
-            ctx.smoke_accumulator,
-        };
+    for (uint32_t s = 0; s < ctx.substep_count; ++s) {
         if (ctx.particles->count > 0) {
-            if (!ctx.batch->dispatch(*accum, ctx.particles->count, bufs, 3u, &params, sizeof(params), err)) {
+            if (!ctx.batch->dispatch(*predict, ctx.particles->count, bufs, 3u, &params, sizeof(params), err)) {
                 return false;
             }
             ctx.batch->barrier();
         }
-        if (!ctx.batch->dispatch(*hot, 1u, bufs, 3u, &params, sizeof(params), err)) {
+    }
+    if (ctx.particles->count > 0) {
+        if (!ctx.batch->dispatch(*accum, ctx.particles->count, bufs, 3u, &params, sizeof(params), err)) {
             return false;
         }
         ctx.batch->barrier();
-        return true;
     }
-};
+    if (!ctx.batch->dispatch(*hot, 1u, bufs, 3u, &params, sizeof(params), err)) {
+        return false;
+    }
+    ctx.batch->barrier();
+    return true;
+}
 
 std::unique_ptr<rhi::RhiDevice> create_backend_device(XpbdBackendKind requested, std::string& err) {
     if (requested == XPBD_BACKEND_METAL) {
@@ -251,7 +215,6 @@ bool XpbdWorld::init(const XpbdWorldDesc& desc, std::string& err) {
         if (!constraints_.ensure_capacity(*device_, desc.initial_constraint_capacity, err)) return false;
     }
 
-    if (!register_module(std::make_unique<Phase0SmokeModule>(), err)) return false;
     auto cloth_hair = std::make_unique<modules::ClothHairModule>();
     cloth_hair_module_ = cloth_hair.get();
     if (!register_module(std::move(cloth_hair), err)) return false;
@@ -280,7 +243,6 @@ bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::
     ctx.smoke_accumulator = smoke_accumulator_;
     ctx.coupling = &coupling_;
     ctx.force_fields = &force_fields_;
-    ctx.phase1_cloth_hair_active = phase1_cloth_hair_active_;
     ctx.gravity[0] = gravity_[0];
     ctx.gravity[1] = gravity_[1];
     ctx.gravity[2] = gravity_[2];
@@ -371,7 +333,7 @@ XpbdEntityId XpbdWorld::add_particle_entity(
 }
 
 XpbdEntityId XpbdWorld::add_cloth(const XpbdClothDesc& desc, std::string& err) {
-    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdClothDesc)) {
+    if (desc.struct_size != sizeof(XpbdClothDesc)) {
         err = "XpbdClothDesc struct_size mismatch";
         return 0;
     }
@@ -392,13 +354,12 @@ XpbdEntityId XpbdWorld::add_cloth(const XpbdClothDesc& desc, std::string& err) {
         entities_.erase(id);
         return 0;
     }
-    if (prepared.has_topology) phase1_cloth_hair_active_ = true;
     if (coupling_module_ && !coupling_module_->add_entity(id, XPBD_ENTITY_CLOTH, it->second.particle_offset, prepared, err)) return 0;
     return id;
 }
 
 XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
-    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdHairDesc)) {
+    if (desc.struct_size != sizeof(XpbdHairDesc)) {
         err = "XpbdHairDesc struct_size mismatch";
         return 0;
     }
@@ -419,13 +380,12 @@ XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
         entities_.erase(id);
         return 0;
     }
-    if (prepared.has_topology) phase1_cloth_hair_active_ = true;
     if (coupling_module_ && !coupling_module_->add_entity(id, XPBD_ENTITY_HAIR, it->second.particle_offset, prepared, err)) return 0;
     return id;
 }
 
 XpbdEntityId XpbdWorld::add_fluid_domain(const XpbdFluidDesc& desc, std::string& err) {
-    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdFluidDesc)) {
+    if (desc.struct_size != sizeof(XpbdFluidDesc)) {
         err = "XpbdFluidDesc struct_size mismatch";
         return 0;
     }
@@ -446,7 +406,7 @@ XpbdEntityId XpbdWorld::add_fluid_domain(const XpbdFluidDesc& desc, std::string&
 }
 
 XpbdEntityId XpbdWorld::add_rigid_body(const XpbdRigidBodyDesc& desc, std::string& err) {
-    if (desc.struct_size < 100u || desc.struct_size > sizeof(XpbdRigidBodyDesc)) {
+    if (desc.struct_size != sizeof(XpbdRigidBodyDesc)) {
         err = "XpbdRigidBodyDesc struct_size mismatch";
         return 0;
     }
@@ -469,7 +429,7 @@ XpbdEntityId XpbdWorld::add_rigid_body(const XpbdRigidBodyDesc& desc, std::strin
 }
 
 XpbdEntityId XpbdWorld::add_collider(const XpbdColliderDesc& desc, std::string& err) {
-    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdColliderDesc)) {
+    if (desc.struct_size != sizeof(XpbdColliderDesc)) {
         err = "XpbdColliderDesc struct_size mismatch";
         return 0;
     }
@@ -484,14 +444,14 @@ XpbdEntityId XpbdWorld::add_collider(const XpbdColliderDesc& desc, std::string& 
     rec.collider_position[2] = desc.position[2];
     rec.collider_radius = desc.radius;
     rec.collider_flags = desc.flags;
-    rec.collider_margin = descriptor_has<float>(desc.struct_size, offsetof(XpbdColliderDesc, margin)) ? std::max(0.0f, desc.margin) : 0.0f;
-    rec.collider_friction = descriptor_has<float>(desc.struct_size, offsetof(XpbdColliderDesc, friction)) ? std::max(0.0f, desc.friction) : 0.0f;
+    rec.collider_margin = std::max(0.0f, desc.margin);
+    rec.collider_friction = std::max(0.0f, desc.friction);
     if (desc.vertex_count > 0 && desc.vertices_xyz) {
         rec.collider_verts_xyz.assign(desc.vertices_xyz, desc.vertices_xyz + static_cast<size_t>(desc.vertex_count) * 3u);
     }
-    const uint32_t tri_count = descriptor_has<uint32_t>(desc.struct_size, offsetof(XpbdColliderDesc, triangle_count)) ? desc.triangle_count : 0u;
-    const uint32_t* tri_ptr = descriptor_has<const uint32_t*>(desc.struct_size, offsetof(XpbdColliderDesc, triangle_indices)) ? desc.triangle_indices : nullptr;
-    if (tri_count > 0 && tri_ptr) rec.collider_triangles.assign(tri_ptr, tri_ptr + static_cast<size_t>(tri_count) * 3u);
+    if (desc.triangle_count > 0 && desc.triangle_indices) {
+        rec.collider_triangles.assign(desc.triangle_indices, desc.triangle_indices + static_cast<size_t>(desc.triangle_count) * 3u);
+    }
     entities_.emplace(id, std::move(rec));
     if (!rebuild_shared_bvh(err)) {
         entities_.erase(id);
@@ -590,28 +550,11 @@ XpbdStatus XpbdWorld::set_force_fields(const XpbdForceField* fields, uint32_t co
 }
 
 XpbdStatus XpbdWorld::set_coupling_matrix(const XpbdCouplingConfig& cfg, std::string& err) {
-    if (cfg.struct_size < offsetof(XpbdCouplingConfig, fluid_cloth_compliance) || cfg.struct_size > sizeof(XpbdCouplingConfig)) {
+    if (cfg.struct_size != sizeof(XpbdCouplingConfig)) {
         err = "XpbdCouplingConfig struct_size mismatch";
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
-    XpbdCouplingConfig next{};
-    next.struct_size = sizeof(XpbdCouplingConfig);
-    next.compliance = 1e-6f;
-    next.damping = 0.05f;
-    next.max_position_correction = 0.05f;
-    next.wetness_mass_gain = 0.5f;
-    next.fluid_cloth_compliance = 1e-6f;
-    next.fluid_cloth_drag = 0.2f;
-    next.fluid_buoyancy = 0.15f;
-    next.wetness_accumulation_rate = 0.5f;
-    next.wetness_mass_multiplier = 0.5f;
-    next.max_effective_mass_ratio = 8.0f;
-    next.cloth_rigid_compliance = 1e-7f;
-    next.cloth_rigid_friction = 0.2f;
-    next.max_rigid_mass_ratio = 8.0f;
-    std::memcpy(&next, &cfg, std::min<size_t>(cfg.struct_size, sizeof(next)));
-    next.struct_size = cfg.struct_size;
-    coupling_ = next;
+    coupling_ = cfg;
     return XPBD_STATUS_OK;
 }
 
@@ -655,8 +598,7 @@ XpbdStatus XpbdWorld::attach_particles_to_rigid(
 }
 
 XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stats, std::string& err) {
-    if (params.struct_size < offsetof(XpbdStepParams, self_collision_interval) ||
-        params.struct_size > sizeof(XpbdStepParams)) {
+    if (params.struct_size != sizeof(XpbdStepParams)) {
         err = "XpbdStepParams struct_size mismatch";
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
@@ -669,6 +611,7 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     const uint32_t substeps = std::max<uint32_t>(1u, params.substeps);
     const uint32_t iters = std::max<uint32_t>(1u, params.solver_iterations);
     const float sub_dt = total_dt / static_cast<float>(substeps);
+    const bool rhi_diagnostic = (params.flags & (XPBD_STEP_FLAG_RHI_DIAGNOSTIC | XPBD_STEP_FLAG_PROBE_OVERRIDE)) != 0u;
 
     modules::XpbdModuleContext ctx{};
     ctx.device = device_.get();
@@ -682,7 +625,6 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.step_params = &params;
     ctx.coupling = &coupling_;
     ctx.force_fields = &force_fields_;
-    ctx.phase1_cloth_hair_active = phase1_cloth_hair_active_;
     ctx.coupling_active = coupling_module_ && coupling_module_->active_for_context(coupling_);
     ctx.coupling_rigid_active = coupling_module_ && coupling_module_->rigid_active_for_context(coupling_);
     ctx.gravity[0] = gravity_[0];
@@ -690,37 +632,39 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.gravity[2] = gravity_[2];
     ctx.substep_dt = sub_dt;
     ctx.substep_count = substeps;
-    ctx.self_collision_interval = descriptor_has<uint32_t>(
-        params.struct_size, offsetof(XpbdStepParams, self_collision_interval))
-        ? std::max<uint32_t>(1u, params.self_collision_interval) : 1u;
+    ctx.self_collision_interval = std::max<uint32_t>(1u, params.self_collision_interval);
     ctx.frame_index = frame_index_;
 
     if (!batch_->begin(err)) return XPBD_STATUS_BACKEND_FAILURE;
 
-    for (auto& mod : modules_) {
-        if (!mod->on_frame_prep(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
-    }
+    if (rhi_diagnostic) {
+        if (!run_rhi_diagnostic_step(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
+    } else {
+        for (auto& mod : modules_) {
+            if (!mod->on_frame_prep(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
+        }
 
-    for (uint32_t s = 0; s < substeps; ++s) {
-        ctx.substep_index = s;
-        for (auto& mod : modules_) {
-            if (!mod->on_predict(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
-        }
-        for (auto& mod : modules_) {
-            if (!mod->on_broadphase(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
-        }
-        for (uint32_t it = 0; it < iters; ++it) {
+        for (uint32_t s = 0; s < substeps; ++s) {
+            ctx.substep_index = s;
             for (auto& mod : modules_) {
-                if (!mod->on_solve_iter(ctx, it, err)) return XPBD_STATUS_BACKEND_FAILURE;
+                if (!mod->on_predict(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
+            }
+            for (auto& mod : modules_) {
+                if (!mod->on_broadphase(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
+            }
+            for (uint32_t it = 0; it < iters; ++it) {
+                for (auto& mod : modules_) {
+                    if (!mod->on_solve_iter(ctx, it, err)) return XPBD_STATUS_BACKEND_FAILURE;
+                }
+            }
+            for (auto& mod : modules_) {
+                if (!mod->on_post_vel(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
             }
         }
-        for (auto& mod : modules_) {
-            if (!mod->on_post_vel(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
-        }
-    }
 
-    for (auto& mod : modules_) {
-        if (!mod->on_frame_finish(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
+        for (auto& mod : modules_) {
+            if (!mod->on_frame_finish(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
+        }
     }
 
     if (!batch_->submit_and_wait(err)) return XPBD_STATUS_BACKEND_FAILURE;
@@ -748,21 +692,23 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
         );
         out_stats->max_position_delta = g_mag * total_dt * total_dt;
 
-        if (device_->uses_fixed_point_atomics()) {
-            int32_t raw[6] = {};
-            if (!device_->download_buffer(smoke_accumulator_, 0, raw, sizeof(raw), err)) {
-                return XPBD_STATUS_BACKEND_FAILURE;
-            }
-            for (int i = 0; i < 6; ++i) {
-                out_stats->rigid_accumulator[i] = static_cast<float>(raw[i]) * XPBD_INV_FP_SCALE;
-            }
-        } else {
-            float raw[6] = {};
-            if (!device_->download_buffer(smoke_accumulator_, 0, raw, sizeof(raw), err)) {
-                return XPBD_STATUS_BACKEND_FAILURE;
-            }
-            for (int i = 0; i < 6; ++i) {
-                out_stats->rigid_accumulator[i] = raw[i];
+        if (rhi_diagnostic) {
+            if (device_->uses_fixed_point_atomics()) {
+                int32_t raw[6] = {};
+                if (!device_->download_buffer(smoke_accumulator_, 0, raw, sizeof(raw), err)) {
+                    return XPBD_STATUS_BACKEND_FAILURE;
+                }
+                for (int i = 0; i < 6; ++i) {
+                    out_stats->rigid_accumulator[i] = static_cast<float>(raw[i]) * XPBD_INV_FP_SCALE;
+                }
+            } else {
+                float raw[6] = {};
+                if (!device_->download_buffer(smoke_accumulator_, 0, raw, sizeof(raw), err)) {
+                    return XPBD_STATUS_BACKEND_FAILURE;
+                }
+                for (int i = 0; i < 6; ++i) {
+                    out_stats->rigid_accumulator[i] = raw[i];
+                }
             }
         }
     }

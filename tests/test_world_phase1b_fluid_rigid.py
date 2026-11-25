@@ -101,7 +101,11 @@ class StepStats(C.Structure):
 
 
 def load_library() -> C.CDLL:
-    lib = C.CDLL(str(BIN / "libgpu_xpbd_world.dylib"))
+    lib_name = (
+        "libgpu_xpbd_world.dylib" if sys.platform == "darwin"
+        else ("gpu_xpbd_world.dll" if sys.platform == "win32" else "libgpu_xpbd_world.so")
+    )
+    lib = C.CDLL(str(BIN / lib_name))
     lib.xpbd_world_create.argtypes = [C.POINTER(WorldDesc)]
     lib.xpbd_world_create.restype = C.c_uint64
     lib.xpbd_world_destroy.argtypes = [C.c_uint64]
@@ -365,21 +369,8 @@ def validation_child() -> int:
 def benchmark() -> None:
     if os.environ.get("XPBD_PHASE1B_BENCHMARK") != "1":
         return
-    try:
-        import importlib.util
-        import numpy as np
-        binding_path = ROOT / "addon" / "gpu_xpbd_cloth" / "core" / "fluid_binding.py"
-        spec = importlib.util.spec_from_file_location("phase1b_fluid_binding", binding_path)
-        binding = importlib.util.module_from_spec(spec)
-        assert spec and spec.loader
-        sys.modules[spec.name] = binding
-        spec.loader.exec_module(binding)
-        FluidParams = binding.FluidParams
-        FluidSphere = binding.FluidSphere
-        GpuFluidSolver = binding.GpuFluidSolver
-    except Exception as exc:
-        print(f"[BENCH] skipped v0.2.6 comparison: {exc}")
-        return
+    import numpy as np
+
     lib = load_library()
     rows = []
     for n in (100000, 200000, 300000):
@@ -389,7 +380,7 @@ def benchmark() -> None:
             np_pos[i, 1] = 0.25 + ((i // 100) % 100) * 0.045
             np_pos[i, 2] = 0.25 + (i // 10000) * 0.045
         pos = (C.c_float * (n * 3))(*np_pos.reshape(-1).tolist())
-        for mode_index, (mode, vort_on) in enumerate((("Open Vort-Off", False), ("Multi-Solid Vort-On", True))):
+        for mode, vort_on in (("Open Vort-Off", False), ("Multi-Solid Vort-On", True)):
             world = create_world(lib, METAL, particle_capacity=n, gravity=(0.0, 0.0, -9.81))
             keep: list[object] = [pos]
             if vort_on:
@@ -405,31 +396,11 @@ def benchmark() -> None:
             step(lib, world, frames=1, substeps=1, iterations=1)
             unified_ms = (time.perf_counter() - t0) * 1000.0
             lib.xpbd_world_destroy(world)
-
-            baseline_pos = np_pos.copy()
-            params = FluidParams(
-                spacing=0.045,
-                frame_dt=1.0 / 60.0,
-                lower=(0.0, 0.0, 0.0),
-                upper=(5.0, 5.0, 2.0),
-                gravity=(0.0, 0.0, -9.81),
-                substeps=1,
-                iterations=1,
-                vorticity=0.2 if vort_on else 0.0,
-            )
-            bodies = [FluidSphere(center=(1.0 + i * 0.8, 4.9, 1.85), radius=0.09, density_ratio=0.6) for i in range(4)] if vort_on else None
-            solver = GpuFluidSolver(baseline_pos, params, capacity=n, bodies=bodies)
-            t0 = time.perf_counter()
-            try:
-                solver.step(np.empty_like(baseline_pos), frame_index=0)
-                baseline_ms = (time.perf_counter() - t0) * 1000.0
-            finally:
-                solver.close()
-            rows.append((n, mode, unified_ms, baseline_ms, unified_ms / baseline_ms if baseline_ms > 0.0 else float("nan")))
-    print("[BENCH] interleaved M5 A/B, one frame, substeps=1, iterations=1")
-    print("particles | mode              | unified_ms | v0.2.6_ms | ratio")
-    for n, mode, unified_ms, baseline_ms, ratio in rows:
-        print(f"{n:9d} | {mode:17s} | {unified_ms:11.3f} | {baseline_ms:10.3f} | {ratio:5.3f}x")
+            rows.append((n, mode, unified_ms))
+    print("[BENCH] Unified XPBD v1.0 Fluid+Rigid, one frame, substeps=1, iterations=1")
+    print("particles | mode              | unified_ms")
+    for n, mode, unified_ms in rows:
+        print(f"{n:9d} | {mode:17s} | {unified_ms:11.3f}")
 
 
 def main() -> int:

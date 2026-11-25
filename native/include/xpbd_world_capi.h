@@ -154,6 +154,7 @@ enum {
 enum {
     XPBD_STEP_FLAG_NONE = 0u,
     XPBD_STEP_FLAG_PROBE_OVERRIDE = 1u << 0,
+    XPBD_STEP_FLAG_RHI_DIAGNOSTIC = 1u << 1,
 };
 
 typedef struct XpbdWorldDesc {
@@ -177,11 +178,6 @@ typedef struct XpbdClothDesc {
     const float* positions_xyz;
     const float* velocities_xyz;
     const float* inverse_masses;
-
-    // Optional Phase 1A extension. The first 40 bytes remain the Phase 0
-    // descriptor; callers may pass the legacy struct_size and omit everything
-    // below. positions_xyz is the render/rest vertex stream when topology is
-    // supplied, and the topology preprocessor creates the welded sim stream.
     uint32_t render_vertex_count;
     uint32_t triangle_count;
     const uint32_t* triangle_indices;
@@ -219,10 +215,6 @@ typedef struct XpbdHairDesc {
     const float* positions_xyz;
     const float* velocities_xyz;
     const float* inverse_masses;
-
-    // Optional Phase 1A extension. Hair segments are encoded as (i0, i1, i1)
-    // records for the shared topology preparer; if omitted, points are joined
-    // sequentially in one strand.
     uint32_t strand_count;
     const uint32_t* strand_offsets;
     uint32_t segment_count;
@@ -265,7 +257,6 @@ typedef struct XpbdFluidDesc {
     const float* velocities_xyz;
     float particle_radius;
     float rest_density;
-    // Optional Phase 1B extension. The 40-byte base remains valid.
     float compliance;
     float viscosity;
     float vorticity;
@@ -292,7 +283,6 @@ typedef struct XpbdRigidBodyDesc {
     float angular_velocity[3];
     float inverse_mass;
     float inverse_inertia_body[9];
-    // Optional Phase 1B extension. The 100-byte base remains valid.
     XpbdRigidShapeType shape_type;
     uint32_t vertex_count;
     const float* vertices_xyz;
@@ -311,9 +301,6 @@ typedef struct XpbdColliderDesc {
     const float* vertices_xyz;
     float position[3];
     float radius;
-
-    // Optional Phase 1A extension. Legacy mesh descriptors use a triangle-list
-    // vertex stream when triangle_indices is omitted.
     uint32_t triangle_count;
     const uint32_t* triangle_indices;
     float margin;
@@ -339,8 +326,6 @@ typedef struct XpbdCouplingConfig {
     float damping;
     float max_position_correction;
     float wetness_mass_gain;
-
-    // Optional Phase 2A tail. The original 24-byte prefix remains valid.
     float fluid_cloth_compliance;
     float fluid_cloth_drag;
     float fluid_buoyancy;
@@ -358,7 +343,6 @@ typedef struct XpbdStepParams {
     float dt;
     uint32_t substeps;
     uint32_t solver_iterations;
-    // Optional Phase 1A extension. Values below the base size use interval 1.
     uint32_t self_collision_interval;
 } XpbdStepParams;
 
@@ -468,13 +452,13 @@ static_assert(sizeof(XpbdHairDesc) % 8 == 0);
 static_assert(sizeof(XpbdColliderDesc) % 8 == 0);
 
 static_assert(sizeof(XpbdWorldDesc) == 48);
-static_assert(sizeof(XpbdClothDesc) >= 40);
-static_assert(sizeof(XpbdHairDesc) >= 40);
+static_assert(sizeof(XpbdClothDesc) == 192);
+static_assert(sizeof(XpbdHairDesc) == 136);
 static_assert(sizeof(XpbdFluidEmitterSample) == 32);
 static_assert(sizeof(XpbdFluidOutflow) == 56);
-static_assert(sizeof(XpbdFluidDesc) >= 40);
-static_assert(sizeof(XpbdRigidBodyDesc) >= 100);
-static_assert(sizeof(XpbdColliderDesc) >= 40);
+static_assert(sizeof(XpbdFluidDesc) == 136);
+static_assert(sizeof(XpbdRigidBodyDesc) == 152);
+static_assert(sizeof(XpbdColliderDesc) == 64);
 static_assert(sizeof(XpbdForceField) == 52);
 static_assert(sizeof(XpbdCouplingConfig) == 60);
 static_assert(sizeof(XpbdStepParams) == 24);

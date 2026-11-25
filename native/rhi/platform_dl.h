@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Cross-Platform Dynamic Library Loader & C ABI Export Macros (Windows / macOS / Linux)
+// Cross-Platform Dynamic Library Loader & Vulkan Calling Conventions (Windows / macOS / Linux)
 
 #pragma once
 
@@ -11,18 +11,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#define GPUXPBD_API extern "C" __declspec(dllexport)
 #define VKAPI_CALL __stdcall
 #define VKAPI_PTR __stdcall
 #else
 #include <dlfcn.h>
-#define GPUXPBD_API extern "C" __attribute__((visibility("default")))
 #define VKAPI_CALL
 #define VKAPI_PTR
 #endif
 
 #include <initializer_list>
-#include <string>
 
 struct DynLib {
 #if defined(_WIN32)
@@ -61,5 +58,3 @@ struct DynLib {
 #endif
     }
 };
-
-inline thread_local std::string g_last_error;

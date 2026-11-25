@@ -30,7 +30,6 @@ struct XpbdModuleContext {
     const XpbdStepParams* step_params = nullptr;
     const XpbdCouplingConfig* coupling = nullptr;
     const std::vector<XpbdForceField>* force_fields = nullptr;
-    bool phase1_cloth_hair_active = false;
     bool coupling_active = false;
     bool coupling_rigid_active = false;
 

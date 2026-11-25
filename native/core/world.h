@@ -120,7 +120,6 @@ private:
     float gravity_[3] = {0.0f, 0.0f, -9.81f};
     float fixed_dt_ = 1.0f / 60.0f;
     uint32_t frame_index_ = 0;
-    bool phase1_cloth_hair_active_ = false;
 
     XpbdCouplingConfig coupling_{};
     std::vector<XpbdForceField> force_fields_;

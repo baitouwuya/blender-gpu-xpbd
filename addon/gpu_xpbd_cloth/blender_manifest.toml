@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "gpu_xpbd_cloth"
-version = "0.2.6"
+version = "1.0.0"
 name = "GPU XPBD Cloth"
 tagline = "Unified GPU XPBD multi-physics cloth, hair, fluid & 6-DOF rigid solver (CUDA, Metal & Vulkan)"
 maintainer = "GPU XPBD Cloth Contributors"

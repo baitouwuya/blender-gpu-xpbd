@@ -55,24 +55,6 @@ struct SelfCollisionParamsHost {
 };
 static_assert(sizeof(SelfCollisionParamsHost) == 32);
 
-template <typename T>
-bool descriptor_has(uint32_t struct_size, size_t offset) {
-    return struct_size >= offset + sizeof(T);
-}
-
-template <typename T>
-T descriptor_value(const void* descriptor, uint32_t struct_size, size_t offset, T fallback = T{}) {
-    if (!descriptor || !descriptor_has<T>(struct_size, offset)) return fallback;
-    T value{};
-    std::memcpy(&value, static_cast<const uint8_t*>(descriptor) + offset, sizeof(T));
-    return value;
-}
-
-template <typename T>
-const T* descriptor_ptr(const void* descriptor, uint32_t struct_size, size_t offset) {
-    return descriptor_value<const T*>(descriptor, struct_size, offset, nullptr);
-}
-
 uint32_t shader_force_kind(XpbdForceFieldType type) {
     switch (type) {
         case XPBD_FORCE_DIRECTIONAL: return 1u; // Wind
@@ -159,15 +141,14 @@ void apply_weight_maps(
     const XpbdClothDesc* cloth,
     const XpbdHairDesc* hair
 ) {
-    const uint32_t render_count = out.render_vertex_count;
     const uint32_t sim_count = static_cast<uint32_t>(out.topology.num_sim_verts);
-    const float* stretch = cloth ? descriptor_ptr<float>(cloth, cloth->struct_size, offsetof(XpbdClothDesc, stretch_weights)) : nullptr;
-    const float* bend = cloth ? descriptor_ptr<float>(cloth, cloth->struct_size, offsetof(XpbdClothDesc, bend_weights)) : nullptr;
-    const float* friction = cloth ? descriptor_ptr<float>(cloth, cloth->struct_size, offsetof(XpbdClothDesc, friction_weights)) : nullptr;
-    const float* thickness = cloth ? descriptor_ptr<float>(cloth, cloth->struct_size, offsetof(XpbdClothDesc, thickness_weights)) : nullptr;
-    const float* mass = cloth ? descriptor_ptr<float>(cloth, cloth->struct_size, offsetof(XpbdClothDesc, mass_weights)) : nullptr;
-    const float* shrink = cloth ? descriptor_ptr<float>(cloth, cloth->struct_size, offsetof(XpbdClothDesc, shrink_weights)) : nullptr;
-    const float* hair_radii = hair ? descriptor_ptr<float>(hair, hair->struct_size, offsetof(XpbdHairDesc, radii)) : nullptr;
+    const float* stretch = cloth ? cloth->stretch_weights : nullptr;
+    const float* bend = cloth ? cloth->bend_weights : nullptr;
+    const float* friction = cloth ? cloth->friction_weights : nullptr;
+    const float* thickness = cloth ? cloth->thickness_weights : nullptr;
+    const float* mass = cloth ? cloth->mass_weights : nullptr;
+    const float* shrink = cloth ? cloth->shrink_weights : nullptr;
+    const float* hair_radii = hair ? hair->radii : nullptr;
     for (uint32_t i = 0; i < sim_count; ++i) {
         const uint32_t render = (i < out.topology.sim_to_render_rep.size() && out.topology.sim_to_render_rep[i] >= 0)
             ? static_cast<uint32_t>(out.topology.sim_to_render_rep[i]) : i;
@@ -185,7 +166,6 @@ void apply_weight_maps(
             (void)shrink_scale;
         }
     }
-    (void)render_count;
 }
 
 } // namespace
@@ -292,34 +272,26 @@ bool ClothHairModule::build_self_hash(const XpbdModuleContext& ctx, std::string&
 }
 
 bool ClothHairModule::prepare_cloth(const XpbdClothDesc& desc, PreparedClothHair& out, std::string& err) const {
-    const uint32_t render_count = descriptor_has<uint32_t>(desc.struct_size, offsetof(XpbdClothDesc, render_vertex_count)) && desc.render_vertex_count > 0
-        ? desc.render_vertex_count : desc.vertex_count;
-    const uint32_t triangle_count = descriptor_has<uint32_t>(desc.struct_size, offsetof(XpbdClothDesc, triangle_count)) ? desc.triangle_count : 0u;
-    const uint32_t* triangles = descriptor_ptr<uint32_t>(&desc, desc.struct_size, offsetof(XpbdClothDesc, triangle_indices));
+    const uint32_t render_count = desc.render_vertex_count > 0 ? desc.render_vertex_count : desc.vertex_count;
     if (render_count == 0 || !desc.positions_xyz) {
         err = "Cloth requires a non-empty positions_xyz stream";
         return false;
     }
-    if (triangle_count == 0 || !triangles) {
+    if (desc.triangle_count == 0 || !desc.triangle_indices) {
         set_default_topology(out, render_count, desc.positions_xyz, desc.inverse_masses);
         out.has_topology = false;
         fill_sim_velocities(out, desc.velocities_xyz);
-        const float* pins = descriptor_ptr<float>(&desc, desc.struct_size, offsetof(XpbdClothDesc, pin_weights));
-        if (pins) out.topology.sim_pin.assign(pins, pins + render_count);
+        if (desc.pin_weights) out.topology.sim_pin.assign(desc.pin_weights, desc.pin_weights + render_count);
         apply_weight_maps(out, &desc, nullptr);
         return true;
     }
 
-    const uint32_t sew_count = descriptor_has<uint32_t>(desc.struct_size, offsetof(XpbdClothDesc, sewing_edge_count)) ? desc.sewing_edge_count : 0u;
-    const uint32_t* sew_edges = descriptor_ptr<uint32_t>(&desc, desc.struct_size, offsetof(XpbdClothDesc, sewing_edge_indices));
-    const float* pins = descriptor_ptr<float>(&desc, desc.struct_size, offsetof(XpbdClothDesc, pin_weights));
-    float weld_tolerance = descriptor_has<float>(desc.struct_size, offsetof(XpbdClothDesc, weld_tolerance)) ? desc.weld_tolerance : 0.0f;
-    if (weld_tolerance < 0.0f) weld_tolerance = 0.0f;
+    float weld_tolerance = std::max(0.0f, desc.weld_tolerance);
     if (!prepare_cloth_topology(
             static_cast<int>(render_count), desc.positions_xyz,
-            static_cast<int>(triangle_count), reinterpret_cast<const int*>(triangles),
-            static_cast<int>(sew_count), reinterpret_cast<const int*>(sew_edges), pins,
-            1, nullptr, nullptr, &weld_tolerance, out.topology, err)) {
+            static_cast<int>(desc.triangle_count), reinterpret_cast<const int*>(desc.triangle_indices),
+            static_cast<int>(desc.sewing_edge_count), reinterpret_cast<const int*>(desc.sewing_edge_indices),
+            desc.pin_weights, 1, nullptr, nullptr, &weld_tolerance, out.topology, err)) {
         return false;
     }
     out.render_vertex_count = render_count;
@@ -339,31 +311,21 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
         err = "Hair requires a non-empty positions_xyz stream";
         return false;
     }
-    if (!descriptor_has<uint32_t>(desc.struct_size, offsetof(XpbdHairDesc, strand_count))) {
-        set_default_topology(out, desc.point_count, desc.positions_xyz, desc.inverse_masses);
-        out.has_topology = false;
-        fill_sim_velocities(out, desc.velocities_xyz);
-        return true;
-    }
-    const uint32_t segment_count = descriptor_value<uint32_t>(&desc, desc.struct_size, offsetof(XpbdHairDesc, segment_count), 0u);
-    const uint32_t* segment_indices = descriptor_ptr<uint32_t>(&desc, desc.struct_size, offsetof(XpbdHairDesc, segment_indices));
-    const uint32_t strand_count = descriptor_value<uint32_t>(&desc, desc.struct_size, offsetof(XpbdHairDesc, strand_count), 0u);
-    const uint32_t* strand_offsets = descriptor_ptr<uint32_t>(&desc, desc.struct_size, offsetof(XpbdHairDesc, strand_offsets));
     std::vector<uint32_t> raw_segments;
     std::vector<int> render_garment_ids(desc.point_count, 0);
-    if (segment_count > 0 && segment_indices) {
-        raw_segments.reserve(static_cast<size_t>(segment_count) * 3u);
-        for (uint32_t s = 0; s < segment_count; ++s) {
-            const uint32_t i0 = segment_indices[s * 2u + 0u];
-            const uint32_t i1 = segment_indices[s * 2u + 1u];
+    if (desc.segment_count > 0 && desc.segment_indices) {
+        raw_segments.reserve(static_cast<size_t>(desc.segment_count) * 3u);
+        for (uint32_t s = 0; s < desc.segment_count; ++s) {
+            const uint32_t i0 = desc.segment_indices[s * 2u + 0u];
+            const uint32_t i1 = desc.segment_indices[s * 2u + 1u];
             raw_segments.push_back(i0);
             raw_segments.push_back(i1);
             raw_segments.push_back(i1);
         }
-    } else if (strand_count > 0 && strand_offsets) {
-        for (uint32_t s = 0; s < strand_count; ++s) {
-            const uint32_t begin = strand_offsets[s];
-            const uint32_t end = strand_offsets[s + 1u];
+    } else if (desc.strand_count > 0 && desc.strand_offsets) {
+        for (uint32_t s = 0; s < desc.strand_count; ++s) {
+            const uint32_t begin = desc.strand_offsets[s];
+            const uint32_t end = desc.strand_offsets[s + 1u];
             for (uint32_t i = begin; i + 1u < end; ++i) {
                 raw_segments.push_back(i);
                 raw_segments.push_back(i + 1u);
@@ -371,25 +333,20 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
             }
             for (uint32_t i = begin; i < end && i < desc.point_count; ++i) render_garment_ids[i] = static_cast<int>(s);
         }
-    } else {
-        for (uint32_t i = 0; i + 1u < desc.point_count; ++i) {
-            raw_segments.push_back(i);
-            raw_segments.push_back(i + 1u);
-            raw_segments.push_back(i + 1u);
-        }
     }
     if (raw_segments.empty()) {
         set_default_topology(out, desc.point_count, desc.positions_xyz, desc.inverse_masses);
         out.has_topology = false;
         fill_sim_velocities(out, desc.velocities_xyz);
+        if (desc.pin_weights) out.topology.sim_pin.assign(desc.pin_weights, desc.pin_weights + desc.point_count);
+        apply_weight_maps(out, nullptr, &desc);
         return true;
     }
-    const float* pins = descriptor_ptr<float>(&desc, desc.struct_size, offsetof(XpbdHairDesc, pin_weights));
     if (!prepare_cloth_topology(
             static_cast<int>(desc.point_count), desc.positions_xyz,
             static_cast<int>(raw_segments.size() / 3u), reinterpret_cast<const int*>(raw_segments.data()),
-            0, nullptr, pins,
-            std::max(1u, strand_count), render_garment_ids.data(), nullptr, nullptr, out.topology, err)) {
+            0, nullptr, desc.pin_weights,
+            std::max(1u, desc.strand_count), render_garment_ids.data(), nullptr, nullptr, out.topology, err)) {
         return false;
     }
     out.render_vertex_count = desc.point_count;
@@ -401,9 +358,8 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
     out.has_topology = true;
     fill_sim_velocities(out, desc.velocities_xyz);
     apply_weight_maps(out, nullptr, &desc);
-    const float root_stiffness = descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdHairDesc, root_stiffness), 0.0f);
-    if (!pins && root_stiffness > 0.0f && !out.topology.sim_pin.empty()) {
-        out.topology.sim_pin[0] = std::clamp(root_stiffness, 0.0f, 1.0f);
+    if (!desc.pin_weights && desc.root_stiffness > 0.0f && !out.topology.sim_pin.empty()) {
+        out.topology.sim_pin[0] = std::clamp(desc.root_stiffness, 0.0f, 1.0f);
     }
     return true;
 }
@@ -482,10 +438,6 @@ bool ClothHairModule::add_entity(
         err = "cloth_hair add_entity called before module registration";
         return false;
     }
-    // Phase 0 descriptors intentionally contain only a particle stream. Keep
-    // those entities on the smoke module path; Phase 1A simulation starts when
-    // topology (cloth faces, sewing, or hair segments) is supplied.
-    if (!prepared.has_topology) return true;
     ClothHairEntityState state{};
     state.id = id;
     state.kind = kind;
@@ -498,37 +450,32 @@ bool ClothHairModule::add_entity(
     state.phase_mask = kind == XPBD_ENTITY_HAIR ? XPBD_PHASE_HAIR : XPBD_PHASE_CLOTH;
     if (cloth_desc) {
         state.flags = cloth_desc->flags;
-        state.compliance = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, stretch_compliance)) ? cloth_desc->stretch_compliance : 1e-6f;
-        state.bend_compliance = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, bend_compliance)) ? cloth_desc->bend_compliance : 1e-4f;
-        state.sew_compliance = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, sew_compliance)) ? cloth_desc->sew_compliance : 1e-5f;
-        state.pin_compliance = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, pin_compliance)) ? cloth_desc->pin_compliance : 1e-5f;
-        state.damping = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, constraint_damping)) ? cloth_desc->constraint_damping : 0.0f;
-        state.thickness = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, thickness)) && cloth_desc->thickness > 0.0f ? cloth_desc->thickness : 0.0035f;
-        state.friction = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, friction)) ? cloth_desc->friction : 0.0f;
-        state.tether_max_scale = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, tether_max_scale)) ? cloth_desc->tether_max_scale : 1.0f;
-        state.tether_stiffness = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, tether_stiffness)) ? cloth_desc->tether_stiffness : 0.0f;
-        state.volume_compliance = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, volume_compliance)) ? cloth_desc->volume_compliance : -1.0f;
-        state.volume_scale = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, volume_scale)) && cloth_desc->volume_scale > 0.0f ? cloth_desc->volume_scale : 1.0f;
-        state.pressure = descriptor_has<float>(cloth_desc->struct_size, offsetof(XpbdClothDesc, pressure)) ? cloth_desc->pressure : 0.0f;
-        state.air_drag = descriptor_value<float>(cloth_desc, cloth_desc->struct_size, offsetof(XpbdClothDesc, air_drag), 0.0f);
-        state.air_lift = descriptor_value<float>(cloth_desc, cloth_desc->struct_size, offsetof(XpbdClothDesc, air_lift), 0.0f);
+        state.compliance = cloth_desc->stretch_compliance;
+        state.bend_compliance = cloth_desc->bend_compliance;
+        state.sew_compliance = cloth_desc->sew_compliance;
+        state.pin_compliance = cloth_desc->pin_compliance;
+        state.damping = cloth_desc->constraint_damping;
+        state.thickness = cloth_desc->thickness > 0.0f ? cloth_desc->thickness : 0.0035f;
+        state.friction = cloth_desc->friction;
+        state.tether_max_scale = cloth_desc->tether_max_scale > 0.0f ? cloth_desc->tether_max_scale : 1.0f;
+        state.tether_stiffness = cloth_desc->tether_stiffness;
+        state.volume_compliance = cloth_desc->volume_compliance;
+        state.volume_scale = cloth_desc->volume_scale > 0.0f ? cloth_desc->volume_scale : 1.0f;
+        state.pressure = cloth_desc->pressure;
+        state.air_drag = cloth_desc->air_drag;
+        state.air_lift = cloth_desc->air_lift;
     } else if (hair_desc) {
         state.flags = hair_desc->flags;
         state.compliance = 1e-6f;
         state.bend_compliance = 1e-4f;
-        state.damping = descriptor_has<float>(hair_desc->struct_size, offsetof(XpbdHairDesc, constraint_damping)) ? hair_desc->constraint_damping : 0.0f;
-        state.friction = descriptor_has<float>(hair_desc->struct_size, offsetof(XpbdHairDesc, friction)) ? hair_desc->friction : 0.0f;
-        state.thickness = descriptor_has<float>(hair_desc->struct_size, offsetof(XpbdHairDesc, thickness)) && hair_desc->thickness > 0.0f ? hair_desc->thickness : 0.001f;
-        const float self_radius = descriptor_value<float>(hair_desc, hair_desc->struct_size, offsetof(XpbdHairDesc, self_collision_radius), 0.0f);
-        if (self_radius > 0.0f) state.thickness = self_radius;
-        state.tether_max_scale = descriptor_has<float>(hair_desc->struct_size, offsetof(XpbdHairDesc, tether_max_scale)) ? hair_desc->tether_max_scale : 1.0f;
-        state.tether_stiffness = descriptor_has<float>(hair_desc->struct_size, offsetof(XpbdHairDesc, tether_stiffness)) ? hair_desc->tether_stiffness : 0.0f;
-        state.tether_stiffness = std::max(
-            state.tether_stiffness,
-            descriptor_value<float>(hair_desc, hair_desc->struct_size, offsetof(XpbdHairDesc, shape_retention), 0.0f)
-        );
-        state.air_drag = descriptor_value<float>(hair_desc, hair_desc->struct_size, offsetof(XpbdHairDesc, air_drag), 0.0f);
-        state.air_lift = descriptor_value<float>(hair_desc, hair_desc->struct_size, offsetof(XpbdHairDesc, air_lift), 0.0f);
+        state.damping = hair_desc->constraint_damping;
+        state.friction = hair_desc->friction;
+        state.thickness = hair_desc->thickness > 0.0f ? hair_desc->thickness : 0.001f;
+        if (hair_desc->self_collision_radius > 0.0f) state.thickness = hair_desc->self_collision_radius;
+        state.tether_max_scale = hair_desc->tether_max_scale > 0.0f ? hair_desc->tether_max_scale : 1.0f;
+        state.tether_stiffness = std::max(hair_desc->tether_stiffness, hair_desc->shape_retention);
+        state.air_drag = hair_desc->air_drag;
+        state.air_lift = hair_desc->air_lift;
     }
     if (state.compliance <= 0.0f) state.compliance = 1e-8f;
 
@@ -723,6 +670,8 @@ bool ClothHairModule::dispatch_entity(
     uint32_t thread_count,
     std::string& err
 ) {
+    (void)entity;
+    if (thread_count == 0u) return true;
     if (!pipeline) {
         err = "Missing Cloth/Hair Slang pipeline";
         return false;

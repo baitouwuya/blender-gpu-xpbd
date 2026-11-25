@@ -160,6 +160,7 @@ class StepParams(ctypes.Structure):
         ("dt", ctypes.c_float),
         ("substeps", ctypes.c_uint32),
         ("solver_iterations", ctypes.c_uint32),
+        ("self_collision_interval", ctypes.c_uint32),
     ]
 
 
@@ -234,8 +235,8 @@ def create_world(lib: ctypes.CDLL, backend: int, gravity=(0.0, 0.0, -9.81), capa
     return world
 
 
-def step(lib: ctypes.CDLL, world: int, dt=1.0 / 60.0, substeps=2, iterations=4) -> StepStats:
-    params = StepParams(ctypes.sizeof(StepParams), 0, dt, substeps, iterations)
+def step(lib: ctypes.CDLL, world: int, dt=1.0 / 60.0, substeps=2, iterations=4, self_collision_interval=1) -> StepStats:
+    params = StepParams(ctypes.sizeof(StepParams), 0, dt, substeps, iterations, self_collision_interval)
     stats = StepStats()
     stats.struct_size = ctypes.sizeof(StepStats)
     assert lib.xpbd_world_step(world, ctypes.byref(params), ctypes.byref(stats)) == STATUS_OK, last_error(lib)
@@ -554,9 +555,6 @@ def run_m5_performance_benchmark() -> None:
         return
     import numpy as np
 
-    sys.path.insert(0, str((ROOT / "addon" / "gpu_xpbd_cloth").resolve()))
-    from core.binding import GpuClothSolver, GpuXpbdParams  # type: ignore[import-not-found]
-
     def grid(size: int):
         axis = np.linspace(-1.0, 1.0, size, dtype=np.float32)
         xx, yy = np.meshgrid(axis, axis, indexing="xy")
@@ -568,31 +566,7 @@ def run_m5_performance_benchmark() -> None:
                 triangles.extend((i, i + 1, i + size, i + 1, i + size + 1, i + size))
         return vertices, np.asarray(triangles, dtype=np.int32).reshape(-1, 3)
 
-    def old_cloth(size: int) -> tuple[float, list[float]]:
-        vertices, triangles = grid(size)
-        pins = np.zeros(vertices.shape[0], dtype=np.float32)
-        pins[:size] = 1.0
-        with GpuClothSolver(vertices, triangles, pin_weights=pins, backend="METAL") as solver:
-            params = GpuXpbdParams()
-            params.substeps = 2
-            params.constraint_iters = 3
-            params.frame_dt = 1.0 / 60.0
-            params.gravity[:] = (0.0, 0.0, -9.81)
-            params.enable_ground = 1
-            params.ground_z = 0.0
-            params.enable_tether = 1
-            params.tether_stiffness = 0.8
-            params.tether_max_scale = 2.0
-            params.hard_pin_mode = 1
-            solver.set_params(params)
-            samples = []
-            for _ in range(4):
-                t0 = time.perf_counter()
-                solver.step_frame(vertices)
-                samples.append((time.perf_counter() - t0) * 1000.0)
-            return float(statistics.median(samples[1:])), samples
-
-    def new_cloth(size: int) -> tuple[float, list[float]]:
+    def bench_cloth(size: int) -> tuple[float, list[float]]:
         vertices, triangles = grid(size)
         pins = np.zeros(vertices.shape[0], dtype=np.float32)
         pins[:size] = 1.0
@@ -620,16 +594,13 @@ def run_m5_performance_benchmark() -> None:
 
     results = []
     for size in (101, 201, 331):
-        old_ms, old_samples = old_cloth(size)
-        new_ms, new_samples = new_cloth(size)
+        world_ms, world_samples = bench_cloth(size)
         results.append({
             "workload": f"cloth_{size * size}",
-            "baseline_ms": old_ms,
-            "world_ms": new_ms,
-            "ratio": new_ms / old_ms,
-            "baseline_samples": old_samples,
-            "world_samples": new_samples,
+            "world_ms": world_ms,
+            "world_samples": world_samples,
         })
+
     def strands(count: int, points_per_strand: int = 10):
         total = count * points_per_strand
         vertices = np.zeros((total, 3), dtype=np.float32)
@@ -647,31 +618,7 @@ def run_m5_performance_benchmark() -> None:
                 segments.extend((base + point, base + point + 1))
         return vertices, pins, offsets, np.asarray(segments, dtype=np.uint32)
 
-    def old_hair(count: int) -> tuple[float, list[float]]:
-        vertices, pins, offsets, segments = strands(count)
-        triangles = np.column_stack((segments[0::2], segments[1::2], segments[1::2])).astype(np.int32)
-        with GpuClothSolver(vertices, triangles, pin_weights=pins, backend="METAL") as solver:
-            params = GpuXpbdParams()
-            params.substeps = 2
-            params.constraint_iters = 3
-            params.frame_dt = 1.0 / 60.0
-            params.gravity[:] = (0.0, 0.0, -9.81)
-            params.enable_ground = 1
-            params.ground_z = 0.0
-            params.enable_tether = 1
-            params.tether_stiffness = 0.7
-            params.tether_max_scale = 2.0
-            params.hard_pin_mode = 1
-            params.cloth_thickness = 0.01
-            solver.set_params(params)
-            samples = []
-            for _ in range(4):
-                t0 = time.perf_counter()
-                solver.step_frame(vertices)
-                samples.append((time.perf_counter() - t0) * 1000.0)
-            return float(statistics.median(samples[1:])), samples
-
-    def new_hair(count: int) -> tuple[float, list[float]]:
+    def bench_hair(count: int) -> tuple[float, list[float]]:
         vertices, pins, offsets, segments = strands(count)
         total = int(vertices.shape[0])
         world_lib = load_library()
@@ -714,17 +661,13 @@ def run_m5_performance_benchmark() -> None:
             world_lib.xpbd_world_destroy(world)
 
     for count in (1000, 4000, 10900):
-        old_ms, old_samples = old_hair(count)
-        new_ms, new_samples = new_hair(count)
+        world_ms, world_samples = bench_hair(count)
         results.append({
             "workload": f"hair_{count * 10}",
-            "baseline_ms": old_ms,
-            "world_ms": new_ms,
-            "ratio": new_ms / old_ms,
-            "baseline_samples": old_samples,
-            "world_samples": new_samples,
+            "world_ms": world_ms,
+            "world_samples": world_samples,
         })
-    print("M5_AB_JSON:" + json.dumps(results))
+    print("UNIFIED_V1_BENCH_JSON:" + json.dumps(results))
 
 
 def main() -> int:

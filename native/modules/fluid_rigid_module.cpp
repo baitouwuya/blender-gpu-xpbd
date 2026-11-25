@@ -36,19 +36,6 @@ constexpr uint32_t KERNEL_FLUID_BODY_RESET = 51u;
 
 constexpr uint32_t FLUID_MAX_GRID_CELLS = 4194304u;
 
-template <typename T>
-bool descriptor_has(uint32_t struct_size, size_t offset) {
-    return struct_size >= offset + sizeof(T);
-}
-
-template <typename T>
-T descriptor_value(const void* descriptor, uint32_t struct_size, size_t offset, T fallback = T{}) {
-    if (!descriptor || !descriptor_has<T>(struct_size, offset)) return fallback;
-    T value{};
-    std::memcpy(&value, static_cast<const uint8_t*>(descriptor) + offset, sizeof(T));
-    return value;
-}
-
 bool ensure_buffer(rhi::RhiDevice& dev, rhi::RhiBuffer& buffer, size_t bytes, const char* label, std::string& err) {
     if (buffer.valid() && buffer.byte_size >= bytes) return true;
     dev.destroy_buffer(buffer);
@@ -106,47 +93,42 @@ bool FluidRigidModule::add_entity(XpbdEntityId id, uint32_t particle_offset, con
     }
     FluidRigidEntityState state{};
     state.id = id;
-    state.phase1b_enabled = desc.struct_size > 40u;
     state.particle_offset = particle_offset;
     state.particle_count = desc.particle_count;
     state.particle_radius = desc.particle_radius > 0.0f ? desc.particle_radius : 0.02f;
     state.rest_density = desc.rest_density > 0.0f ? desc.rest_density : 1.0f;
-    state.compliance = descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, compliance), 0.0f);
-    state.viscosity = std::clamp(descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, viscosity), 0.0f), 0.0f, 1.0f);
-    state.vorticity = std::max(0.0f, descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, vorticity), 0.0f));
-    state.pair_separation = descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, pair_separation), state.particle_radius * 0.35f);
-    state.xsph_blend = std::clamp(descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, xsph_blend), state.viscosity), 0.0f, 1.0f);
-    state.surface_tension = std::max(0.0f, descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, surface_tension), 0.0f));
-    state.obstacle_margin = std::max(0.0f, descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, obstacle_margin), 0.0f));
-    state.obstacle_friction = std::clamp(descriptor_value<float>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, obstacle_friction), 0.0f), 0.0f, 1.0f);
+    state.compliance = std::max(0.0f, desc.compliance);
+    state.viscosity = std::clamp(desc.viscosity, 0.0f, 1.0f);
+    state.vorticity = std::max(0.0f, desc.vorticity);
+    state.pair_separation = desc.pair_separation > 0.0f ? desc.pair_separation : (state.particle_radius * 0.35f);
+    state.xsph_blend = std::clamp(desc.xsph_blend, 0.0f, 1.0f);
+    state.surface_tension = std::max(0.0f, desc.surface_tension);
+    state.obstacle_margin = std::max(0.0f, desc.obstacle_margin);
+    state.obstacle_friction = std::clamp(desc.obstacle_friction, 0.0f, 1.0f);
 
-    if (descriptor_has<float[3]>(desc.struct_size, offsetof(XpbdFluidDesc, domain_lower))) {
-        std::memcpy(state.domain_lower, desc.domain_lower, sizeof(state.domain_lower));
-        std::memcpy(state.domain_upper, desc.domain_upper, sizeof(state.domain_upper));
-        if (!(state.domain_lower[0] < state.domain_upper[0] && state.domain_lower[1] < state.domain_upper[1] && state.domain_lower[2] < state.domain_upper[2])) {
-            state.domain_lower[0] = state.domain_lower[1] = state.domain_lower[2] = -1.0e6f;
-            state.domain_upper[0] = state.domain_upper[1] = state.domain_upper[2] = 1.0e6f;
-        }
-        std::memcpy(state.initial_velocity, desc.initial_velocity, sizeof(state.initial_velocity));
+    std::memcpy(state.domain_lower, desc.domain_lower, sizeof(state.domain_lower));
+    std::memcpy(state.domain_upper, desc.domain_upper, sizeof(state.domain_upper));
+    if (!(state.domain_lower[0] < state.domain_upper[0] && state.domain_lower[1] < state.domain_upper[1] && state.domain_lower[2] < state.domain_upper[2])) {
+        state.domain_lower[0] = state.domain_lower[1] = state.domain_lower[2] = -1.0e6f;
+        state.domain_upper[0] = state.domain_upper[1] = state.domain_upper[2] = 1.0e6f;
     }
+    std::memcpy(state.initial_velocity, desc.initial_velocity, sizeof(state.initial_velocity));
 
-    const uint32_t emitter_count = descriptor_value<uint32_t>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, emitter_count), 0u);
-    const auto* emitters = descriptor_value<const XpbdFluidEmitterSample*>(
-        &desc, desc.struct_size, offsetof(XpbdFluidDesc, emitters), nullptr);
-    if (emitter_count > 0u && !emitters) {
+    if (desc.emitter_count > 0u && !desc.emitters) {
         err = "Fluid emitter count is non-zero but emitter buffer is null";
         return false;
     }
-    if (emitters) state.emitters.assign(emitters, emitters + emitter_count);
+    if (desc.emitters && desc.emitter_count > 0u) {
+        state.emitters.assign(desc.emitters, desc.emitters + desc.emitter_count);
+    }
 
-    const uint32_t outflow_count = descriptor_value<uint32_t>(&desc, desc.struct_size, offsetof(XpbdFluidDesc, outflow_count), 0u);
-    const auto* outflows = descriptor_value<const XpbdFluidOutflow*>(
-        &desc, desc.struct_size, offsetof(XpbdFluidDesc, outflows), nullptr);
-    if (outflow_count > 0u && !outflows) {
+    if (desc.outflow_count > 0u && !desc.outflows) {
         err = "Fluid outflow count is non-zero but outflow buffer is null";
         return false;
     }
-    if (outflows) state.outflows.assign(outflows, outflows + outflow_count);
+    if (desc.outflows && desc.outflow_count > 0u) {
+        state.outflows.assign(desc.outflows, desc.outflows + desc.outflow_count);
+    }
 
     entities_[id] = std::move(state);
     entity_order_.push_back(id);
@@ -163,20 +145,14 @@ bool FluidRigidModule::remove_entity(XpbdEntityId id) {
     return true;
 }
 
-bool FluidRigidModule::has_phase1b_entity() const {
-    for (const auto& [id, state] : entities_) {
-        (void)id;
-        if (state.phase1b_enabled) return true;
-    }
-    return false;
+bool FluidRigidModule::has_fluid_entity() const {
+    return !entities_.empty();
 }
 
 float FluidRigidModule::active_particle_radius() const {
     for (XpbdEntityId id : entity_order_) {
         auto it = entities_.find(id);
-        if (it != entities_.end() && it->second.phase1b_enabled) {
-            return it->second.particle_radius;
-        }
+        if (it != entities_.end()) return it->second.particle_radius;
     }
     return 0.02f;
 }
@@ -184,9 +160,7 @@ float FluidRigidModule::active_particle_radius() const {
 float FluidRigidModule::active_rest_density() const {
     for (XpbdEntityId id : entity_order_) {
         auto it = entities_.find(id);
-        if (it != entities_.end() && it->second.phase1b_enabled) {
-            return it->second.rest_density;
-        }
+        if (it != entities_.end()) return it->second.rest_density;
     }
     return 1000.0f;
 }
@@ -196,7 +170,7 @@ void FluidRigidModule::active_domain_bounds(float out_min[3], float out_max[3]) 
     out_max[0] = out_max[1] = out_max[2] = 1.0e6f;
     for (XpbdEntityId id : entity_order_) {
         auto it = entities_.find(id);
-        if (it != entities_.end() && it->second.phase1b_enabled) {
+        if (it != entities_.end()) {
             std::memcpy(out_min, it->second.domain_lower, 3u * sizeof(float));
             std::memcpy(out_max, it->second.domain_upper, 3u * sizeof(float));
             return;
@@ -215,7 +189,7 @@ bool FluidRigidModule::ensure_buffers(std::string& err) {
     const FluidRigidEntityState* grid_state = nullptr;
     for (XpbdEntityId id : entity_order_) {
         auto it = entities_.find(id);
-        if (it != entities_.end() && it->second.phase1b_enabled) {
+        if (it != entities_.end()) {
             grid_state = &it->second;
             break;
         }
@@ -252,7 +226,6 @@ bool FluidRigidModule::upload_emitters_and_outflows(std::string& err) {
     for (XpbdEntityId id : entity_order_) {
         const auto it = entities_.find(id);
         if (it == entities_.end()) continue;
-        if (!it->second.phase1b_enabled) continue;
         for (const XpbdFluidEmitterSample& sample : it->second.emitters) {
             emitter_data.push_back(core::Float4{sample.position[0], sample.position[1], sample.position[2], it->second.particle_radius});
             emitter_data.push_back(core::Float4{sample.velocity[0], sample.velocity[1], sample.velocity[2], 0.0f});
@@ -302,11 +275,11 @@ FluidParamsHost FluidRigidModule::make_params(const XpbdModuleContext& ctx, uint
     params.gravity_x = ctx.gravity[0];
     params.gravity_y = ctx.gravity[1];
     params.gravity_z = ctx.gravity[2];
-    if (!has_phase1b_entity()) return params;
+    if (!has_fluid_entity()) return params;
     auto it = entities_.end();
     for (XpbdEntityId id : entity_order_) {
         auto candidate = entities_.find(id);
-        if (candidate != entities_.end() && candidate->second.phase1b_enabled) { it = candidate; break; }
+        if (candidate != entities_.end()) { it = candidate; break; }
     }
     if (it == entities_.end()) return params;
     const FluidRigidEntityState& state = it->second;
@@ -391,7 +364,7 @@ bool FluidRigidModule::refresh_sorted(const FluidParamsHost& params, std::string
 }
 
 bool FluidRigidModule::on_frame_prep(XpbdModuleContext& ctx, std::string& err) {
-    if (!has_phase1b_entity()) return true;
+    if (!has_fluid_entity()) return true;
     if (!ensure_buffers(err) || !upload_emitters_and_outflows(err) || !initialize_free_list(err)) return false;
     if (force_fields_ && ctx.force_fields && !force_fields_->upload(*device_, *ctx.force_fields, err)) return false;
     if (shared_bvh_ && !shared_bvh_->empty() && !shared_bvh_->upload(*device_, err)) return false;
@@ -400,8 +373,8 @@ bool FluidRigidModule::on_frame_prep(XpbdModuleContext& ctx, std::string& err) {
 
 bool FluidRigidModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
     const FluidParamsHost params = make_params(ctx, ctx.substep_index);
-    if (!has_phase1b_entity() && params.rigid_count == 0u) return true;
-    if (!has_phase1b_entity()) {
+    if (!has_fluid_entity() && params.rigid_count == 0u) return true;
+    if (!has_fluid_entity()) {
         const rhi::RhiBuffer body_buffers[9] = {
             particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
             rigids_->states, rigids_->sdf_pool, rigids_->schur_A, rigids_->schur_g, rigids_->drag_impulse,
@@ -440,13 +413,13 @@ bool FluidRigidModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
 }
 
 bool FluidRigidModule::on_broadphase(XpbdModuleContext& ctx, std::string& err) {
-    if (!has_phase1b_entity()) return true;
+    if (!has_fluid_entity()) return true;
     const FluidParamsHost params = make_params(ctx, ctx.substep_index);
     return rebuild_grid(params, err);
 }
 
 bool FluidRigidModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::string& err) {
-    if (!has_phase1b_entity()) return true;
+    if (!has_fluid_entity()) return true;
     const FluidParamsHost params = make_params(ctx, ctx.substep_index);
     if (iter > 0u && !refresh_sorted(params, err)) return false;
     const rhi::RhiBuffer density_buffers[5] = {
@@ -492,7 +465,7 @@ bool FluidRigidModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std:
 
 bool FluidRigidModule::on_post_vel(XpbdModuleContext& ctx, std::string& err) {
     FluidParamsHost params = make_params(ctx, ctx.substep_index);
-    if (!has_phase1b_entity()) {
+    if (!has_fluid_entity()) {
         if (ctx.coupling_rigid_active && params.rigid_count > 0u) {
             const rhi::RhiBuffer body_buffers[9] = {
                 particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
@@ -563,12 +536,9 @@ bool FluidRigidModule::map_buffer(
     if (semantic == XPBD_BUFFER_ACTIVE) {
         out_offset = 0;
         out_bytes = static_cast<size_t>(particles_->capacity) * stride;
-    } else if (it->second.phase1b_enabled) {
-        out_offset = static_cast<size_t>(it->second.particle_offset) * stride;
-        out_bytes = static_cast<size_t>(particles_->capacity - it->second.particle_offset) * stride;
     } else {
         out_offset = static_cast<size_t>(it->second.particle_offset) * stride;
-        out_bytes = static_cast<size_t>(it->second.particle_count) * stride;
+        out_bytes = static_cast<size_t>(particles_->capacity - it->second.particle_offset) * stride;
     }
     return true;
 }

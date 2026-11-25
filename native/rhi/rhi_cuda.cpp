@@ -2,7 +2,7 @@
 // Unified XPBD Multi-Physics Engine (v1.0) — NVIDIA CUDA Driver API Compute RHI
 //
 // Zero CUDA Toolkit runtime dependency:
-//   - Dynamically loads nvcuda.dll / libcuda.so.1 via native/cuda_driver.h
+//   - Dynamically loads nvcuda.dll / libcuda.so.1 via native/rhi/cuda_driver.h
 //   - Loads embedded PTX/CUBIN modules via cuModuleLoadData (with reflected SLANG_globalParams
 //     constant-memory binding from native/generated/world_shaders_cuda.h)
 //   - Uses Pinned Host DMA (cuMemAllocHost_v2) for mapped staging views
@@ -10,7 +10,7 @@
 
 #include "rhi.h"
 
-#include "../cuda_driver.h"
+#include "cuda_driver.h"
 #include "../generated/world_shaders_cuda.h"
 
 #include <algorithm>

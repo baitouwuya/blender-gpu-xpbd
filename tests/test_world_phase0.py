@@ -55,7 +55,8 @@ XPBD_BUFFER_RIGID_STATE = 9
 XPBD_COLLIDER_MESH = 1
 XPBD_FORCE_VORTEX = 4
 XPBD_STEP_FLAG_NONE = 0
-XPBD_STEP_FLAG_PROBE_OVERRIDE = 1
+XPBD_STEP_FLAG_PROBE_OVERRIDE = 1 << 0
+XPBD_STEP_FLAG_RHI_DIAGNOSTIC = 1 << 1
 
 
 class XpbdWorldDesc(ctypes.Structure):
@@ -82,6 +83,33 @@ class XpbdClothDesc(ctypes.Structure):
         ("positions_xyz", ctypes.POINTER(ctypes.c_float)),
         ("velocities_xyz", ctypes.POINTER(ctypes.c_float)),
         ("inverse_masses", ctypes.POINTER(ctypes.c_float)),
+        ("render_vertex_count", ctypes.c_uint32),
+        ("triangle_count", ctypes.c_uint32),
+        ("triangle_indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("sewing_edge_count", ctypes.c_uint32),
+        ("sewing_edge_indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("pin_weights", ctypes.POINTER(ctypes.c_float)),
+        ("stretch_weights", ctypes.POINTER(ctypes.c_float)),
+        ("bend_weights", ctypes.POINTER(ctypes.c_float)),
+        ("friction_weights", ctypes.POINTER(ctypes.c_float)),
+        ("thickness_weights", ctypes.POINTER(ctypes.c_float)),
+        ("mass_weights", ctypes.POINTER(ctypes.c_float)),
+        ("shrink_weights", ctypes.POINTER(ctypes.c_float)),
+        ("weld_tolerance", ctypes.c_float),
+        ("stretch_compliance", ctypes.c_float),
+        ("bend_compliance", ctypes.c_float),
+        ("sew_compliance", ctypes.c_float),
+        ("pin_compliance", ctypes.c_float),
+        ("constraint_damping", ctypes.c_float),
+        ("thickness", ctypes.c_float),
+        ("friction", ctypes.c_float),
+        ("tether_max_scale", ctypes.c_float),
+        ("tether_stiffness", ctypes.c_float),
+        ("volume_compliance", ctypes.c_float),
+        ("volume_scale", ctypes.c_float),
+        ("pressure", ctypes.c_float),
+        ("air_drag", ctypes.c_float),
+        ("air_lift", ctypes.c_float),
     ]
 
 
@@ -94,6 +122,41 @@ class XpbdHairDesc(ctypes.Structure):
         ("positions_xyz", ctypes.POINTER(ctypes.c_float)),
         ("velocities_xyz", ctypes.POINTER(ctypes.c_float)),
         ("inverse_masses", ctypes.POINTER(ctypes.c_float)),
+        ("strand_count", ctypes.c_uint32),
+        ("strand_offsets", ctypes.POINTER(ctypes.c_uint32)),
+        ("segment_count", ctypes.c_uint32),
+        ("segment_indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("radii", ctypes.POINTER(ctypes.c_float)),
+        ("pin_weights", ctypes.POINTER(ctypes.c_float)),
+        ("root_stiffness", ctypes.c_float),
+        ("shape_retention", ctypes.c_float),
+        ("tip_taper", ctypes.c_float),
+        ("self_collision_radius", ctypes.c_float),
+        ("friction", ctypes.c_float),
+        ("thickness", ctypes.c_float),
+        ("constraint_damping", ctypes.c_float),
+        ("tether_max_scale", ctypes.c_float),
+        ("tether_stiffness", ctypes.c_float),
+        ("air_drag", ctypes.c_float),
+        ("air_lift", ctypes.c_float),
+    ]
+
+
+class XpbdFluidEmitterSample(ctypes.Structure):
+    _fields_ = [
+        ("position", ctypes.c_float * 3),
+        ("velocity", ctypes.c_float * 3),
+        ("frame_start", ctypes.c_int32),
+        ("frame_end", ctypes.c_int32),
+    ]
+
+
+class XpbdFluidOutflow(ctypes.Structure):
+    _fields_ = [
+        ("center", ctypes.c_float * 3),
+        ("inverse_basis", ctypes.c_float * 9),
+        ("frame_start", ctypes.c_int32),
+        ("frame_end", ctypes.c_int32),
     ]
 
 
@@ -107,6 +170,21 @@ class XpbdFluidDesc(ctypes.Structure):
         ("velocities_xyz", ctypes.POINTER(ctypes.c_float)),
         ("particle_radius", ctypes.c_float),
         ("rest_density", ctypes.c_float),
+        ("compliance", ctypes.c_float),
+        ("viscosity", ctypes.c_float),
+        ("vorticity", ctypes.c_float),
+        ("pair_separation", ctypes.c_float),
+        ("xsph_blend", ctypes.c_float),
+        ("surface_tension", ctypes.c_float),
+        ("obstacle_margin", ctypes.c_float),
+        ("obstacle_friction", ctypes.c_float),
+        ("domain_lower", ctypes.c_float * 3),
+        ("domain_upper", ctypes.c_float * 3),
+        ("initial_velocity", ctypes.c_float * 3),
+        ("emitter_count", ctypes.c_uint32),
+        ("emitters", ctypes.POINTER(XpbdFluidEmitterSample)),
+        ("outflow_count", ctypes.c_uint32),
+        ("outflows", ctypes.POINTER(XpbdFluidOutflow)),
     ]
 
 
@@ -120,6 +198,14 @@ class XpbdRigidBodyDesc(ctypes.Structure):
         ("angular_velocity", ctypes.c_float * 3),
         ("inverse_mass", ctypes.c_float),
         ("inverse_inertia_body", ctypes.c_float * 9),
+        ("shape_type", ctypes.c_int32),
+        ("vertex_count", ctypes.c_uint32),
+        ("vertices_xyz", ctypes.POINTER(ctypes.c_float)),
+        ("triangle_count", ctypes.c_uint32),
+        ("triangle_indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("radius", ctypes.c_float),
+        ("density", ctypes.c_float),
+        ("friction", ctypes.c_float),
     ]
 
 
@@ -132,6 +218,10 @@ class XpbdColliderDesc(ctypes.Structure):
         ("vertices_xyz", ctypes.POINTER(ctypes.c_float)),
         ("position", ctypes.c_float * 3),
         ("radius", ctypes.c_float),
+        ("triangle_count", ctypes.c_uint32),
+        ("triangle_indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("margin", ctypes.c_float),
+        ("friction", ctypes.c_float),
     ]
 
 
@@ -157,6 +247,15 @@ class XpbdCouplingConfig(ctypes.Structure):
         ("damping", ctypes.c_float),
         ("max_position_correction", ctypes.c_float),
         ("wetness_mass_gain", ctypes.c_float),
+        ("fluid_cloth_compliance", ctypes.c_float),
+        ("fluid_cloth_drag", ctypes.c_float),
+        ("fluid_buoyancy", ctypes.c_float),
+        ("wetness_accumulation_rate", ctypes.c_float),
+        ("wetness_mass_multiplier", ctypes.c_float),
+        ("max_effective_mass_ratio", ctypes.c_float),
+        ("cloth_rigid_compliance", ctypes.c_float),
+        ("cloth_rigid_friction", ctypes.c_float),
+        ("max_rigid_mass_ratio", ctypes.c_float),
     ]
 
 
@@ -167,6 +266,7 @@ class XpbdStepParams(ctypes.Structure):
         ("dt", ctypes.c_float),
         ("substeps", ctypes.c_uint32),
         ("solver_iterations", ctypes.c_uint32),
+        ("self_collision_interval", ctypes.c_uint32),
     ]
 
 
@@ -331,14 +431,16 @@ def test_abi_and_runtime_deps(lib: ctypes.CDLL) -> None:
     assert lib.xpbd_world_abi_version() == XPBD_WORLD_ABI_VERSION
     expected_sizes = {
         XpbdWorldDesc: 48,
-        XpbdClothDesc: 40,
-        XpbdHairDesc: 40,
-        XpbdFluidDesc: 40,
-        XpbdRigidBodyDesc: 100,
-        XpbdColliderDesc: 40,
+        XpbdClothDesc: 192,
+        XpbdHairDesc: 136,
+        XpbdFluidEmitterSample: 32,
+        XpbdFluidOutflow: 56,
+        XpbdFluidDesc: 136,
+        XpbdRigidBodyDesc: 152,
+        XpbdColliderDesc: 64,
         XpbdForceField: 52,
-        XpbdCouplingConfig: 24,
-        XpbdStepParams: 20,
+        XpbdCouplingConfig: 60,
+        XpbdStepParams: 24,
         XpbdStepStats: 56,
         XpbdMappedView: 32,
         XpbdWorldInfo: 440,
@@ -365,11 +467,15 @@ def test_abi_and_runtime_deps(lib: ctypes.CDLL) -> None:
             )
             assert allowed, f"Forbidden external runtime dependency in dylib: {dep}"
 
-    # Verify AUTO selects Metal on macOS.
+    # Verify AUTO selects Metal on macOS and strict struct_size rejects legacy truncated descriptors.
     desc = make_world_desc(XPBD_BACKEND_AUTO)
     w = lib.xpbd_world_create(ctypes.byref(desc))
     assert w != 0, f"AUTO world create failed: {last_err(lib)}"
     try:
+        bad_cloth = XpbdClothDesc(struct_size=40)
+        assert lib.xpbd_add_cloth(w, ctypes.byref(bad_cloth)) == 0
+        assert "struct_size mismatch" in last_err(lib)
+
         info = XpbdWorldInfo()
         info.struct_size = ctypes.sizeof(XpbdWorldInfo)
         assert lib.xpbd_world_get_info(w, ctypes.byref(info)) == XPBD_STATUS_OK
@@ -378,7 +484,7 @@ def test_abi_and_runtime_deps(lib: ctypes.CDLL) -> None:
             assert info.uma_zero_copy == 1
             assert info.hot_kernel_override_active == 1
         print(
-            f"[PASS] ABI v{XPBD_WORLD_ABI_VERSION} & zero external deps | "
+            f"[PASS] ABI v{XPBD_WORLD_ABI_VERSION} & strict struct_size & zero external deps | "
             f"AUTO -> backend={info.backend} ({info.device_name.decode()}) hash=0x{info.shader_content_hash:016x}"
         )
     finally:
@@ -498,13 +604,14 @@ def run_cross_backend_scenario(lib: ctypes.CDLL, backend: int):
         )
         assert lib.xpbd_set_coupling_matrix(w, ctypes.byref(cc)) == XPBD_STATUS_OK
 
-        # Step 3 normal frames (substeps=4, dt=1/60)
+        # Step 3 RHI diagnostic frames (substeps=4, dt=1/60)
         step = XpbdStepParams(
             struct_size=ctypes.sizeof(XpbdStepParams),
-            flags=XPBD_STEP_FLAG_NONE,
+            flags=XPBD_STEP_FLAG_RHI_DIAGNOSTIC,
             dt=1.0 / 60.0,
             substeps=4,
             solver_iterations=2,
+            self_collision_interval=1,
         )
         stats = XpbdStepStats()
         stats.struct_size = ctypes.sizeof(XpbdStepStats)
@@ -517,7 +624,7 @@ def run_cross_backend_scenario(lib: ctypes.CDLL, backend: int):
         normal_accum = [float(stats.rigid_accumulator[i]) for i in range(6)]
         cloth_pos = read_mapped_float4s(lib, w, cloth_id, XPBD_BUFFER_POS)
         cloth_vel = read_mapped_float4s(lib, w, cloth_id, XPBD_BUFFER_VEL)
-        fluid_pos = read_mapped_float4s(lib, w, fluid_id, XPBD_BUFFER_POS)
+        fluid_pos = read_mapped_float4s(lib, w, fluid_id, XPBD_BUFFER_POS)[:n_fluid]
 
         # Verify pinned vertex (i=0, inv_mass=0) did NOT move, while dynamic vertex (i=1) moved accurately.
         assert abs(cloth_pos[0][0] - (-1.5)) < 1e-6 and abs(cloth_pos[0][2] - 2.5) < 1e-6
@@ -526,10 +633,11 @@ def run_cross_backend_scenario(lib: ctypes.CDLL, backend: int):
         # Now run a 0-substep-dt probe step (very tiny dt) to measure override_mode==1 delta directly.
         probe_step = XpbdStepParams(
             struct_size=ctypes.sizeof(XpbdStepParams),
-            flags=XPBD_STEP_FLAG_PROBE_OVERRIDE,
+            flags=XPBD_STEP_FLAG_RHI_DIAGNOSTIC | XPBD_STEP_FLAG_PROBE_OVERRIDE,
             dt=1e-7,
             substeps=1,
             solver_iterations=1,
+            self_collision_interval=1,
         )
         probe_stats = XpbdStepStats()
         probe_stats.struct_size = ctypes.sizeof(XpbdStepStats)
@@ -635,6 +743,9 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
 
         # 3. Grow RigidBodyPool past v0.2.6 16-body limit (to 32 rigid bodies).
         rigid_ids = []
+        sphere_radius = 0.1
+        sphere_density = 1.0
+        expected_inv_mass = 1.0 / (4.188790204786 * (sphere_radius ** 3) * sphere_density)
         for idx in range(32):
             rdesc = XpbdRigidBodyDesc(
                 struct_size=ctypes.sizeof(XpbdRigidBodyDesc),
@@ -643,8 +754,12 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
                 orientation_xyzw=(ctypes.c_float * 4)(0.0, 0.0, 0.0, 1.0),
                 linear_velocity=(ctypes.c_float * 3)(0.0, 0.0, 0.0),
                 angular_velocity=(ctypes.c_float * 3)(0.0, 0.0, 0.0),
-                inverse_mass=0.25,
+                inverse_mass=expected_inv_mass,
                 inverse_inertia_body=(ctypes.c_float * 9)(1, 0, 0, 0, 1, 0, 0, 0, 1),
+                shape_type=0,
+                radius=sphere_radius,
+                density=sphere_density,
+                friction=0.2,
             )
             rid = lib.xpbd_add_rigid_body(w, ctypes.byref(rdesc))
             assert rid != 0, f"Rigid body {idx} failed: {last_err(lib)}"
@@ -668,7 +783,7 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
             rview = XpbdMappedView()
             assert lib.xpbd_map_entity_buffer(w, rigid_ids[check_idx], XPBD_BUFFER_RIGID_STATE, ctypes.byref(rview)) == XPBD_STATUS_OK
             com = (ctypes.c_float * 4).from_address(rview.data)
-            assert abs(com[0] - float(check_idx)) < 1e-6 and abs(com[3] - 0.25) < 1e-6
+            assert abs(com[0] - float(check_idx)) < 1e-6 and abs(com[3] - expected_inv_mass) < 1e-3
             lib.xpbd_unmap_entity_buffer(w, ctypes.byref(rview))
 
         # 4. Verify UMA zero-copy mapping lifetime guard blocks step() while mapped!
@@ -679,10 +794,11 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
 
         step = XpbdStepParams(
             struct_size=ctypes.sizeof(XpbdStepParams),
-            flags=0,
+            flags=XPBD_STEP_FLAG_RHI_DIAGNOSTIC,
             dt=1.0 / 60.0,
             substeps=2,
             solver_iterations=1,
+            self_collision_interval=1,
         )
         stats = XpbdStepStats()
         stats.struct_size = ctypes.sizeof(XpbdStepStats)
@@ -735,10 +851,11 @@ def run_metal_child_probe() -> None:
 
         step = XpbdStepParams(
             struct_size=ctypes.sizeof(XpbdStepParams),
-            flags=0,
+            flags=XPBD_STEP_FLAG_RHI_DIAGNOSTIC,
             dt=1.0 / 60.0,
             substeps=2,
             solver_iterations=1,
+            self_collision_interval=1,
         )
         stats = XpbdStepStats()
         stats.struct_size = ctypes.sizeof(XpbdStepStats)

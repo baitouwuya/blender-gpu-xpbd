@@ -98,6 +98,10 @@ XPBD_COUPLING_ENABLE_FLUID_HAIR = 1 << 1
 XPBD_COUPLING_ENABLE_CLOTH_RIGID = 1 << 2
 XPBD_COUPLING_ENABLE_HAIR_RIGID = 1 << 3
 
+XPBD_STEP_FLAG_NONE = 0
+XPBD_STEP_FLAG_PROBE_OVERRIDE = 1 << 0
+XPBD_STEP_FLAG_RHI_DIAGNOSTIC = 1 << 1
+
 
 class XpbdWorldDesc(C.Structure):
     _fields_ = [
@@ -380,9 +384,14 @@ class XpbdWorldInfo(C.Structure):
 
 
 assert C.sizeof(XpbdWorldDesc) == 48
+assert C.sizeof(XpbdClothDesc) == 192
+assert C.sizeof(XpbdHairDesc) == 136
 assert C.sizeof(XpbdFluidEmitterSample) == 32
 assert C.sizeof(XpbdFluidOutflow) == 56
+assert C.sizeof(XpbdFluidDesc) == 136
+assert C.sizeof(XpbdRigidBodyDesc) == 152
 assert C.sizeof(XpbdRigidBodyGpuState) == 240
+assert C.sizeof(XpbdColliderDesc) == 64
 assert C.sizeof(XpbdForceField) == 52
 assert C.sizeof(XpbdCouplingConfig) == 60
 assert C.sizeof(XpbdStepParams) == 24

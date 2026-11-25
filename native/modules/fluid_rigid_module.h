@@ -50,7 +50,6 @@ static_assert(sizeof(FluidParamsHost) == 128);
 
 struct FluidRigidEntityState {
     XpbdEntityId id = 0;
-    bool phase1b_enabled = false;
     uint32_t particle_offset = 0;
     uint32_t particle_count = 0;
     float particle_radius = 0.02f;
@@ -84,7 +83,7 @@ public:
 
     bool add_entity(XpbdEntityId id, uint32_t particle_offset, const XpbdFluidDesc& desc, std::string& err);
     bool remove_entity(XpbdEntityId id);
-    bool has_phase1b_entity() const;
+    bool has_fluid_entity() const;
     float active_particle_radius() const;
     float active_rest_density() const;
     void active_domain_bounds(float out_min[3], float out_max[3]) const;
