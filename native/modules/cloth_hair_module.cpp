@@ -732,6 +732,7 @@ bool ClothHairModule::dispatch_entity(
 
 bool ClothHairModule::on_frame_prep(XpbdModuleContext& ctx, std::string& err) {
     if (entity_order_.empty()) return true;
+    if (!ensure_module_buffers(err)) return false;
     if (!upload_force_fields(ctx.force_fields, err) || !upload_broadphase(ctx, err)) return false;
     if (particles_->count > 0 &&
         (!batch_->fill_zero(particles_->ext_force, 0, static_cast<size_t>(particles_->count) * sizeof(core::Float4), err) ||

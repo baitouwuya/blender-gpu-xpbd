@@ -689,6 +689,7 @@ def verify_world_library(lib_path: Path) -> None:
         "xpbd_update_pins",
         "xpbd_set_force_fields",
         "xpbd_set_coupling_matrix",
+        "xpbd_attach_particles_to_rigid",
         "xpbd_world_step",
         "xpbd_map_entity_buffer",
         "xpbd_unmap_entity_buffer",
@@ -718,6 +719,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
     world_cpp = NATIVE_DIR / "core" / "world.cpp"
     cloth_hair_cpp = NATIVE_DIR / "modules" / "cloth_hair_module.cpp"
     fluid_rigid_cpp = NATIVE_DIR / "modules" / "fluid_rigid_module.cpp"
+    coupling_cpp = NATIVE_DIR / "modules" / "coupling_module.cpp"
 
     if sys.platform == "darwin":
         out_lib = BIN_DIR / MACOS_WORLD_LIBRARY
@@ -734,6 +736,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             (world_cpp, world_build / "world.o", ["-x", "c++"]),
             (cloth_hair_cpp, world_build / "cloth_hair_module.o", ["-x", "c++"]),
             (fluid_rigid_cpp, world_build / "fluid_rigid_module.o", ["-x", "c++"]),
+            (coupling_cpp, world_build / "coupling_module.o", ["-x", "c++"]),
         ]
         for src, obj, extra in compile_units:
             proc = subprocess.run(
@@ -793,7 +796,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             [
                 cxx, "-std=c++20", "-O3", "-DNDEBUG", "-shared", "-fPIC", "-pthread",
                 "-fvisibility=hidden", f"-I{NATIVE_DIR}", f"-I{NATIVE_DIR / 'include'}",
-                "-x", "c++", str(rhi_metal), str(rhi_vulkan), str(rhi_cuda), str(world_cpp), str(cloth_hair_cpp), str(fluid_rigid_cpp),
+                "-x", "c++", str(rhi_metal), str(rhi_vulkan), str(rhi_cuda), str(world_cpp), str(cloth_hair_cpp), str(fluid_rigid_cpp), str(coupling_cpp),
                 "-ldl", "-o", str(out_lib),
             ],
             capture_output=True,

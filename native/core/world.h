@@ -17,6 +17,7 @@
 namespace xpbd::modules {
 class ClothHairModule;
 class FluidRigidModule;
+class CouplingModule;
 }
 
 namespace xpbd::core {
@@ -71,6 +72,15 @@ public:
     XpbdStatus update_pins(XpbdEntityId id, const float* targets, uint32_t count, std::string& err);
     XpbdStatus set_force_fields(const XpbdForceField* fields, uint32_t count, std::string& err);
     XpbdStatus set_coupling_matrix(const XpbdCouplingConfig& cfg, std::string& err);
+    XpbdStatus attach_particles_to_rigid(
+        XpbdEntityId cloth_or_hair_entity,
+        XpbdEntityId rigid_entity,
+        const uint32_t* particle_indices,
+        const float* local_offsets_xyz,
+        uint32_t count,
+        float compliance,
+        std::string& err
+    );
 
     XpbdStatus step(const XpbdStepParams& params, XpbdStepStats* out_stats, std::string& err);
     XpbdStatus get_info(XpbdWorldInfo& out_info, std::string& err) const;
@@ -116,6 +126,7 @@ private:
     std::vector<XpbdForceField> force_fields_;
     modules::ClothHairModule* cloth_hair_module_ = nullptr;
     modules::FluidRigidModule* fluid_rigid_module_ = nullptr;
+    modules::CouplingModule* coupling_module_ = nullptr;
 };
 
 } // namespace xpbd::core

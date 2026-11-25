@@ -114,6 +114,7 @@ public:
     uint32_t capacity = 0;
     bool has_fluid_storage = false;
     bool has_pin_storage = false;
+    bool has_wetness_storage = false;
 
     // Core SoA buffers (always allocated when capacity > 0)
     rhi::RhiBuffer pos{};
@@ -130,6 +131,7 @@ public:
     rhi::RhiBuffer free_top{};       // atomic_int top-of-stack counter
     rhi::RhiBuffer active{};         // uint32_t active mask for fluid slot recycling
     rhi::RhiBuffer pin_target{};     // Cloth / Hair / SoftBody pins only
+    rhi::RhiBuffer wetness{};        // Cloth / Hair wetness in [0, 1], Phase 2A only
 
     void release(rhi::RhiDevice* dev) {
         if (!dev) return;
@@ -145,10 +147,12 @@ public:
         dev->destroy_buffer(free_top);
         dev->destroy_buffer(active);
         dev->destroy_buffer(pin_target);
+        dev->destroy_buffer(wetness);
         count = 0;
         capacity = 0;
         has_fluid_storage = false;
         has_pin_storage = false;
+        has_wetness_storage = false;
     }
 
     bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
@@ -188,6 +192,11 @@ public:
                 return false;
             }
         }
+        if (has_wetness_storage) {
+            if (!grow_gpu_buffer(dev, wetness, valid_f1, new_f1, "ParticlePool.wetness", err)) {
+                return false;
+            }
+        }
         if (!dev.zero_buffer(pos, valid_f4, new_f4 - valid_f4, err) ||
             !dev.zero_buffer(prev_pos, valid_f4, new_f4 - valid_f4, err) ||
             !dev.zero_buffer(pred_pos, valid_f4, new_f4 - valid_f4, err) ||
@@ -202,6 +211,7 @@ public:
              !dev.zero_buffer(active, static_cast<size_t>(count) * sizeof(uint32_t),
                               static_cast<size_t>(new_cap - count) * sizeof(uint32_t), err))) return false;
         if (has_pin_storage && !dev.zero_buffer(pin_target, valid_f4, new_f4 - valid_f4, err)) return false;
+        if (has_wetness_storage && !dev.zero_buffer(wetness, valid_f1, new_f1 - valid_f1, err)) return false;
         capacity = new_cap;
         return true;
     }
@@ -222,6 +232,13 @@ public:
             !grow_gpu_buffer(dev, free_top, 0, sizeof(int32_t), "ParticlePool.free_top", err)) {
             return false;
         }
+        if (!dev.zero_buffer(lambda_density, 0, bytes_f1, err) ||
+            !dev.zero_buffer(pos_delta, 0, static_cast<size_t>(capacity) * sizeof(Float4), err) ||
+            !dev.zero_buffer(free_slots, 0, static_cast<size_t>(capacity) * sizeof(uint32_t), err) ||
+            !dev.zero_buffer(active, 0, static_cast<size_t>(capacity) * sizeof(uint32_t), err) ||
+            !dev.zero_buffer(free_top, 0, sizeof(int32_t), err)) {
+            return false;
+        }
         has_fluid_storage = true;
         return true;
     }
@@ -238,7 +255,26 @@ public:
         if (!grow_gpu_buffer(dev, pin_target, 0, bytes_f4, "ParticlePool.pin_target", err)) {
             return false;
         }
+        if (!dev.zero_buffer(pin_target, 0, bytes_f4, err)) {
+            return false;
+        }
         has_pin_storage = true;
+        return true;
+    }
+
+    bool enable_wetness_storage(rhi::RhiDevice& dev, std::string& err) {
+        if (has_wetness_storage) return true;
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot allocate wetness storage while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t cap = std::max(capacity, 256u);
+        if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
+        if (!grow_gpu_buffer(dev, wetness, 0, static_cast<size_t>(capacity) * sizeof(float), "ParticlePool.wetness", err)) {
+            return false;
+        }
+        if (!dev.zero_buffer(wetness, 0, static_cast<size_t>(capacity) * sizeof(float), err)) return false;
+        has_wetness_storage = true;
         return true;
     }
 
@@ -253,6 +289,7 @@ public:
             case XPBD_BUFFER_LAMBDA_DENSITY: out_stride = sizeof(float); return lambda_density;
             case XPBD_BUFFER_PIN_TARGET: out_stride = sizeof(Float4); return pin_target;
             case XPBD_BUFFER_ACTIVE: out_stride = sizeof(uint32_t); return active;
+            case XPBD_BUFFER_WETNESS: out_stride = sizeof(float); return wetness;
             default: out_stride = 0; return {};
         }
     }

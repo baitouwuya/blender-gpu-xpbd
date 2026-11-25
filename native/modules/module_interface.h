@@ -31,6 +31,8 @@ struct XpbdModuleContext {
     const XpbdCouplingConfig* coupling = nullptr;
     const std::vector<XpbdForceField>* force_fields = nullptr;
     bool phase1_cloth_hair_active = false;
+    bool coupling_active = false;
+    bool coupling_rigid_active = false;
 
     float gravity[3] = {0.0f, 0.0f, -9.81f};
     float substep_dt = 1.0f / 240.0f;

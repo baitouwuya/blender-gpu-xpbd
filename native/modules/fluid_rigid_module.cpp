@@ -32,6 +32,7 @@ constexpr uint32_t KERNEL_FLUID_COMMIT = 47u;
 constexpr uint32_t KERNEL_FLUID_VORTICITY = 48u;
 constexpr uint32_t KERNEL_FLUID_CORRECT = 49u;
 constexpr uint32_t KERNEL_FLUID_GRID_REFRESH = 50u;
+constexpr uint32_t KERNEL_FLUID_BODY_RESET = 51u;
 
 constexpr uint32_t FLUID_MAX_GRID_CELLS = 4194304u;
 
@@ -170,6 +171,45 @@ bool FluidRigidModule::has_phase1b_entity() const {
     return false;
 }
 
+float FluidRigidModule::active_particle_radius() const {
+    for (XpbdEntityId id : entity_order_) {
+        auto it = entities_.find(id);
+        if (it != entities_.end() && it->second.phase1b_enabled) {
+            return it->second.particle_radius;
+        }
+    }
+    return 0.02f;
+}
+
+float FluidRigidModule::active_rest_density() const {
+    for (XpbdEntityId id : entity_order_) {
+        auto it = entities_.find(id);
+        if (it != entities_.end() && it->second.phase1b_enabled) {
+            return it->second.rest_density;
+        }
+    }
+    return 1000.0f;
+}
+
+void FluidRigidModule::active_domain_bounds(float out_min[3], float out_max[3]) const {
+    out_min[0] = out_min[1] = out_min[2] = -1.0e6f;
+    out_max[0] = out_max[1] = out_max[2] = 1.0e6f;
+    for (XpbdEntityId id : entity_order_) {
+        auto it = entities_.find(id);
+        if (it != entities_.end() && it->second.phase1b_enabled) {
+            std::memcpy(out_min, it->second.domain_lower, 3u * sizeof(float));
+            std::memcpy(out_max, it->second.domain_upper, 3u * sizeof(float));
+            return;
+        }
+    }
+}
+
+uint32_t FluidRigidModule::active_particle_span() const {
+    if (!particles_) return 0u;
+    if (emitter_capacity_ > 0u) return particles_->capacity;
+    return std::min(particles_->capacity, particles_->count);
+}
+
 bool FluidRigidModule::ensure_buffers(std::string& err) {
     if (entities_.empty()) return true;
     const FluidRigidEntityState* grid_state = nullptr;
@@ -214,7 +254,7 @@ bool FluidRigidModule::upload_emitters_and_outflows(std::string& err) {
         if (it == entities_.end()) continue;
         if (!it->second.phase1b_enabled) continue;
         for (const XpbdFluidEmitterSample& sample : it->second.emitters) {
-            emitter_data.push_back(core::Float4{sample.position[0], sample.position[1], sample.position[2], 0.0f});
+            emitter_data.push_back(core::Float4{sample.position[0], sample.position[1], sample.position[2], it->second.particle_radius});
             emitter_data.push_back(core::Float4{sample.velocity[0], sample.velocity[1], sample.velocity[2], 0.0f});
             emitter_meta.push_back(core::Uint4{static_cast<uint32_t>(std::max<int32_t>(0, sample.frame_start)), static_cast<uint32_t>(std::max<int32_t>(0, sample.frame_end)), id, 0u});
         }
@@ -254,6 +294,14 @@ bool FluidRigidModule::initialize_free_list(std::string& err) {
 
 FluidParamsHost FluidRigidModule::make_params(const XpbdModuleContext& ctx, uint32_t substep_index) const {
     FluidParamsHost params{};
+    params.rigid_count = rigids_ ? rigids_->count : 0u;
+    params.bvh_node_count = shared_bvh_ ? shared_bvh_->node_count() : 0u;
+    params.field_count = force_fields_ ? force_fields_->count : 0u;
+    params.dt = ctx.substep_dt;
+    params.inv_dt = ctx.substep_dt > 0.0f ? 1.0f / ctx.substep_dt : 0.0f;
+    params.gravity_x = ctx.gravity[0];
+    params.gravity_y = ctx.gravity[1];
+    params.gravity_z = ctx.gravity[2];
     if (!has_phase1b_entity()) return params;
     auto it = entities_.end();
     for (XpbdEntityId id : entity_order_) {
@@ -270,11 +318,6 @@ FluidParamsHost FluidRigidModule::make_params(const XpbdModuleContext& ctx, uint
     params.grid_ny = shape.ny;
     params.grid_nz = shape.nz;
     params.frame_index = ctx.frame_index;
-    params.rigid_count = rigids_ ? rigids_->count : 0u;
-    params.bvh_node_count = shared_bvh_ ? shared_bvh_->node_count() : 0u;
-    params.field_count = force_fields_ ? force_fields_->count : 0u;
-    params.dt = ctx.substep_dt;
-    params.inv_dt = ctx.substep_dt > 0.0f ? 1.0f / ctx.substep_dt : 0.0f;
     params.rest_density = state.rest_density;
     params.particle_radius = state.particle_radius;
     params.support_radius = std::max(state.particle_radius * 4.0f, state.particle_radius + 1e-4f);
@@ -356,8 +399,17 @@ bool FluidRigidModule::on_frame_prep(XpbdModuleContext& ctx, std::string& err) {
 }
 
 bool FluidRigidModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
-    if (!has_phase1b_entity()) return true;
     const FluidParamsHost params = make_params(ctx, ctx.substep_index);
+    if (!has_phase1b_entity() && params.rigid_count == 0u) return true;
+    if (!has_phase1b_entity()) {
+        const rhi::RhiBuffer body_buffers[9] = {
+            particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
+            rigids_->states, rigids_->sdf_pool, rigids_->schur_A, rigids_->schur_g, rigids_->drag_impulse,
+        };
+        if (!dispatch(KERNEL_FLUID_BODY_PREDICT, params.rigid_count, body_buffers, 9u, params, err)) return false;
+        batch_->barrier();
+        return true;
+    }
     const rhi::RhiBuffer emit_buffers[14] = {
         particles_->active, particles_->pos, particles_->prev_pos, particles_->pred_pos, particles_->vel,
         particles_->ext_force, particles_->meta, particles_->lambda_density, particles_->free_slots, particles_->free_top,
@@ -423,16 +475,34 @@ bool FluidRigidModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std:
         particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
         rigids_->states, rigids_->sdf_pool, rigids_->schur_A, rigids_->schur_g, rigids_->drag_impulse,
     };
-    if (params.rigid_count > 0u &&
-        (!dispatch(KERNEL_FLUID_BODY_SOLVE, particle_span(params), body_buffers, 9u, params, err) ||
-         !dispatch(KERNEL_FLUID_BODY_PROJECT, params.rigid_count, body_buffers, 9u, params, err))) return false;
-    batch_->barrier();
+    if (params.rigid_count > 0u) {
+        if (ctx.coupling_rigid_active) {
+            if (!dispatch(KERNEL_FLUID_BODY_RESET, params.rigid_count, body_buffers, 9u, params, err)) return false;
+            batch_->barrier();
+        }
+        if (!dispatch(KERNEL_FLUID_BODY_SOLVE, particle_span(params), body_buffers, 9u, params, err)) return false;
+        batch_->barrier();
+        if (!ctx.coupling_rigid_active) {
+            if (!dispatch(KERNEL_FLUID_BODY_PROJECT, params.rigid_count, body_buffers, 9u, params, err)) return false;
+            batch_->barrier();
+        }
+    }
     return true;
 }
 
 bool FluidRigidModule::on_post_vel(XpbdModuleContext& ctx, std::string& err) {
-    if (!has_phase1b_entity()) return true;
     FluidParamsHost params = make_params(ctx, ctx.substep_index);
+    if (!has_phase1b_entity()) {
+        if (ctx.coupling_rigid_active && params.rigid_count > 0u) {
+            const rhi::RhiBuffer body_buffers[9] = {
+                particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
+                rigids_->states, rigids_->sdf_pool, rigids_->schur_A, rigids_->schur_g, rigids_->drag_impulse,
+            };
+            if (!dispatch(KERNEL_FLUID_BODY_COMMIT, params.rigid_count, body_buffers, 9u, params, err)) return false;
+            batch_->barrier();
+        }
+        return true;
+    }
     const rhi::RhiBuffer post_buffers[10] = {
         particles_->active, particles_->vel, particles_->pred_pos, sorted_positions_, sorted_velocities_, sorted_slots_, grid_offsets_, particles_->meta,
         particles_->pos, particles_->prev_pos,
@@ -456,10 +526,12 @@ bool FluidRigidModule::on_post_vel(XpbdModuleContext& ctx, std::string& err) {
         if (!dispatch(KERNEL_FLUID_VELOCITY_POST, span, post_neighbor_buffers, 11u, params, err)) return false;
         if (params.rigid_count > 0u) batch_->barrier();
     }
-    if (params.rigid_count > 0u &&
-        (!dispatch(KERNEL_FLUID_BODY_DRAG_GATHER, span, body_buffers, 9u, params, err) ||
-         !dispatch(KERNEL_FLUID_BODY_DRAG_APPLY, params.rigid_count, body_buffers, 9u, params, err))) return false;
-    batch_->barrier();
+    if (params.rigid_count > 0u) {
+        if (!dispatch(KERNEL_FLUID_BODY_DRAG_GATHER, span, body_buffers, 9u, params, err)) return false;
+        batch_->barrier();
+        if (!dispatch(KERNEL_FLUID_BODY_DRAG_APPLY, params.rigid_count, body_buffers, 9u, params, err)) return false;
+        batch_->barrier();
+    }
     return true;
 }
 

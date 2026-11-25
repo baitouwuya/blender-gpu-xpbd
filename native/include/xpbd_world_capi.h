@@ -69,6 +69,7 @@ typedef enum XpbdBufferSemantic {
     XPBD_BUFFER_RENDER_POS = 10,
     XPBD_BUFFER_RESIDUAL_ERROR = 11,
     XPBD_BUFFER_ACTIVE = 12,
+    XPBD_BUFFER_WETNESS = 13,
 } XpbdBufferSemantic;
 
 typedef enum XpbdForceFieldType {
@@ -139,6 +140,14 @@ enum {
 enum {
     XPBD_RIGID_FLAG_DYNAMIC = 0u,
     XPBD_RIGID_FLAG_KINEMATIC = 1u << 0,
+};
+
+// Phase 2A coupling pair switches. A zero flags value keeps coupling disabled.
+enum {
+    XPBD_COUPLING_ENABLE_FLUID_CLOTH = 1u << 0,
+    XPBD_COUPLING_ENABLE_FLUID_HAIR = 1u << 1,
+    XPBD_COUPLING_ENABLE_CLOTH_RIGID = 1u << 2,
+    XPBD_COUPLING_ENABLE_HAIR_RIGID = 1u << 3,
 };
 
 // Step flags
@@ -330,6 +339,17 @@ typedef struct XpbdCouplingConfig {
     float damping;
     float max_position_correction;
     float wetness_mass_gain;
+
+    // Optional Phase 2A tail. The original 24-byte prefix remains valid.
+    float fluid_cloth_compliance;
+    float fluid_cloth_drag;
+    float fluid_buoyancy;
+    float wetness_accumulation_rate;
+    float wetness_mass_multiplier;
+    float max_effective_mass_ratio;
+    float cloth_rigid_compliance;
+    float cloth_rigid_friction;
+    float max_rigid_mass_ratio;
 } XpbdCouplingConfig;
 
 typedef struct XpbdStepParams {
@@ -401,6 +421,15 @@ XPBD_WORLD_API XpbdStatus xpbd_update_collider_mesh(XpbdWorldHandle world, XpbdE
 XPBD_WORLD_API XpbdStatus xpbd_update_pins(XpbdWorldHandle world, XpbdEntityId id, const float* targets, uint32_t count);
 XPBD_WORLD_API XpbdStatus xpbd_set_force_fields(XpbdWorldHandle world, const XpbdForceField* fields, uint32_t count);
 XPBD_WORLD_API XpbdStatus xpbd_set_coupling_matrix(XpbdWorldHandle world, const XpbdCouplingConfig* cfg);
+XPBD_WORLD_API XpbdStatus xpbd_attach_particles_to_rigid(
+    XpbdWorldHandle world,
+    XpbdEntityId cloth_or_hair_entity,
+    XpbdEntityId rigid_entity,
+    const uint32_t* particle_indices,
+    const float* local_offsets_xyz,
+    uint32_t count,
+    float compliance
+);
 XPBD_WORLD_API XpbdStatus xpbd_world_step(XpbdWorldHandle world, const XpbdStepParams* step, XpbdStepStats* out_stats);
 
 // 4. Zero-copy / staging mapped views (with lifetime guard)
@@ -447,7 +476,7 @@ static_assert(sizeof(XpbdFluidDesc) >= 40);
 static_assert(sizeof(XpbdRigidBodyDesc) >= 100);
 static_assert(sizeof(XpbdColliderDesc) >= 40);
 static_assert(sizeof(XpbdForceField) == 52);
-static_assert(sizeof(XpbdCouplingConfig) == 24);
+static_assert(sizeof(XpbdCouplingConfig) == 60);
 static_assert(sizeof(XpbdStepParams) == 24);
 static_assert(sizeof(XpbdStepStats) == 56);
 static_assert(sizeof(XpbdMappedView) == 32);

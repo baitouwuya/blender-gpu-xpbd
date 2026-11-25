@@ -3,6 +3,7 @@
 
 #include "world.h"
 #include "../modules/cloth_hair_module.h"
+#include "../modules/coupling_module.h"
 #include "../modules/fluid_rigid_module.h"
 #include "sdf_inertia.h"
 
@@ -185,6 +186,7 @@ XpbdWorld::~XpbdWorld() {
             device_->unmap_buffer(kv.second);
         }
         active_views_.clear();
+        modules_.clear();
         device_->destroy_buffer(smoke_accumulator_);
         force_field_pool_.release(device_.get());
         particles_.release(device_.get());
@@ -192,6 +194,7 @@ XpbdWorld::~XpbdWorld() {
         constraints_.release(device_.get());
         shared_bvh_.release(device_.get());
     }
+    modules_.clear();
     batch_.reset();
     device_.reset();
 }
@@ -223,6 +226,15 @@ bool XpbdWorld::init(const XpbdWorldDesc& desc, std::string& err) {
     coupling_.damping = 0.05f;
     coupling_.max_position_correction = 0.05f;
     coupling_.wetness_mass_gain = 0.5f;
+    coupling_.fluid_cloth_compliance = 1e-6f;
+    coupling_.fluid_cloth_drag = 0.2f;
+    coupling_.fluid_buoyancy = 0.15f;
+    coupling_.wetness_accumulation_rate = 0.5f;
+    coupling_.wetness_mass_multiplier = 0.5f;
+    coupling_.max_effective_mass_ratio = 8.0f;
+    coupling_.cloth_rigid_compliance = 1e-7f;
+    coupling_.cloth_rigid_friction = 0.2f;
+    coupling_.max_rigid_mass_ratio = 8.0f;
 
     smoke_accumulator_ = device_->create_buffer(
         6u * sizeof(uint32_t), rhi::RHI_BUFFER_DEFAULT, "XpbdWorld.smoke_accumulator", err
@@ -245,7 +257,11 @@ bool XpbdWorld::init(const XpbdWorldDesc& desc, std::string& err) {
     if (!register_module(std::move(cloth_hair), err)) return false;
     auto fluid_rigid = std::make_unique<modules::FluidRigidModule>();
     fluid_rigid_module_ = fluid_rigid.get();
-    return register_module(std::move(fluid_rigid), err);
+    if (!register_module(std::move(fluid_rigid), err)) return false;
+    auto coupling = std::make_unique<modules::CouplingModule>();
+    coupling_module_ = coupling.get();
+    coupling_module_->set_fluid_module(fluid_rigid_module_);
+    return register_module(std::move(coupling), err);
 }
 
 bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::string& err) {
@@ -340,6 +356,7 @@ XpbdEntityId XpbdWorld::add_particle_entity(
         if (!device_->upload_buffer(particles_.active, static_cast<size_t>(offset) * sizeof(uint32_t), active_pack.data(), static_cast<size_t>(count) * sizeof(uint32_t), err)) return 0;
     }
     if (particles_.has_pin_storage && !device_->upload_buffer(particles_.pin_target, f4_off, pos_pack.data(), f4_bytes, err)) return 0;
+    if (particles_.has_wetness_storage && !device_->zero_buffer(particles_.wetness, static_cast<size_t>(offset) * sizeof(float), static_cast<size_t>(count) * sizeof(float), err)) return 0;
 
     particles_.count = required;
     EntityRecord rec{};
@@ -376,6 +393,7 @@ XpbdEntityId XpbdWorld::add_cloth(const XpbdClothDesc& desc, std::string& err) {
         return 0;
     }
     if (prepared.has_topology) phase1_cloth_hair_active_ = true;
+    if (coupling_module_ && !coupling_module_->add_entity(id, XPBD_ENTITY_CLOTH, it->second.particle_offset, prepared, err)) return 0;
     return id;
 }
 
@@ -402,6 +420,7 @@ XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
         return 0;
     }
     if (prepared.has_topology) phase1_cloth_hair_active_ = true;
+    if (coupling_module_ && !coupling_module_->add_entity(id, XPBD_ENTITY_HAIR, it->second.particle_offset, prepared, err)) return 0;
     return id;
 }
 
@@ -510,6 +529,7 @@ XpbdStatus XpbdWorld::remove_entity(XpbdEntityId id, std::string& err) {
     it->second.alive = false;
     if (cloth_hair_module_) cloth_hair_module_->remove_entity(id);
     if (fluid_rigid_module_) fluid_rigid_module_->remove_entity(id);
+    if (coupling_module_) coupling_module_->remove_entity(id);
     if (it->second.kind == XPBD_ENTITY_COLLIDER && !rebuild_shared_bvh(err)) return XPBD_STATUS_BACKEND_FAILURE;
     return XPBD_STATUS_OK;
 }
@@ -570,11 +590,67 @@ XpbdStatus XpbdWorld::set_force_fields(const XpbdForceField* fields, uint32_t co
 }
 
 XpbdStatus XpbdWorld::set_coupling_matrix(const XpbdCouplingConfig& cfg, std::string& err) {
-    if (cfg.struct_size != sizeof(XpbdCouplingConfig)) {
+    if (cfg.struct_size < offsetof(XpbdCouplingConfig, fluid_cloth_compliance) || cfg.struct_size > sizeof(XpbdCouplingConfig)) {
         err = "XpbdCouplingConfig struct_size mismatch";
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
-    coupling_ = cfg;
+    XpbdCouplingConfig next{};
+    next.struct_size = sizeof(XpbdCouplingConfig);
+    next.compliance = 1e-6f;
+    next.damping = 0.05f;
+    next.max_position_correction = 0.05f;
+    next.wetness_mass_gain = 0.5f;
+    next.fluid_cloth_compliance = 1e-6f;
+    next.fluid_cloth_drag = 0.2f;
+    next.fluid_buoyancy = 0.15f;
+    next.wetness_accumulation_rate = 0.5f;
+    next.wetness_mass_multiplier = 0.5f;
+    next.max_effective_mass_ratio = 8.0f;
+    next.cloth_rigid_compliance = 1e-7f;
+    next.cloth_rigid_friction = 0.2f;
+    next.max_rigid_mass_ratio = 8.0f;
+    std::memcpy(&next, &cfg, std::min<size_t>(cfg.struct_size, sizeof(next)));
+    next.struct_size = cfg.struct_size;
+    coupling_ = next;
+    return XPBD_STATUS_OK;
+}
+
+XpbdStatus XpbdWorld::attach_particles_to_rigid(
+    XpbdEntityId cloth_or_hair_entity,
+    XpbdEntityId rigid_entity,
+    const uint32_t* particle_indices,
+    const float* local_offsets_xyz,
+    uint32_t count,
+    float compliance,
+    std::string& err
+) {
+    auto cloth_it = entities_.find(cloth_or_hair_entity);
+    auto rigid_it = entities_.find(rigid_entity);
+    if (cloth_it == entities_.end() || !cloth_it->second.alive ||
+        (cloth_it->second.kind != XPBD_ENTITY_CLOTH && cloth_it->second.kind != XPBD_ENTITY_HAIR)) {
+        err = "Rigid attachment requires a live Cloth or Hair entity";
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (rigid_it == entities_.end() || !rigid_it->second.alive || rigid_it->second.kind != XPBD_ENTITY_RIGID_BODY) {
+        err = "Rigid attachment requires a live rigid-body entity";
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (!coupling_module_) {
+        err = "Coupling module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    const uint32_t phase = cloth_it->second.kind == XPBD_ENTITY_HAIR ? XPBD_PHASE_HAIR : XPBD_PHASE_CLOTH;
+    if (!coupling_module_->attach_particles_to_rigid(
+            cloth_or_hair_entity,
+            cloth_it->second.particle_offset,
+            cloth_it->second.particle_count,
+            phase,
+            rigid_it->second.rigid_index,
+            particle_indices,
+            local_offsets_xyz,
+            count,
+            compliance,
+            err)) return XPBD_STATUS_INVALID_ARGUMENT;
     return XPBD_STATUS_OK;
 }
 
@@ -607,6 +683,8 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.coupling = &coupling_;
     ctx.force_fields = &force_fields_;
     ctx.phase1_cloth_hair_active = phase1_cloth_hair_active_;
+    ctx.coupling_active = coupling_module_ && coupling_module_->active_for_context(coupling_);
+    ctx.coupling_rigid_active = coupling_module_ && coupling_module_->rigid_active_for_context(coupling_);
     ctx.gravity[0] = gravity_[0];
     ctx.gravity[1] = gravity_[1];
     ctx.gravity[2] = gravity_[2];
@@ -736,6 +814,17 @@ XpbdStatus XpbdWorld::map_entity_buffer(
         fluid_rigid_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
         // Fluid mappings expose the full dynamic slot range so emitters and
         // drains can be inspected without a second ABI entry point.
+    } else if (sem == XPBD_BUFFER_WETNESS) {
+        if (coupling_module_ && coupling_module_->active_for_context(coupling_) &&
+            !particles_.has_wetness_storage &&
+            !particles_.enable_wetness_storage(*device_, err)) {
+            return XPBD_STATUS_CAPACITY_FAILURE;
+        }
+        if (!coupling_module_ || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
+            !coupling_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
+            if (err.empty()) err = "Requested wetness semantic requires an active Coupling entity";
+            return XPBD_STATUS_INVALID_ARGUMENT;
+        }
     } else if (sem == XPBD_BUFFER_RENDER_POS || sem == XPBD_BUFFER_RESIDUAL_ERROR) {
         if (!cloth_hair_module_ || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
             !cloth_hair_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
@@ -986,6 +1075,28 @@ XPBD_WORLD_API XpbdStatus xpbd_set_coupling_matrix(XpbdWorldHandle handle, const
     }
     std::string err;
     const XpbdStatus st = w->set_coupling_matrix(*cfg, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_attach_particles_to_rigid(
+    XpbdWorldHandle handle,
+    XpbdEntityId cloth_or_hair_entity,
+    XpbdEntityId rigid_entity,
+    const uint32_t* particle_indices,
+    const float* local_offsets_xyz,
+    uint32_t count,
+    float compliance
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w) {
+        set_last_error("xpbd_attach_particles_to_rigid: invalid world handle");
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    std::string err;
+    const XpbdStatus st = w->attach_particles_to_rigid(
+        cloth_or_hair_entity, rigid_entity, particle_indices, local_offsets_xyz, count, compliance, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
 }

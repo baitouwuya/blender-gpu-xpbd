@@ -84,6 +84,11 @@ public:
 
     bool add_entity(XpbdEntityId id, uint32_t particle_offset, const XpbdFluidDesc& desc, std::string& err);
     bool remove_entity(XpbdEntityId id);
+    bool has_phase1b_entity() const;
+    float active_particle_radius() const;
+    float active_rest_density() const;
+    void active_domain_bounds(float out_min[3], float out_max[3]) const;
+    uint32_t active_particle_span() const;
     bool map_buffer(
         XpbdEntityId id,
         XpbdBufferSemantic semantic,
@@ -127,7 +132,6 @@ private:
     uint32_t outflow_capacity_ = 0;
 
     bool ensure_buffers(std::string& err);
-    bool has_phase1b_entity() const;
     bool upload_emitters_and_outflows(std::string& err);
     bool initialize_free_list(std::string& err);
     bool rebuild_grid(const FluidParamsHost& params, std::string& err);
