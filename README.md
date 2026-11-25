@@ -1,10 +1,17 @@
-# GPU XPBD Cloth — Blender 5.3+ 高性能多后端 GPU 布料、毛发与流体求解器扩展 (v0.2.6)
+# GPU XPBD Cloth — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0 Architecture / v0.2.6+ Compat)
 
-专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），采用 **NVIDIA CUDA 专属极速路径 + Apple Silicon 原生 Metal 专属极速路径 + 通用 Vulkan 1.1+ Compute Shader 三后端架构**。
-- **NVIDIA 显卡（Windows / Linux 默认首选）**：通过 `nvcuda.dll` / `libcuda` 直接运行预编译 `sm_89` 原生 SASS CUBIN（及 `compute_80` PTX 回退）、`CUgraphExec` 整帧单次提交与 `cuMemAllocHost` 页锁定异步 DMA。
-- **Apple Silicon 芯片（macOS 默认首选）**：通过系统原生 `Metal.framework` 直接运行 **32/32（100%）纯原生 Apple Silicon MSL** 布料/毛发管线（单 `MTLLibrary` 统一编译，彻底脱离 `embedded_msl.h`）及原生 MSL 3.0 液体管线，基于统一内存架构（UMA `MTLResourceStorageModeShared` 零拷贝 NumPy 视图与 GN 零拷贝 `.pc2` 写入）、验证模式隔离的严格 `MTLBinaryArchive` 管线缓存与整帧单次 `MTLComputeCommandEncoder` 提交（相比 MoltenVK 提速 **4x+**）。
-- **AMD / Intel / 跨厂商显卡（自动回退或手动切换）**：通过动态加载系统 `vulkan-1.dll` / `libvulkan` / `MoltenVK` 运行 30 个预编译内嵌 **SPIR-V** 计算管线、双 Arena 显存池化与可复用 `VkCommandBuffer` 整帧单次提交。
-- **零外部 Python 依赖、无需在 Blender 内 `pip install` 任何第三方库、无需单独安装 CUDA Toolkit、Xcode Metal Toolchain 或 Vulkan SDK**。
+专为 **Blender 5.3+** 打造的原生物理加速扩展（Extension），现已在 `feat/unified-xpbd-v1` 完成 **Unified XPBD Multi-Physics Engine (v1.0)** 架构重构：
+- **单库单世界（`libgpu_xpbd_world` / C ABI v10000）**：统一动态 `2×` 扩容 `ParticlePool`、`RigidBodyPool`、共享 `DynamicSAHBVH`（动/静态障碍物）、共享 5 种 GPU 空间力场、多层级空间哈希与线性 3D 计数排序网格，彻底突破原有 30 万液体粒子 / 16 刚体硬上限。
+- **薄 Compute RHI + Slang 单源着色器（63 个统一内核 + M5 热核覆盖）**：构建期通过 `tools/fetch_slang.py` 与 `tools/compile_shaders.py` 由单一 `.slang` 源自动生成内嵌 **MSL 3.0**（Apple Silicon 运行时统一 `MTLLibrary` + 验证隔离 `MTLBinaryArchive`）、**SPIR-V 1.3**（Vulkan 1.1+，零 float32 原子扩展依赖，AMD / Intel / MoltenVK 全面支持液体与耦合）与 **CUDA C++**，终端用户扩展包保持**零外部 SDK 依赖**。
+- **同子步多物理场双向耦合（`CouplingModule`）**：
+  - **液体 ↔ 布料 / 毛发**：重心投影动量守恒 + 双向阻力/浮力 + 物理浸湿 `xpbd_wetness` 逐顶点质量增重调制与零拷贝渲染属性输出；
+  - **布料 / 毛发 ↔ 6-DOF 动态刚体**：共享 6×6 Schur 补 Cholesky 求解与刚体附着约束（如风帆拉动浮船、布料吊床兜住重球）；
+  - **液体原生升级**：补齐动态/形变 BVH 障碍物、5 种空间力场、Vulkan 1.1+ 液体后端与 Blender Geometry Nodes 实时时间轴播放（含 OpenVDB 实时液面）。
+- **Apple Silicon / NVIDIA / Vulkan 三后端全覆盖**：
+  - **NVIDIA 显卡（Windows / Linux 默认首选）**：动态加载 `nvcuda.dll` / `libcuda`、`CUgraphExec` 整帧提交与页锁定异步 DMA。
+  - **Apple Silicon 芯片（macOS 默认首选）**：原生 `Metal.framework`、UMA `MTLResourceStorageModeShared` 零拷贝、Tracked Serial 单 Encoder 与 M5 热核特化（Cloth/Hair `0.81×–1.05×`、Fluid `0.68×–1.02×` 对标 v0.2.6 原生极限版）。
+  - **AMD / Intel / 跨厂商显卡**：动态加载 `vulkan-1.dll` / `libvulkan` / `MoltenVK` 运行内嵌 SPIR-V 1.3 计算管线。
+- **零外部 Python / SDK 运行时依赖**（同时保留 v0.2.6 兼容二进制与面板路径）。
 
 ---
 
@@ -56,6 +63,9 @@
 | CUDA Liquid v3 满容量海啸 | 276,136 / 300,000 活跃粒子 + 16 个 6-DOF 刚体 + 16 排液口 + 静态 BVH | `5 Substeps × 3 PBF` | **42.91 ms** | **23.3 FPS** | 显存 `+374 MB` / `32.2 M` 子步/秒 |
 | Apple M5 原生 Metal Liquid v3（300k 满容量） | 300,000 活跃粒子 + 双向 6-DOF 刚体 + 静态障碍物 + 涡量 + XSPH（Open / Solids / 极限溃坝） | 计数排序 + 连续 `float4` + 合并邻域剔除 | **16.29 / 26.38 / 47.78 ms** | **61.4 / 37.9 / 20.9 FPS** | 相对链表提速 **4.07×–13.33×+**；全量优化再降 **5.2%–10.5%**（24/24 全胜） |
 | Apple M5 原生 Metal 布料 / 毛发重负载与极限规模 | 109k 布料 / 668k 发丝 / 252k 极限布料 / 4 万根 132 万点极限毛发 | **32/32 纯原生 Apple MSL** | **152.7 / 93.6 / 541.2 / 566.6 ms** | **6.5 / 10.7 / 1.8 / 1.8 FPS** | 极限规模累计提速 **1.93×（布料）/ 2.70×（1.32M 毛发）**；dylib 瘦身 **-24.8%**（`998 KB`） |
+| **Unified XPBD v1.0 布料/毛发（Apple M5）** | 10k / 40k / 109k 布料 & 10k / 40k / 109k 毛发（`2×3`） | 统一 RHI + Slang + Metal 热核覆盖 | **3.48 / 4.25 / 6.17 ms（布）**<br>**0.27 / 0.57 / 2.05 ms（发）** | **162–3700 FPS** | 对比 v0.2.6 原生 MSL 达 **`0.81×–1.05×`**（109k 布快 15%，毛发全线快 11%–19%） |
+| **Unified XPBD v1.0 液体+刚体（Apple M5）** | 100k / 200k / 300k（Open & Multi-Solid）+ 动态 BVH + 5 力场 + Vulkan 液体 | 线性 3D 计数排序 + 9-span 连续扫描 | **4.56 / 7.36 / 10.30 ms（Open）**<br>**4.84 / 2.89 / 5.25 ms（Solids）** | **97–346 FPS** | 对比 v0.2.6 M5 极致版 **`0.68×–1.02×`**（5/6 反超），解除 300k/16 硬上限 |
+| **Unified XPBD v1.0 极限多物理场混合（Apple M5）** | **500,000 流体粒子 + 50,176 布料顶点 + 4 个 6-DOF 刚体**同子步耦合 | 动态扩容至 `1,048,576` 容量 | **43.0 ms (`1×1`) / 152.3 ms (`2×2`)** | **23.3 / 6.6 FPS** | **0 NaN/Inf**；瀑布/湿布/吊床/风帆 4 场景 Metal & MoltenVK + Validation 0 报错 |
 
 ---
 
@@ -185,8 +195,25 @@ python build.py --fluid-only
 blender -b --factory-startup --python-exit-code 1 --python tests/test_cuda_liquid_e2e.py
 ```
 
-### 4. 运行自动化端到端测试
+### 4. Unified XPBD World 多物理场工作流与自动化测试
 
-```powershell
+在 3D 视口按 `N` 打开 **GPU Cloth > Unified XPBD World（统一物理世界）** 面板：
+- 将场景对象分别指定统一角色：`CLOTH` / `HAIR` / `FLUID_SOURCE` / `FLUID_INFLOW` / `FLUID_OUTFLOW` / `RIGID_DYNAMIC` / `COLLIDER`（布料/毛发还可通过 `rigid_attach_target` 附着在动态刚体上，实现风帆拉船等双向机构）；
+- 在耦合矩阵面板按需启用 `Fluid ↔ Cloth`、`Fluid ↔ Hair`、`Cloth ↔ Rigid`、`Hair ↔ Rigid` 及物理浸湿倍率；
+- 开启 **Live Unified Playback** 直接在时间轴按空格键实时播放多物理场双向耦合（含 `xpbd_wetness` 湿布属性与 OpenVDB 实时液面），或点击 **Bake Unified World** 统一烘焙 `.pc2` 缓存与 6-DOF 刚体关键帧。
+
+```bash
+# 仅构建 Unified World (Slang -> MSL/SPIR-V/CUDA + libgpu_xpbd_world)
+python3 build.py --world-only --offline
+
+# 完整构建与打包 Blender 5.3 扩展包
+python3 build.py --offline --package
+
+# 运行全部 Unified XPBD v1.0 原生测试（含 Metal Validation）与 Blender 5.3 E2E
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 python3 tests/test_world_phase0.py
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 python3 tests/test_world_phase1a_cloth_hair.py
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 python3 tests/test_world_phase1b_fluid_rigid.py
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 python3 tests/test_world_phase2a_coupling.py
+blender -b --factory-startup --python-exit-code 1 --python tests/test_blender53_unified_world_e2e.py
 blender -b --factory-startup --python-exit-code 1 --python tests/test_blender53_e2e.py
 ```

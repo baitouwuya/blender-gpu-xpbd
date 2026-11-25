@@ -780,7 +780,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             "if errorlevel 1 exit /b 1\r\n"
             f'cl.exe /nologo /O2 /Oi /Ot /DNDEBUG /DXPBD_WORLD_BUILD_DLL /std:c++20 /EHsc /MD /LD '
             f'/I"{NATIVE_DIR}" /I"{NATIVE_DIR / "include"}" '
-            f'"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" "{fluid_rigid_cpp}" '
+            f'"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" "{fluid_rigid_cpp}" "{coupling_cpp}" '
             f'/Fo"{world_build}\\\\" '
             f'/link /IMPLIB:"{world_build}\\gpu_xpbd_world.lib" /OUT:"{out_lib}"\r\n',
             encoding="utf-8",
@@ -830,9 +830,9 @@ def audit_sibling_binaries_static(exclude: Path | None = None) -> None:
 
 
 PLATFORM_REQUIRED_BINARIES: dict[str, tuple[str, ...]] = {
-    "windows-x64": ("bin/gpu_xpbd.dll",),
-    "macos-arm64": ("bin/libgpu_xpbd.dylib", f"bin/{MACOS_FLUID_LIBRARY}"),
-    "linux-x64": ("bin/libgpu_xpbd.so",),
+    "windows-x64": ("bin/gpu_xpbd.dll", f"bin/{WINDOWS_WORLD_LIBRARY}"),
+    "macos-arm64": ("bin/libgpu_xpbd.dylib", f"bin/{MACOS_FLUID_LIBRARY}", f"bin/{MACOS_WORLD_LIBRARY}"),
+    "linux-x64": ("bin/libgpu_xpbd.so", f"bin/{LINUX_WORLD_LIBRARY}"),
 }
 
 
@@ -917,6 +917,15 @@ def package_extension_zip(out_zip: Path) -> Path:
         if not fluid_lib.is_file():
             raise FileNotFoundError(f"Cannot package extension: missing Metal liquid library {fluid_lib}")
         verify_metal_fluid_library(fluid_lib)
+    world_lib_name = {
+        "macos-arm64": MACOS_WORLD_LIBRARY,
+        "windows-x64": WINDOWS_WORLD_LIBRARY,
+        "linux-x64": LINUX_WORLD_LIBRARY,
+    }[host_plat]
+    world_lib = BIN_DIR / world_lib_name
+    if not world_lib.is_file():
+        raise FileNotFoundError(f"Cannot package extension: missing Unified World library {world_lib}")
+    verify_world_library(world_lib)
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():

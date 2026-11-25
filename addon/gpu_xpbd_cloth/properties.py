@@ -23,10 +23,14 @@ from .i18n import ADDON_DOMAIN, LANGUAGE_ENUM_ITEMS, make_translated_enum_callba
 from .presets import FABRIC_PRESETS, HAIR_PRESETS, HAIR_PRESET_ENUM_ITEMS, PRESET_ENUM_ITEMS
 
 ROLE_ENUM_ITEMS = [
-    ("NONE", "None", "Not participating in GPU XPBD cloth simulation"),
+    ("NONE", "None", "Not participating in GPU XPBD simulation"),
     ("CLOTH", "Cloth Garment", "Simulated on GPU via XPBD solver (CUDA / Metal / Vulkan)"),
     ("HAIR", "Hair / Fur Curves", "Simulated 3D hair, fur, or curve strands on GPU via XPBD elastic rods (CUDA / Metal / Vulkan)"),
     ("COLLIDER", "Collision Obstacle", "Deforming/animated body or obstacle mesh"),
+    ("FLUID_SOURCE", "Fluid Source", "Closed mesh sampled into initial fluid particles in Unified XPBD World"),
+    ("FLUID_INFLOW", "Fluid Inflow", "Nozzle mesh continuously emitting fluid particles in Unified XPBD World"),
+    ("FLUID_OUTFLOW", "Fluid Outflow", "Mesh or Empty drain region absorbing fluid particles in Unified XPBD World"),
+    ("RIGID_DYNAMIC", "6-DOF Rigid Body", "Dynamic 6-DOF rigid body coupled with fluid, cloth, and hair in Unified XPBD World"),
 ]
 
 _ROLE_ITEMS_CB = make_translated_enum_callback("role", ROLE_ENUM_ITEMS)
@@ -697,6 +701,42 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    # Unified XPBD World 6-DOF Rigid & Attachment Settings
+    rigid_density_ratio: FloatProperty(
+        name="Rigid Density Ratio",
+        description="Rigid body density relative to fluid density (values < 1 float in water, > 1 sink)",
+        default=0.45,
+        min=0.05,
+        max=50.0,
+        soft_max=5.0,
+    )
+    rigid_friction: FloatProperty(
+        name="Rigid Friction",
+        description="Contact and hydrodynamic friction coefficient for this 6-DOF rigid body",
+        default=0.25,
+        min=0.0,
+        max=2.0,
+    )
+    rigid_attach_target: PointerProperty(
+        name="Attach to Rigid Body",
+        description="Optional 6-DOF Rigid Body object to attach selected cloth/hair vertices to (e.g. sail to boat)",
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj != self.id_data and (obj.type == "MESH" or (obj.type == "EMPTY" and obj.empty_display_type == "SPHERE")),
+    )
+    rigid_attach_group: StringProperty(
+        name="Attach Vertex Group",
+        description="Vertex group (weight >= 0.5) attached to the target 6-DOF Rigid Body",
+        default="",
+    )
+    rigid_attach_compliance: FloatProperty(
+        name="Attach Compliance",
+        description="XPBD compliance for cloth/hair-to-rigid attachment constraints (0 = rigid lock)",
+        default=1e-6,
+        min=0.0,
+        max=1.0,
+        precision=7,
+    )
+
     # Read-only runtime telemetry & stability self-check stored for UI display
     stat_last_ms: FloatProperty(name="Last GPU Step (ms)", default=0.0)
     stat_sim_verts: IntProperty(name="Welded Particles", default=0)
@@ -851,6 +891,251 @@ class GPUXPBD_SceneSettings(bpy.types.PropertyGroup):
         name="GPU Device Summary",
         default="",
     )
+
+
+def _poll_world_domain(_self, obj) -> bool:
+    return obj.type == "EMPTY" and obj.empty_display_type == "CUBE"
+
+
+def _on_world_backend_changed(self, _context) -> None:
+    self.stat_backend_summary = ""
+
+
+def _on_world_live_playback_changed(self, context) -> None:
+    from .core.world_session import get_live_world_session, set_live_world_session
+
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return
+    if not self.live_playback:
+        sess = get_live_world_session(scene)
+        if sess is not None:
+            set_live_world_session(scene, None)
+
+
+class GPUXPBD_WorldSettings(bpy.types.PropertyGroup):
+    backend: EnumProperty(
+        name="World Backend",
+        description="Compute backend for the Unified XPBD Multi-Physics World (Auto prefers Metal on macOS, CUDA on Win/Linux, fallback Vulkan)",
+        items=_BACKEND_ITEMS_CB,
+        default=0,
+        update=_on_world_backend_changed,
+    )
+    substeps: IntProperty(
+        name="World Substeps",
+        description="Unified multi-physics substeps per frame shared across cloth, hair, fluid, and 6-DOF rigid bodies",
+        default=4,
+        min=1,
+        max=64,
+    )
+    solver_iterations: IntProperty(
+        name="Solver Iterations",
+        description="Unified XPBD constraint & coupling solver iterations per substep",
+        default=4,
+        min=1,
+        max=32,
+    )
+    use_scene_gravity: BoolProperty(
+        name="Use Scene Gravity",
+        description="Inherit world gravity acceleration from Blender Scene gravity settings",
+        default=True,
+    )
+    gravity: FloatVectorProperty(
+        name="World Gravity",
+        description="Custom world-space gravity acceleration (m/s²) when Use Scene Gravity is off",
+        default=(0.0, 0.0, -9.81),
+        size=3,
+        subtype="ACCELERATION",
+    )
+
+    # Fluid domain & PBF parameters
+    fluid_domain: PointerProperty(
+        name="World Fluid Domain",
+        description="Optional unrotated cube Empty bounding the Unified World fluid volume (auto-fitted if unset)",
+        type=bpy.types.Object,
+        poll=_poll_world_domain,
+    )
+    fluid_spacing: FloatProperty(
+        name="Fluid Spacing",
+        description="Initial fluid particle lattice spacing in meters",
+        default=0.06,
+        min=0.002,
+        max=1.0,
+        precision=4,
+        subtype="DISTANCE",
+    )
+    fluid_rest_density: FloatProperty(
+        name="Fluid Rest Density",
+        description="PBF kernel rest density target for calm hydrostatic water",
+        default=6.0,
+        min=0.1,
+        max=1000.0,
+    )
+    fluid_compliance: FloatProperty(
+        name="Fluid Compliance",
+        description="XPBD fluid density compliance (higher = softer, calmer hydrostatic water)",
+        default=0.01,
+        min=0.0,
+        max=1.0,
+        precision=6,
+    )
+    fluid_viscosity: FloatProperty(
+        name="Fluid Viscosity",
+        description="XSPH velocity smoothing blend for fluid cohesion",
+        default=0.08,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+    )
+    fluid_vorticity: FloatProperty(
+        name="Fluid Vorticity",
+        description="Vorticity confinement strength restoring fluid eddies and wakes",
+        default=0.15,
+        min=0.0,
+        max=5.0,
+    )
+    fluid_pair_separation: FloatProperty(
+        name="Pair Separation Ratio",
+        description="Short-range fluid anti-clustering separation ratio relative to particle spacing",
+        default=0.5,
+        min=0.0,
+        max=2.0,
+    )
+    fluid_initial_velocity: FloatVectorProperty(
+        name="Fluid Initial Velocity",
+        description="Default initial world velocity for Fluid Source particles",
+        default=(0.0, 0.0, 0.0),
+        size=3,
+        subtype="VELOCITY",
+    )
+    fluid_max_particles: IntProperty(
+        name="Fluid Max Particles",
+        description="Dynamic fluid particle pool cap when continuous inflow emitters are active",
+        default=200_000,
+        min=1_000,
+        max=5_000_000,
+    )
+
+    # Two-Way Coupling Matrix & Physical Wetness
+    enable_fluid_cloth: BoolProperty(
+        name="Fluid <-> Cloth",
+        description="Enable two-way momentum, drag, and wetness coupling between fluid and cloth",
+        default=True,
+    )
+    enable_fluid_hair: BoolProperty(
+        name="Fluid <-> Hair",
+        description="Enable two-way drag, buoyancy, and wetness coupling between fluid and hair strands",
+        default=True,
+    )
+    enable_cloth_rigid: BoolProperty(
+        name="Cloth <-> 6-DOF Rigid",
+        description="Enable two-way 6-DOF contact & attachment coupling between cloth and dynamic rigid bodies",
+        default=True,
+    )
+    enable_hair_rigid: BoolProperty(
+        name="Hair <-> 6-DOF Rigid",
+        description="Enable two-way 6-DOF contact & attachment coupling between hair strands and dynamic rigid bodies",
+        default=True,
+    )
+    fluid_cloth_compliance: FloatProperty(
+        name="Fluid-Cloth Compliance",
+        description="XPBD contact compliance for fluid-surface coupling",
+        default=1e-6,
+        min=0.0,
+        max=1.0,
+        precision=7,
+    )
+    fluid_cloth_drag: FloatProperty(
+        name="Fluid-Cloth Drag",
+        description="Two-way viscous velocity coupling strength between fluid and cloth/hair",
+        default=2.0,
+        min=0.0,
+        max=20.0,
+    )
+    fluid_buoyancy: FloatProperty(
+        name="Fluid Buoyancy",
+        description="Upward buoyancy lift applied to submerged cloth/hair particles",
+        default=0.25,
+        min=-2.0,
+        max=5.0,
+    )
+    wetness_rate: FloatProperty(
+        name="Wetness Rate",
+        description="Rate at which fluid contact accumulates physical wetness [0..1] on cloth/hair vertices",
+        default=2.5,
+        min=0.0,
+        max=20.0,
+    )
+    wetness_mass_scale: FloatProperty(
+        name="Wetness Mass Scale",
+        description="Extra gravity weight multiplier when cloth/hair wetness reaches 1.0 (heavier wet sag)",
+        default=1.5,
+        min=0.0,
+        max=10.0,
+    )
+    max_effective_mass_ratio: FloatProperty(
+        name="Max Mass Ratio",
+        description="Maximum effective fluid-to-cloth mass ratio clamp for unconditional stability",
+        default=8.0,
+        min=1.0,
+        max=64.0,
+    )
+    cloth_rigid_compliance: FloatProperty(
+        name="Cloth-Rigid Compliance",
+        description="XPBD contact compliance between cloth/hair and 6-DOF rigid bodies",
+        default=1e-7,
+        min=0.0,
+        max=1.0,
+        precision=7,
+    )
+    cloth_rigid_friction: FloatProperty(
+        name="Cloth-Rigid Friction",
+        description="Tangential friction & attachment velocity damping between cloth/hair and rigid bodies",
+        default=0.25,
+        min=0.0,
+        max=5.0,
+    )
+    max_rigid_mass_ratio: FloatProperty(
+        name="Max Rigid Mass Ratio",
+        description="Maximum effective cloth-to-rigid mass ratio clamp in the 6x6 Schur solver",
+        default=12.0,
+        min=1.0,
+        max=64.0,
+    )
+    max_position_correction: FloatProperty(
+        name="Max Correction Step",
+        description="Per-substep coupling position correction safety clamp in meters",
+        default=0.05,
+        min=0.001,
+        max=1.0,
+        precision=4,
+        subtype="DISTANCE",
+    )
+
+    # Playback & Bake controls
+    live_playback: BoolProperty(
+        name="Live Unified Playback",
+        description="Step the Unified XPBD Multi-Physics World live on Blender timeline playback (Spacebar)",
+        default=False,
+        update=_on_world_live_playback_changed,
+    )
+    use_custom_frame_range: BoolProperty(
+        name="Custom Bake Range",
+        description="Override Scene Start/End frames when baking the Unified XPBD World",
+        default=False,
+    )
+    bake_frame_start: IntProperty(name="Bake Start", default=1, min=0)
+    bake_frame_end: IntProperty(name="Bake End", default=120, min=1)
+    liquid_result: PointerProperty(type=bpy.types.Object, options={"HIDDEN"})
+
+    # Runtime telemetry
+    bake_running: BoolProperty(name="Unified Bake Running", default=False)
+    bake_progress_text: StringProperty(name="Unified Bake Progress", default="")
+    stat_backend_summary: StringProperty(name="World Backend Summary", default="")
+    stat_last_ms: FloatProperty(name="Last World Step (ms)", default=0.0)
+    stat_particles: IntProperty(name="World Particles", default=0)
+    stat_rigids: IntProperty(name="World Rigid Bodies", default=0)
+    stat_max_wetness: FloatProperty(name="Peak Wetness", default=0.0)
 
 
 def _on_ui_language_changed(self, context) -> None:

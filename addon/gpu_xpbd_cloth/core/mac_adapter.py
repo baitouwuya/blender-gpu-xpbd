@@ -19,6 +19,14 @@ def native_library_filename() -> str:
     return "libgpu_xpbd.so"
 
 
+def world_library_filename() -> str:
+    if sys.platform == "win32":
+        return "gpu_xpbd_world.dll"
+    if sys.platform == "darwin":
+        return "libgpu_xpbd_world.dylib"
+    return "libgpu_xpbd_world.so"
+
+
 def configure_macos_compute_env() -> None:
     """Auto-configure MoltenVK ICD discovery on macOS if Vulkan SDK or Homebrew MoltenVK is installed."""
     if sys.platform != "darwin":

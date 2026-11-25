@@ -1,0 +1,1224 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Unified XPBD Multi-Physics World Session for Blender 5.3+ (Cloth, Hair, Fluid, 6-DOF Rigid, Colliders)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from pathlib import Path
+import time
+from typing import Dict, List, Optional, Tuple
+import weakref
+
+import bpy
+from bpy_extras.anim_utils import action_ensure_channelbag_for_slot
+from mathutils import Matrix, Quaternion, Vector
+import numpy as np
+
+from .extractor import (
+    ClothMeshData,
+    extract_cloth_topology,
+    extract_vertex_group_weights,
+    is_rna_alive,
+    sample_cloth_skinned_world_positions,
+    suspend_post_cloth_state,
+    transform_points,
+    world_to_local_points,
+)
+from .fluid_binding import FLUID_INACTIVE_Z
+from .fluid_scene import (
+    DISPLAY_MODIFIER,
+    _display_group,
+    domain_bounds,
+    extract_outflow_box,
+    liquid_display_input,
+    sample_inflow_emitter,
+    sample_liquid_volume,
+)
+from .pc2_io import (
+    CACHE_MODIFIER_NAME,
+    Pc2StreamWriter,
+    default_cache_path_for_object,
+    ensure_mesh_cache_modifier,
+    remove_mesh_cache_modifier,
+)
+from .world_binding import (
+    BACKEND_ENUM_TO_NAME,
+    XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION,
+    XPBD_CLOTH_FLAG_ENABLE_GROUND,
+    XPBD_CLOTH_FLAG_ENABLE_PRESSURE,
+    XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION,
+    XPBD_CLOTH_FLAG_ENABLE_TETHER,
+    XPBD_CLOTH_FLAG_HARD_PINS,
+    XPBD_COLLIDER_FLAG_RIGID,
+    XPBD_COLLIDER_FLAG_STATIC,
+    XPBD_COUPLING_ENABLE_CLOTH_RIGID,
+    XPBD_COUPLING_ENABLE_FLUID_CLOTH,
+    XPBD_COUPLING_ENABLE_FLUID_HAIR,
+    XPBD_COUPLING_ENABLE_HAIR_RIGID,
+    XPBD_FORCE_DIRECTIONAL,
+    XPBD_FORCE_HARMONIC,
+    XPBD_FORCE_MASK_ALL,
+    XPBD_FORCE_POINT,
+    XPBD_FORCE_TURBULENCE,
+    XPBD_FORCE_VORTEX,
+    XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION,
+    XPBD_HAIR_FLAG_ENABLE_GROUND,
+    XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION,
+    XPBD_HAIR_FLAG_ENABLE_TETHER,
+    XPBD_RIGID_FLAG_DYNAMIC,
+    XPBD_RIGID_SHAPE_MESH,
+    XPBD_RIGID_SHAPE_SPHERE,
+    XpbdCouplingConfig,
+    XpbdFluidEmitterSample,
+    XpbdFluidOutflow,
+    XpbdForceField,
+    XpbdWorldClient,
+)
+
+WETNESS_ATTR_NAME = "xpbd_wetness"
+RESIDUAL_ATTR_NAME = "xpbd_residual_error"
+WORLD_LIQUID_OBJ_NAME = "XPBD World Liquid"
+
+_ACTIVE_WORLD_SESSIONS: "weakref.WeakSet[XPBDWorldSession]" = weakref.WeakSet()
+_LIVE_SESSIONS_BY_SCENE: Dict[int, "XPBDWorldSession"] = {}
+
+
+def active_world_session_count() -> int:
+    return len(_ACTIVE_WORLD_SESSIONS)
+
+
+def get_live_world_session(scene: Optional[bpy.types.Scene]) -> Optional["XPBDWorldSession"]:
+    if scene is None or not is_rna_alive(scene):
+        return None
+    sess = _LIVE_SESSIONS_BY_SCENE.get(scene.as_pointer())
+    if sess is not None and not sess.is_open:
+        _LIVE_SESSIONS_BY_SCENE.pop(scene.as_pointer(), None)
+        return None
+    return sess
+
+
+def set_live_world_session(scene: bpy.types.Scene, session: Optional["XPBDWorldSession"]) -> None:
+    key = scene.as_pointer()
+    old = _LIVE_SESSIONS_BY_SCENE.pop(key, None)
+    if old is not None and old is not session:
+        old.close(restore_live=True)
+    if session is not None:
+        _LIVE_SESSIONS_BY_SCENE[key] = session
+
+
+def close_all_world_sessions(restore_live: bool = False) -> int:
+    closed = 0
+    _LIVE_SESSIONS_BY_SCENE.clear()
+    for sess in list(_ACTIVE_WORLD_SESSIONS):
+        try:
+            sess.close(restore_live=restore_live)
+            closed += 1
+        except Exception:
+            pass
+    return closed
+
+
+def _is_world_generated_object(obj: Optional[bpy.types.Object]) -> bool:
+    return bool(
+        obj is None
+        or obj.get("gpuxpbd_world_liquid_result", False)
+        or obj.get("gpuxpbd_liquid_result", False)
+        or obj.get("gpuxpbd_liquid_sphere_result", False)
+        or obj.get("gpuxpbd_liquid_body_result", False)
+    )
+
+
+def _set_point_float_attribute(data_block, attr_name: str, values: np.ndarray) -> None:
+    n = int(values.size)
+    if n == 0:
+        return
+    attr = data_block.attributes.get(attr_name)
+    if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT" or len(attr.data) != n:
+        if attr is not None:
+            data_block.attributes.remove(attr)
+        attr = data_block.attributes.new(name=attr_name, type="FLOAT", domain="POINT")
+    arr = np.ascontiguousarray(values, dtype=np.float32)
+    if len(attr.data) == n:
+        attr.data.foreach_set("value", arr)
+
+
+def _scene_fps(scene: bpy.types.Scene) -> float:
+    return float(scene.render.fps) / max(1e-6, float(scene.render.fps_base))
+
+
+def discover_world_entities(scene: bpy.types.Scene) -> dict[str, list[bpy.types.Object]]:
+    roster: dict[str, list[bpy.types.Object]] = {
+        "CLOTH": [],
+        "HAIR": [],
+        "FLUID_SOURCE": [],
+        "FLUID_INFLOW": [],
+        "FLUID_OUTFLOW": [],
+        "RIGID_DYNAMIC": [],
+        "COLLIDER": [],
+        "FORCE_FIELD": [],
+    }
+    for obj in scene.objects:
+        if not is_rna_alive(obj) or obj.hide_get() or _is_world_generated_object(obj):
+            continue
+        field_cfg = getattr(obj, "field", None)
+        if field_cfg is not None and getattr(field_cfg, "type", "NONE") in (
+            "WIND",
+            "FORCE",
+            "VORTEX",
+            "TURBULENCE",
+            "HARMONIC",
+        ):
+            roster["FORCE_FIELD"].append(obj)
+        cfg = getattr(obj, "gpuxpbd", None)
+        if cfg is None:
+            continue
+        role = getattr(cfg, "role", "NONE")
+        if role == "CLOTH" and obj.type == "MESH":
+            roster["CLOTH"].append(obj)
+        elif role == "HAIR" and obj.type == "CURVES":
+            roster["HAIR"].append(obj)
+        elif role == "FLUID_SOURCE" and obj.type == "MESH":
+            roster["FLUID_SOURCE"].append(obj)
+        elif role == "FLUID_INFLOW" and obj.type == "MESH":
+            roster["FLUID_INFLOW"].append(obj)
+        elif role == "FLUID_OUTFLOW" and obj.type in ("MESH", "EMPTY"):
+            roster["FLUID_OUTFLOW"].append(obj)
+        elif role == "RIGID_DYNAMIC" and (
+            obj.type == "MESH" or (obj.type == "EMPTY" and obj.empty_display_type == "SPHERE")
+        ):
+            roster["RIGID_DYNAMIC"].append(obj)
+        elif role == "COLLIDER" and obj.type == "MESH" and cfg.collider_enabled:
+            roster["COLLIDER"].append(obj)
+    return roster
+
+
+def _extract_force_fields(scene: bpy.types.Scene, depsgraph: bpy.types.Depsgraph) -> list[XpbdForceField]:
+    out: list[XpbdForceField] = []
+    for obj in scene.objects:
+        if not is_rna_alive(obj) or obj.hide_get():
+            continue
+        f = getattr(obj, "field", None)
+        if f is None or f.type == "NONE":
+            continue
+        strength = float(getattr(f, "strength", 0.0))
+        if abs(strength) <= 1e-8:
+            continue
+        ev = obj.evaluated_get(depsgraph)
+        mw = ev.matrix_world
+        pos = mw.translation
+        axis = (mw.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+        radius = float(getattr(f, "distance_max", 0.0)) if getattr(f, "use_max_distance", False) else 0.0
+        freq = float(getattr(f, "size", 1.0)) if f.type == "TURBULENCE" else float(getattr(f, "harmonic_damping", 1.0))
+        phase = float(getattr(f, "seed", 0.0))
+
+        item = XpbdForceField()
+        item.struct_size = int(np.dtype(np.uint8).itemsize)  # overwritten below
+        import ctypes as C
+        item.struct_size = C.sizeof(XpbdForceField)
+        item.flags = int(obj.get("gpuxpbd_force_mask", XPBD_FORCE_MASK_ALL))
+        item.position[:] = (float(pos.x), float(pos.y), float(pos.z))
+        item.direction[:] = (float(axis.x), float(axis.y), float(axis.z))
+        item.radius = max(0.0, radius)
+        item.frequency = max(0.01, freq)
+        item.phase = phase
+
+        if f.type == "WIND":
+            item.type = XPBD_FORCE_DIRECTIONAL
+            # Wind blows along local +Z with speed proportional to Blender strength;
+            # aerodynamic drag coeff (~0.5 * rho_air * A_vert) keeps per-vertex force
+            # physically calibrated and explicit-Euler stable for subdivided cloth meshes.
+            speed = min(15.0, abs(strength))
+            sign = 1.0 if strength >= 0.0 else -1.0
+            item.direction[:] = (float(axis.x * speed * sign), float(axis.y * speed * sign), float(axis.z * speed * sign))
+            item.strength = 0.0025
+        elif f.type == "FORCE":
+            item.type = XPBD_FORCE_POINT
+            item.strength = strength * 0.02
+        elif f.type == "VORTEX":
+            item.type = XPBD_FORCE_VORTEX
+            item.strength = strength * 0.02
+        elif f.type == "TURBULENCE":
+            item.type = XPBD_FORCE_TURBULENCE
+            item.strength = strength * 0.02
+        elif f.type == "HARMONIC":
+            item.type = XPBD_FORCE_HARMONIC
+            item.strength = strength * 0.02
+        else:
+            continue
+        out.append(item)
+    return out
+
+
+def _compute_world_fluid_bounds(
+    wcfg,
+    sources: list[bpy.types.Object],
+    inflows: list[bpy.types.Object],
+    cloths: list[bpy.types.Object],
+    rigids: list[bpy.types.Object],
+    depsgraph: bpy.types.Depsgraph,
+    spacing: float,
+) -> Tuple[Vector, Vector]:
+    if wcfg.fluid_domain is not None and is_rna_alive(wcfg.fluid_domain):
+        return domain_bounds(wcfg.fluid_domain, depsgraph)
+    pts: list[Vector] = []
+    for ob in (*sources, *inflows, *cloths, *rigids):
+        ev = ob.evaluated_get(depsgraph)
+        pts.extend(ev.matrix_world @ Vector(c) for c in ev.bound_box)
+    if not pts:
+        return Vector((-1.0, -1.0, 0.0)), Vector((2.0, 2.0, 2.0))
+    lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    pad = max(0.5, spacing * 8.0)
+    lo -= Vector((pad, pad, pad))
+    hi += Vector((pad, pad, pad))
+    size = Vector((max(hi.x - lo.x, spacing * 4.0), max(hi.y - lo.y, spacing * 4.0), max(hi.z - lo.z, spacing * 4.0)))
+    return lo, size
+
+
+def _extract_hair_curves(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ev = obj.evaluated_get(depsgraph)
+    curves = ev.data
+    n_pts = len(curves.points)
+    if n_pts < 2:
+        raise ValueError(f"Hair object '{obj.name}' has fewer than 2 curve points")
+    raw = np.empty(n_pts * 3, dtype=np.float32)
+    curves.points.foreach_get("position", raw)
+    local_pts = raw.reshape((n_pts, 3))
+    world_pts = transform_points(local_pts, ev.matrix_world)
+
+    offsets = [0]
+    pin_weights = np.zeros(n_pts, dtype=np.float32)
+    pin_roots = max(1, int(obj.gpuxpbd.hair_root_pin_points))
+    for curve in curves.curves:
+        beg = int(curve.first_point_index)
+        cnt = int(curve.points_length)
+        for k in range(min(pin_roots, cnt)):
+            pin_weights[beg + k] = 1.0
+        offsets.append(beg + cnt)
+    return world_pts, local_pts.copy(), np.asarray(offsets, dtype=np.uint32), pin_weights
+
+
+def _extract_collider_mesh_world(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ev = obj.evaluated_get(depsgraph)
+    me = ev.to_mesh()
+    if me is None:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.uint32), np.empty((0, 3), dtype=np.float32)
+    try:
+        me.calc_loop_triangles()
+        nv = len(me.vertices)
+        nt = len(me.loop_triangles)
+        if nv == 0 or nt == 0:
+            return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.uint32), np.empty((0, 3), dtype=np.float32)
+        vbuf = np.empty(nv * 3, dtype=np.float32)
+        tbuf = np.empty(nt * 3, dtype=np.uint32)
+        me.vertices.foreach_get("co", vbuf)
+        me.loop_triangles.foreach_get("vertices", tbuf)
+        local_v = vbuf.reshape((nv, 3))
+        world_v = transform_points(local_v, ev.matrix_world)
+        return world_v, tbuf.reshape((nt, 3)), local_v.copy()
+    finally:
+        ev.to_mesh_clear()
+
+
+@dataclass
+class _ClothRecord:
+    obj: bpy.types.Object
+    entity_id: int
+    mesh_data: ClothMeshData
+    rest_local_pos: np.ndarray
+    writer: Optional[Pc2StreamWriter] = None
+    pc2_path: Optional[Path] = None
+    peak_wetness: Optional[np.ndarray] = None
+    last_residual: Optional[np.ndarray] = None
+
+
+@dataclass
+class _HairRecord:
+    obj: bpy.types.Object
+    entity_id: int
+    rest_local_pos: np.ndarray
+    peak_wetness: Optional[np.ndarray] = None
+
+
+@dataclass
+class _RigidRecord:
+    obj: bpy.types.Object
+    entity_id: int
+    is_mesh: bool
+    com_local_offset: Vector
+    rest_location: Vector
+    rest_rotation_mode: str
+    rest_rotation_quat: Quaternion
+    rest_rotation_euler: Vector
+    baked_locations: list[Tuple[float, float, float]] = field(default_factory=list)
+    baked_quats_wxyz: list[Tuple[float, float, float, float]] = field(default_factory=list)
+
+
+@dataclass
+class _ColliderRecord:
+    obj: bpy.types.Object
+    entity_id: int
+    expected_verts: int
+    last_mw: Optional[np.ndarray] = None
+
+
+@dataclass
+class _FluidRecord:
+    entity_id: int
+    lower: Vector
+    size: Vector
+    spacing: float
+    particle_radius: float
+    initial_count: int
+    capacity: int
+    dynamic_topology: bool
+    frame0_local: np.ndarray
+    live_obj: Optional[bpy.types.Object] = None
+    writer: Optional[Pc2StreamWriter] = None
+    pc2_path: Optional[Path] = None
+
+
+class XPBDWorldSession:
+    """Drives all Unified XPBD World physics entities under one clock & substep orchestrator."""
+
+    def __init__(
+        self,
+        context: bpy.types.Context,
+        *,
+        mode: str = "LIVE",
+        frame_start: Optional[int] = None,
+        frame_end: Optional[int] = None,
+    ) -> None:
+        self.scene = context.scene
+        self.collection = context.collection or self.scene.collection
+        self.wcfg = self.scene.xpbd_world
+        self.mode = mode.upper()
+        self.first = int(frame_start if frame_start is not None else (self.wcfg.bake_frame_start if self.wcfg.use_custom_frame_range else self.scene.frame_start))
+        self.last = int(frame_end if frame_end is not None else (self.wcfg.bake_frame_end if self.wcfg.use_custom_frame_range else self.scene.frame_end))
+        self.frames = max(1, self.last - self.first + 1)
+        self.done = 0
+        self.last_frame = self.first
+        self.published = False
+        self.fps = _scene_fps(self.scene)
+        self.dt = 1.0 / max(1.0, self.fps)
+
+        self.client: Optional[XpbdWorldClient] = None
+        self.cloths: list[_ClothRecord] = []
+        self.hairs: list[_HairRecord] = []
+        self.rigids: list[_RigidRecord] = []
+        self.colliders: list[_ColliderRecord] = []
+        self.fluid: Optional[_FluidRecord] = None
+        self._rigid_by_obj_ptr: Dict[int, _RigidRecord] = {}
+        self._max_wetness_seen: float = 0.0
+        self._last_step_ms: float = 0.0
+
+        self._build_world(context)
+        _ACTIVE_WORLD_SESSIONS.add(self)
+
+    @property
+    def is_open(self) -> bool:
+        return self.client is not None and self.client.is_open
+
+    def _build_coupling_config(self) -> XpbdCouplingConfig:
+        w = self.wcfg
+        flags = 0
+        if w.enable_fluid_cloth:
+            flags |= XPBD_COUPLING_ENABLE_FLUID_CLOTH
+        if w.enable_fluid_hair:
+            flags |= XPBD_COUPLING_ENABLE_FLUID_HAIR
+        if w.enable_cloth_rigid:
+            flags |= XPBD_COUPLING_ENABLE_CLOTH_RIGID
+        if w.enable_hair_rigid:
+            flags |= XPBD_COUPLING_ENABLE_HAIR_RIGID
+        cfg = XpbdCouplingConfig()
+        cfg.flags = flags
+        cfg.compliance = float(w.fluid_cloth_compliance)
+        cfg.damping = float(w.cloth_rigid_friction)
+        cfg.max_position_correction = float(w.max_position_correction)
+        cfg.wetness_mass_gain = float(w.wetness_mass_scale)
+        cfg.fluid_cloth_compliance = float(w.fluid_cloth_compliance)
+        cfg.fluid_cloth_drag = float(w.fluid_cloth_drag)
+        cfg.fluid_buoyancy = float(w.fluid_buoyancy)
+        cfg.wetness_accumulation_rate = float(w.wetness_rate)
+        cfg.wetness_mass_multiplier = float(w.wetness_mass_scale)
+        cfg.max_effective_mass_ratio = float(w.max_effective_mass_ratio)
+        cfg.cloth_rigid_compliance = float(w.cloth_rigid_compliance)
+        cfg.cloth_rigid_friction = float(w.cloth_rigid_friction)
+        cfg.max_rigid_mass_ratio = float(w.max_rigid_mass_ratio)
+        return cfg
+
+    def _ensure_liquid_display_object(self, fluid_rec: _FluidRecord, frame0_local: np.ndarray) -> bpy.types.Object:
+        obj = self.wcfg.liquid_result
+        if obj is None or not is_rna_alive(obj) or self.scene.objects.get(obj.name) != obj:
+            mesh = bpy.data.meshes.new(WORLD_LIQUID_OBJ_NAME)
+            mesh.vertices.add(fluid_rec.capacity)
+            mesh.vertices.foreach_set("co", frame0_local.ravel())
+            mesh.update()
+            obj = bpy.data.objects.new(WORLD_LIQUID_OBJ_NAME, mesh)
+            obj["gpuxpbd_world_liquid_result"] = True
+            self.collection.objects.link(obj)
+            self.wcfg.liquid_result = obj
+        else:
+            me = obj.data
+            if len(me.vertices) != fluid_rec.capacity:
+                new_me = bpy.data.meshes.new(WORLD_LIQUID_OBJ_NAME)
+                new_me.vertices.add(fluid_rec.capacity)
+                new_me.vertices.foreach_set("co", frame0_local.ravel())
+                new_me.update()
+                old_me = obj.data
+                obj.data = new_me
+                if old_me.users == 0:
+                    bpy.data.meshes.remove(old_me)
+            else:
+                me.vertices.foreach_set("co", frame0_local.ravel())
+                me.update()
+
+        obj.location = fluid_rec.lower
+        obj.rotation_euler = (0.0, 0.0, 0.0)
+        obj.scale = (1.0, 1.0, 1.0)
+        mod = obj.modifiers.get(DISPLAY_MODIFIER)
+        if mod is None or mod.type != "NODES":
+            if mod is not None:
+                obj.modifiers.remove(mod)
+            mod = obj.modifiers.new(DISPLAY_MODIFIER, "NODES")
+        mod.node_group = _display_group()
+        for sock_name, mult in (
+            ("Particle Radius", 0.38),
+            ("Surface Radius", 1.15),
+            ("Liquid Voxel Size", 0.62),
+        ):
+            slot = liquid_display_input(mod, sock_name)
+            if slot is not None:
+                slot.value = fluid_rec.spacing * mult
+        return obj
+
+    def _build_world(self, context: bpy.types.Context) -> None:
+        roster = discover_world_entities(self.scene)
+        has_any = any(roster[k] for k in ("CLOTH", "HAIR", "FLUID_SOURCE", "FLUID_INFLOW", "RIGID_DYNAMIC"))
+        if not has_any:
+            raise ValueError(
+                "No Unified XPBD World entities found. Assign Physics Role (Cloth, Hair, Fluid Source/Inflow, or 6-DOF Rigid Body) to at least one object."
+            )
+
+        depsgraph = context.evaluated_depsgraph_get()
+        gravity = tuple(self.scene.gravity) if (self.wcfg.use_scene_gravity and self.scene.use_gravity) else tuple(self.wcfg.gravity)
+
+        has_fluid = bool(roster["FLUID_SOURCE"] or roster["FLUID_INFLOW"])
+        fluid_rest_density = float(self.wcfg.fluid_rest_density)
+        spacing = max(0.002, float(self.wcfg.fluid_spacing))
+
+        # Pre-sample fluid particles so we know initial pool capacity
+        fluid_pts_world: Optional[np.ndarray] = None
+        fluid_vels_world: Optional[np.ndarray] = None
+        fluid_emitters: list[XpbdFluidEmitterSample] = []
+        fluid_outflows: list[XpbdFluidOutflow] = []
+        fluid_lower = Vector((-1.0, -1.0, 0.0))
+        fluid_size = Vector((2.0, 2.0, 2.0))
+        fluid_capacity = 0
+        if has_fluid:
+            fluid_lower, fluid_size = _compute_world_fluid_bounds(
+                self.wcfg,
+                roster["FLUID_SOURCE"],
+                roster["FLUID_INFLOW"],
+                roster["CLOTH"],
+                roster["RIGID_DYNAMIC"],
+                depsgraph,
+                spacing,
+            )
+            pts_chunks: list[np.ndarray] = []
+            vel_chunks: list[np.ndarray] = []
+            default_vel = tuple(float(v) for v in self.wcfg.fluid_initial_velocity)
+            for src in roster["FLUID_SOURCE"]:
+                local_pts = sample_liquid_volume(src, depsgraph, fluid_lower, fluid_size, spacing)
+                world_pts = local_pts + np.asarray((fluid_lower.x, fluid_lower.y, fluid_lower.z), dtype=np.float32)
+                pts_chunks.append(world_pts)
+                v_obj = tuple(float(x) for x in src.get("gpuxpbd_initial_velocity", default_vel))
+                v_arr = np.empty_like(world_pts)
+                v_arr[:, 0] = v_obj[0]
+                v_arr[:, 1] = v_obj[1]
+                v_arr[:, 2] = v_obj[2]
+                vel_chunks.append(v_arr)
+
+            if pts_chunks:
+                fluid_pts_world = np.ascontiguousarray(np.concatenate(pts_chunks, axis=0), dtype=np.float32)
+                fluid_vels_world = np.ascontiguousarray(np.concatenate(vel_chunks, axis=0), dtype=np.float32)
+            else:
+                # Need at least 1 seed particle for C ABI add_fluid_domain when pure inflow
+                seed = fluid_lower + fluid_size * 0.5
+                fluid_pts_world = np.array([[seed.x, seed.y, seed.z]], dtype=np.float32)
+                fluid_vels_world = np.zeros((1, 3), dtype=np.float32)
+
+            jet_speed = 0.0
+            for inf in roster["FLUID_INFLOW"]:
+                ob_vel = tuple(float(x) for x in inf.get("gpuxpbd_inflow_velocity", (0.0, 0.0, -2.0)))
+                ob_local = bool(inf.get("gpuxpbd_inflow_local_space", True))
+                ob_start = max(0, int(inf.get("gpuxpbd_inflow_start", 0)))
+                ob_end = int(inf.get("gpuxpbd_inflow_end", self.frames))
+                samples, spd = sample_inflow_emitter(
+                    inf, depsgraph, fluid_lower, fluid_size, spacing, ob_vel, ob_local, ob_start, ob_end
+                )
+                jet_speed = max(jet_speed, spd)
+                for s in samples:
+                    em = XpbdFluidEmitterSample()
+                    em.position[:] = (
+                        float(s.pos[0] + fluid_lower.x),
+                        float(s.pos[1] + fluid_lower.y),
+                        float(s.pos[2] + fluid_lower.z),
+                    )
+                    em.velocity[:] = (float(s.vel[0]), float(s.vel[1]), float(s.vel[2]))
+                    em.frame_start = int(s.frame_start)
+                    em.frame_end = int(s.frame_end)
+                    fluid_emitters.append(em)
+
+            for outf in roster["FLUID_OUTFLOW"]:
+                box = extract_outflow_box(outf, depsgraph, fluid_lower, 0, max(self.frames, 10000))
+                of = XpbdFluidOutflow()
+                of.center[:] = (
+                    float(box.center[0] + fluid_lower.x),
+                    float(box.center[1] + fluid_lower.y),
+                    float(box.center[2] + fluid_lower.z),
+                )
+                of.inverse_basis[:] = tuple(float(x) for x in box.inv_basis)
+                of.frame_start = int(box.frame_start)
+                of.frame_end = int(box.frame_end)
+                fluid_outflows.append(of)
+
+            init_n = int(fluid_pts_world.shape[0])
+            if fluid_emitters:
+                layers_per_frame = max(0.5, (jet_speed * self.dt) / spacing)
+                est = int(math.ceil(len(fluid_emitters) * layers_per_frame * max(self.frames, 30) * 1.2))
+                fluid_capacity = min(int(self.wcfg.fluid_max_particles), max(init_n + est, init_n + len(fluid_emitters) * 4))
+            else:
+                fluid_capacity = init_n
+
+        est_cloth_pts = sum(len(o.data.vertices) for o in roster["CLOTH"]) + sum(len(o.data.points) for o in roster["HAIR"])
+        init_cap = max(256, est_cloth_pts + fluid_capacity)
+
+        self.client = XpbdWorldClient(
+            backend=self.wcfg.backend,
+            gravity=gravity,
+            fixed_dt=self.dt,
+            initial_particle_capacity=init_cap,
+            initial_rigid_capacity=max(16, len(roster["RIGID_DYNAMIC"])),
+            initial_constraint_capacity=max(1024, est_cloth_pts * 8),
+        )
+        info = self.client.get_info()
+        bname = BACKEND_ENUM_TO_NAME.get(int(info.backend), str(info.backend))
+        dev_name = info.device_name.decode("utf-8", errors="replace")
+        self.wcfg.stat_backend_summary = f"{dev_name} | {bname} (ABI v10000)"
+
+        # 1. Register 6-DOF Rigid Bodies first (so cloth/hair attachments can reference them)
+        for obj in roster["RIGID_DYNAMIC"]:
+            cfg = obj.gpuxpbd
+            ev = obj.evaluated_get(depsgraph)
+            mw = ev.matrix_world
+            loc, rot_q, scale = mw.decompose()
+            rest_rot_mode = obj.rotation_mode
+            rest_rot_quat = obj.rotation_quaternion.copy()
+            rest_rot_euler = obj.rotation_euler.copy()
+            density = max(0.05, float(cfg.rigid_density_ratio) * (fluid_rest_density if has_fluid else 10.0))
+            friction = float(cfg.rigid_friction)
+            init_vel = tuple(float(x) for x in obj.get("gpuxpbd_initial_velocity", (0.0, 0.0, 0.0)))
+            init_omega = tuple(float(x) for x in obj.get("gpuxpbd_initial_omega", (0.0, 0.0, 0.0)))
+
+            if obj.type == "EMPTY":
+                radius = max(0.005, float(ev.empty_display_size) * float(max(abs(scale.x), abs(scale.y), abs(scale.z))))
+                rid = self.client.add_rigid_body(
+                    position=(loc.x, loc.y, loc.z),
+                    orientation_xyzw=(rot_q.x, rot_q.y, rot_q.z, rot_q.w),
+                    linear_velocity=init_vel,
+                    angular_velocity=init_omega,
+                    shape_type=XPBD_RIGID_SHAPE_SPHERE,
+                    radius=radius,
+                    density=density,
+                    friction=friction,
+                    flags=XPBD_RIGID_FLAG_DYNAMIC,
+                )
+                rec = _RigidRecord(
+                    obj=obj,
+                    entity_id=rid,
+                    is_mesh=False,
+                    com_local_offset=Vector((0.0, 0.0, 0.0)),
+                    rest_location=obj.location.copy(),
+                    rest_rotation_mode=rest_rot_mode,
+                    rest_rotation_quat=rest_rot_quat,
+                    rest_rotation_euler=rest_rot_euler,
+                )
+            else:
+                me = ev.to_mesh()
+                if me is None:
+                    continue
+                try:
+                    me.calc_loop_triangles()
+                    nv = len(me.vertices)
+                    nt = len(me.loop_triangles)
+                    if nv < 4 or nt < 4:
+                        raise ValueError(f"Rigid body mesh '{obj.name}' must be a closed manifold mesh")
+                    vbuf = np.empty(nv * 3, dtype=np.float32)
+                    tbuf = np.empty(nt * 3, dtype=np.uint32)
+                    me.vertices.foreach_get("co", vbuf)
+                    me.loop_triangles.foreach_get("vertices", tbuf)
+                    local_scaled = vbuf.reshape((nv, 3)) * np.asarray((scale.x, scale.y, scale.z), dtype=np.float32)
+                finally:
+                    ev.to_mesh_clear()
+
+                rid = self.client.add_rigid_body(
+                    position=(loc.x, loc.y, loc.z),
+                    orientation_xyzw=(rot_q.x, rot_q.y, rot_q.z, rot_q.w),
+                    linear_velocity=init_vel,
+                    angular_velocity=init_omega,
+                    shape_type=XPBD_RIGID_SHAPE_MESH,
+                    vertices_xyz=local_scaled,
+                    triangles=tbuf.reshape((nt, 3)),
+                    density=density,
+                    friction=friction,
+                    flags=XPBD_RIGID_FLAG_DYNAMIC,
+                )
+                # Read back exact COM computed by sdf_inertia so Blender origin stays locked to mesh!
+                st0 = self.client.read_rigid_state(rid)
+                com0 = Vector((st0.com_inv_mass[0], st0.com_inv_mass[1], st0.com_inv_mass[2]))
+                com_local = rot_q.inverted() @ (com0 - loc)
+                rec = _RigidRecord(
+                    obj=obj,
+                    entity_id=rid,
+                    is_mesh=True,
+                    com_local_offset=com_local,
+                    rest_location=obj.location.copy(),
+                    rest_rotation_mode=rest_rot_mode,
+                    rest_rotation_quat=rest_rot_quat,
+                    rest_rotation_euler=rest_rot_euler,
+                )
+
+            rec.baked_locations.append((float(loc.x), float(loc.y), float(loc.z)))
+            rec.baked_quats_wxyz.append((float(rot_q.w), float(rot_q.x), float(rot_q.y), float(rot_q.z)))
+            self.rigids.append(rec)
+            self._rigid_by_obj_ptr[obj.as_pointer()] = rec
+
+        # 2. Register Cloth meshes
+        for mat_idx, obj in enumerate(roster["CLOTH"]):
+            cfg = obj.gpuxpbd
+            with suspend_post_cloth_state(obj, mute_armature=False, auto_parent_armature=False):
+                mdata = extract_cloth_topology(
+                    obj,
+                    depsgraph,
+                    pin_group_name=cfg.pin_group,
+                    invert_pin=bool(cfg.invert_pin),
+                    enable_sewing=bool(cfg.enable_sewing),
+                )
+            flags = 0
+            if cfg.enable_self_collision:
+                flags |= XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION
+            if cfg.enable_body_collision:
+                flags |= XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION
+            if cfg.enable_ground:
+                flags |= XPBD_CLOTH_FLAG_ENABLE_GROUND
+            if cfg.enable_pressure:
+                flags |= XPBD_CLOTH_FLAG_ENABLE_PRESSURE
+            if cfg.enable_tether:
+                flags |= XPBD_CLOTH_FLAG_ENABLE_TETHER
+            if cfg.hard_pin_mode:
+                flags |= XPBD_CLOTH_FLAG_HARD_PINS
+
+            eid = self.client.add_cloth(
+                positions_xyz=mdata.rest_world_pos,
+                triangles=mdata.triangles,
+                sewing_edges=mdata.sewing_edges if (cfg.enable_sewing and mdata.sewing_edges.size > 0) else None,
+                pin_weights=mdata.pin_weights,
+                stretch_weights=mdata.stretch_comp_mult,
+                bend_weights=mdata.bend_comp_mult,
+                friction_weights=mdata.friction_mult,
+                thickness_weights=mdata.thickness_mult,
+                mass_weights=mdata.mass_mult,
+                shrink_weights=mdata.shrink_mult,
+                flags=flags,
+                material_id=mat_idx,
+                weld_tolerance=float(cfg.weld_distance) if cfg.weld_uv_seams else 0.0,
+                stretch_compliance=float(cfg.stretch_compliance),
+                bend_compliance=float(cfg.bend_compliance),
+                sew_compliance=float(cfg.sew_compliance),
+                pin_compliance=float(cfg.pin_compliance),
+                constraint_damping=float(cfg.constraint_damping),
+                thickness=float(cfg.cloth_thickness),
+                friction=float(cfg.body_friction),
+                tether_max_scale=float(cfg.tether_max_scale),
+                tether_stiffness=float(cfg.tether_stiffness),
+                volume_compliance=float(cfg.volume_compliance) if cfg.enable_pressure else -1.0,
+                volume_scale=float(cfg.volume_scale),
+                pressure=float(cfg.pressure) if cfg.enable_pressure else 0.0,
+                air_drag=float(cfg.air_drag) if cfg.enable_wind else 0.0,
+                air_lift=float(cfg.air_lift) if cfg.enable_wind else 0.0,
+            )
+
+            # Optional cloth -> 6-DOF rigid body vertex attachment
+            target_rb = getattr(cfg, "rigid_attach_target", None)
+            if target_rb is not None and is_rna_alive(target_rb) and target_rb.as_pointer() in self._rigid_by_obj_ptr:
+                rrec = self._rigid_by_obj_ptr[target_rb.as_pointer()]
+                att_group = getattr(cfg, "rigid_attach_group", "").strip()
+                att_w = extract_vertex_group_weights(obj, mdata.rest_world_pos.shape[0], att_group) if att_group else None
+                if att_w is not None:
+                    idx = np.flatnonzero(att_w >= 0.5).astype(np.uint32)
+                    if idx.size > 0:
+                        st0 = self.client.read_rigid_state(rrec.entity_id)
+                        com0 = Vector((st0.com_inv_mass[0], st0.com_inv_mass[1], st0.com_inv_mass[2]))
+                        rot0 = Quaternion((st0.rot_xyzw[3], st0.rot_xyzw[0], st0.rot_xyzw[1], st0.rot_xyzw[2]))
+                        inv_rot0 = rot0.inverted()
+                        offsets = np.empty((idx.size, 3), dtype=np.float32)
+                        for k, vi in enumerate(idx):
+                            wp = Vector(mdata.rest_world_pos[int(vi)])
+                            lo_v = inv_rot0 @ (wp - com0)
+                            offsets[k] = (lo_v.x, lo_v.y, lo_v.z)
+                        self.client.attach_particles_to_rigid(
+                            eid,
+                            rrec.entity_id,
+                            idx,
+                            offsets,
+                            compliance=float(getattr(cfg, "rigid_attach_compliance", 1e-6)),
+                        )
+
+            rec = _ClothRecord(
+                obj=obj,
+                entity_id=eid,
+                mesh_data=mdata,
+                rest_local_pos=mdata.base_local_pos.copy(),
+                peak_wetness=np.zeros(mdata.rest_world_pos.shape[0], dtype=np.float32),
+            )
+            if self.mode == "BAKE":
+                pc2_path = Path(bpy.path.abspath(cfg.custom_cache_path)) if cfg.custom_cache_path.strip() else default_cache_path_for_object(obj)
+                rec.pc2_path = pc2_path
+                rec.writer = Pc2StreamWriter(pc2_path, mdata.rest_world_pos.shape[0], self.first)
+                rec.writer.append_frame(mdata.base_local_pos)
+            self.cloths.append(rec)
+
+        # 3. Register Hair Curves
+        for h_idx, obj in enumerate(roster["HAIR"]):
+            cfg = obj.gpuxpbd
+            world_pts, local_pts, offsets, pin_w = _extract_hair_curves(obj, depsgraph)
+            hflags = 0
+            if cfg.enable_self_collision:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION
+            if cfg.enable_body_collision:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION
+            if cfg.enable_ground:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_GROUND
+            if cfg.enable_tether:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_TETHER
+            eid = self.client.add_hair(
+                positions_xyz=world_pts,
+                strand_offsets=offsets,
+                pin_weights=pin_w,
+                flags=hflags,
+                material_id=100 + h_idx,
+                root_stiffness=float(cfg.hair_root_stiffness),
+                shape_retention=float(cfg.hair_shape_retention),
+                tip_taper=float(cfg.hair_tip_taper),
+                self_collision_radius=float(cfg.cloth_thickness),
+                friction=float(cfg.body_friction),
+                thickness=float(cfg.cloth_thickness),
+                constraint_damping=float(cfg.constraint_damping),
+                tether_max_scale=float(cfg.tether_max_scale),
+                tether_stiffness=float(cfg.tether_stiffness),
+            )
+            self.hairs.append(
+                _HairRecord(
+                    obj=obj,
+                    entity_id=eid,
+                    rest_local_pos=local_pts,
+                    peak_wetness=np.zeros(world_pts.shape[0], dtype=np.float32),
+                )
+            )
+
+        # 4. Register Fluid Domain
+        if has_fluid and fluid_pts_world is not None:
+            particle_radius = 0.5 * spacing
+            fid = self.client.add_fluid_domain(
+                positions_xyz=fluid_pts_world,
+                velocities_xyz=fluid_vels_world,
+                particle_radius=particle_radius,
+                rest_density=fluid_rest_density,
+                compliance=float(self.wcfg.fluid_compliance),
+                viscosity=float(self.wcfg.fluid_viscosity),
+                vorticity=float(self.wcfg.fluid_vorticity),
+                pair_separation=float(self.wcfg.fluid_pair_separation) * spacing,
+                xsph_blend=float(self.wcfg.fluid_viscosity),
+                domain_lower=(fluid_lower.x, fluid_lower.y, fluid_lower.z),
+                domain_upper=(fluid_lower.x + fluid_size.x, fluid_lower.y + fluid_size.y, fluid_lower.z + fluid_size.z),
+                initial_velocity=tuple(float(x) for x in self.wcfg.fluid_initial_velocity),
+                emitters=fluid_emitters or None,
+                outflows=fluid_outflows or None,
+            )
+            frame0_local = np.empty((fluid_capacity, 3), dtype=np.float32)
+            frame0_local[:, 0] = 0.0
+            frame0_local[:, 1] = 0.0
+            frame0_local[:, 2] = np.float32(FLUID_INACTIVE_Z * spacing)
+            init_n = int(fluid_pts_world.shape[0])
+            if init_n > 0:
+                frame0_local[:init_n] = fluid_pts_world - np.asarray((fluid_lower.x, fluid_lower.y, fluid_lower.z), dtype=np.float32)
+
+            frec = _FluidRecord(
+                entity_id=fid,
+                lower=fluid_lower.copy(),
+                size=fluid_size.copy(),
+                spacing=spacing,
+                particle_radius=particle_radius,
+                initial_count=init_n,
+                capacity=fluid_capacity,
+                dynamic_topology=bool(fluid_emitters or fluid_outflows),
+                frame0_local=frame0_local,
+            )
+            if self.mode == "BAKE":
+                if bpy.data.is_saved and bpy.data.filepath:
+                    blend = Path(bpy.data.filepath)
+                    fdir = blend.parent / f"blendcache_{blend.stem}_gpuxpbd_world"
+                else:
+                    fdir = Path(bpy.app.tempdir) / "gpu_xpbd_world_cache"
+                fdir.mkdir(parents=True, exist_ok=True)
+                frec.pc2_path = fdir / "xpbd_world_liquid.pc2"
+                frec.writer = Pc2StreamWriter(frec.pc2_path, fluid_capacity, self.first)
+                frec.writer.append_frame(frame0_local)
+            else:
+                frec.live_obj = self._ensure_liquid_display_object(frec, frame0_local)
+            self.fluid = frec
+
+        # 5. Register Colliders
+        for obj in roster["COLLIDER"]:
+            wverts, tris, _ = _extract_collider_mesh_world(obj, depsgraph)
+            if wverts.shape[0] == 0 or tris.shape[0] == 0:
+                continue
+            cfg = obj.gpuxpbd
+            margin = float(cfg.collider_margin) if cfg.use_collider_override else 0.008
+            friction = float(cfg.collider_friction) if cfg.use_collider_override else 0.35
+            cid = self.client.add_collider(
+                vertices_xyz=wverts,
+                triangles=tris,
+                flags=XPBD_COLLIDER_FLAG_RIGID if obj.animation_data is not None else XPBD_COLLIDER_FLAG_STATIC,
+                margin=margin,
+                friction=friction,
+            )
+            ev = obj.evaluated_get(depsgraph)
+            self.colliders.append(
+                _ColliderRecord(
+                    obj=obj,
+                    entity_id=cid,
+                    expected_verts=int(wverts.shape[0]),
+                    last_mw=np.asarray(ev.matrix_world, dtype=np.float32).copy(),
+                )
+            )
+
+        # 6. Upload Force Fields & Coupling Matrix
+        fields = _extract_force_fields(self.scene, depsgraph)
+        self.client.set_force_fields(fields)
+        self.client.set_coupling_matrix(self._build_coupling_config())
+        self.done = 1
+
+    def _sync_inputs_for_frame(self, depsgraph: bpy.types.Depsgraph) -> None:
+        assert self.client is not None
+        # Update animated colliders
+        for crec in self.colliders:
+            if not is_rna_alive(crec.obj):
+                continue
+            ev = crec.obj.evaluated_get(depsgraph)
+            cur_mw = np.asarray(ev.matrix_world, dtype=np.float32)
+            has_mods = any(m.show_viewport for m in crec.obj.modifiers)
+            if not has_mods and crec.last_mw is not None and np.array_equal(cur_mw, crec.last_mw):
+                continue
+            wverts, _, _ = _extract_collider_mesh_world(crec.obj, depsgraph)
+            if wverts.shape[0] == crec.expected_verts:
+                self.client.update_collider_mesh(crec.entity_id, wverts)
+                crec.last_mw = cur_mw.copy()
+
+        # Update animated cloth pins when pre-deformers exist
+        for rec in self.cloths:
+            if not is_rna_alive(rec.obj):
+                continue
+            if rec.mesh_data.has_pre_deformers and float(rec.mesh_data.pin_weights.max(initial=0.0)) > 0.0:
+                skinned = sample_cloth_skinned_world_positions(
+                    rec.obj, depsgraph, rec.mesh_data.base_local_pos, rec.mesh_data.has_pre_deformers
+                )
+                targets = np.empty((skinned.shape[0], 4), dtype=np.float32)
+                targets[:, :3] = skinned
+                targets[:, 3] = rec.mesh_data.pin_weights
+                self.client.update_pins(rec.entity_id, targets)
+
+        # Update dynamic force fields & coupling settings live
+        self.client.set_force_fields(_extract_force_fields(self.scene, depsgraph))
+        self.client.set_coupling_matrix(self._build_coupling_config())
+
+    def step_frame(self, depsgraph: bpy.types.Depsgraph, frame: Optional[int] = None) -> None:
+        if self.client is None or not self.client.is_open:
+            return
+        self._sync_inputs_for_frame(depsgraph)
+
+        t0 = time.perf_counter()
+        stats = self.client.step(
+            dt=self.dt,
+            substeps=int(self.wcfg.substeps),
+            solver_iterations=int(self.wcfg.solver_iterations),
+            self_collision_interval=1,
+        )
+        self._last_step_ms = (time.perf_counter() - t0) * 1000.0
+
+        max_wet = self._max_wetness_seen
+
+        # 1. Sync Cloth outputs
+        for rec in self.cloths:
+            if not is_rna_alive(rec.obj):
+                continue
+            world_pos = self.client.read_render_positions(rec.entity_id)
+            local_pos = world_to_local_points(world_pos, rec.obj.matrix_world)
+            wet = self.client.read_wetness(rec.entity_id)
+            res = self.client.read_residual_error(rec.entity_id)
+
+            if wet is not None and wet.size == rec.rest_local_pos.shape[0]:
+                if rec.peak_wetness is None:
+                    rec.peak_wetness = wet.copy()
+                else:
+                    np.maximum(rec.peak_wetness, wet, out=rec.peak_wetness)
+                max_wet = max(max_wet, float(wet.max(initial=0.0)))
+                _set_point_float_attribute(rec.obj.data, WETNESS_ATTR_NAME, wet)
+            if res is not None and res.size == rec.rest_local_pos.shape[0]:
+                rec.last_residual = res
+                _set_point_float_attribute(rec.obj.data, RESIDUAL_ATTR_NAME, res)
+
+            if self.mode == "BAKE" and rec.writer is not None:
+                rec.writer.append_frame(local_pos)
+            else:
+                me = rec.obj.data
+                if len(me.vertices) == local_pos.shape[0]:
+                    me.vertices.foreach_set("co", local_pos.ravel())
+                    me.update()
+                    rec.obj.update_tag()
+
+        # 2. Sync Hair outputs
+        for hrec in self.hairs:
+            if not is_rna_alive(hrec.obj):
+                continue
+            world_pos = self.client.read_render_positions(hrec.entity_id)
+            local_pos = world_to_local_points(world_pos, hrec.obj.matrix_world)
+            wet = self.client.read_wetness(hrec.entity_id)
+            if wet is not None and wet.size == hrec.rest_local_pos.shape[0]:
+                if hrec.peak_wetness is None:
+                    hrec.peak_wetness = wet.copy()
+                else:
+                    np.maximum(hrec.peak_wetness, wet, out=hrec.peak_wetness)
+                max_wet = max(max_wet, float(wet.max(initial=0.0)))
+                _set_point_float_attribute(hrec.obj.data, WETNESS_ATTR_NAME, wet)
+            curves = hrec.obj.data
+            if len(curves.points) == local_pos.shape[0]:
+                curves.points.foreach_set("position", local_pos.ravel())
+                hrec.obj.update_tag()
+
+        # 3. Sync Fluid outputs
+        if self.fluid is not None:
+            frec = self.fluid
+            with self.client.map_buffer(frec.entity_id, 1) as pos_view:  # XPBD_BUFFER_POS
+                n_read = min(frec.capacity, int(pos_view.shape[0]))
+                local_pts = np.empty((frec.capacity, 3), dtype=np.float32)
+                local_pts[:, 0] = 0.0
+                local_pts[:, 1] = 0.0
+                local_pts[:, 2] = np.float32(FLUID_INACTIVE_Z * frec.spacing)
+                lower_np = np.asarray((frec.lower.x, frec.lower.y, frec.lower.z), dtype=np.float32)
+                if frec.dynamic_topology:
+                    act = self.client.read_active(frec.entity_id)
+                    # Fluid positions start at fluid's particle offset; map_buffer(POS) starts at fluid offset.
+                    # For non-dynamic or dynamic slots, keep finite slots inside domain.
+                    slice_pos = np.array(pos_view[:n_read, :3], dtype=np.float32, copy=True)
+                    rel = slice_pos - lower_np
+                    valid = np.all(np.isfinite(rel), axis=1) & (rel[:, 2] >= -frec.spacing)
+                    local_pts[:n_read][valid] = rel[valid]
+                    del act
+                else:
+                    local_pts[:n_read] = pos_view[:n_read, :3] - lower_np
+
+            if self.mode == "BAKE" and frec.writer is not None:
+                frec.writer.append_frame(local_pts)
+            elif frec.live_obj is not None and is_rna_alive(frec.live_obj):
+                me = frec.live_obj.data
+                if len(me.vertices) == frec.capacity:
+                    me.vertices.foreach_set("co", local_pts.ravel())
+                    me.update()
+                    frec.live_obj.update_tag()
+
+        # 4. Sync 6-DOF Rigid Bodies
+        for rrec in self.rigids:
+            if not is_rna_alive(rrec.obj):
+                continue
+            st = self.client.read_rigid_state(rrec.entity_id)
+            com = Vector((float(st.com_inv_mass[0]), float(st.com_inv_mass[1]), float(st.com_inv_mass[2])))
+            rot_q = Quaternion((float(st.rot_xyzw[3]), float(st.rot_xyzw[0]), float(st.rot_xyzw[1]), float(st.rot_xyzw[2])))
+            rot_q.normalize()
+            origin_loc = com - (rot_q @ rrec.com_local_offset)
+
+            if self.mode == "BAKE":
+                rrec.baked_locations.append((float(origin_loc.x), float(origin_loc.y), float(origin_loc.z)))
+                rrec.baked_quats_wxyz.append((float(rot_q.w), float(rot_q.x), float(rot_q.y), float(rot_q.z)))
+            else:
+                rrec.obj.rotation_mode = "QUATERNION"
+                rrec.obj.location = origin_loc
+                rrec.obj.rotation_quaternion = rot_q
+                rrec.obj.update_tag()
+
+        self._max_wetness_seen = max_wet
+        self.wcfg.stat_last_ms = float(self._last_step_ms)
+        self.wcfg.stat_particles = int(stats.particle_count)
+        self.wcfg.stat_rigids = int(stats.rigid_body_count)
+        self.wcfg.stat_max_wetness = float(max_wet)
+        if frame is not None:
+            self.last_frame = int(frame)
+        self.done += 1
+
+    def publish_bake(self) -> None:
+        if self.mode != "BAKE" or self.published:
+            return
+
+        # 1. Finalize Cloth .pc2 caches + peak wetness attributes
+        for rec in self.cloths:
+            if rec.writer is not None:
+                rec.writer.close()
+                rec.writer = None
+            if is_rna_alive(rec.obj) and rec.pc2_path is not None:
+                mod = ensure_mesh_cache_modifier(rec.obj, rec.pc2_path, self.first)
+                if bpy.data.is_saved and bpy.data.filepath:
+                    try:
+                        mod.filepath = bpy.path.relpath(str(rec.pc2_path))
+                    except ValueError:
+                        mod.filepath = str(rec.pc2_path)
+                if rec.peak_wetness is not None:
+                    _set_point_float_attribute(rec.obj.data, WETNESS_ATTR_NAME, rec.peak_wetness)
+
+        # 2. Finalize Fluid .pc2 cache + OpenVDB Liquid Display modifier
+        if self.fluid is not None:
+            frec = self.fluid
+            if frec.writer is not None:
+                frec.writer.close()
+                frec.writer = None
+            obj = self._ensure_liquid_display_object(frec, frec.frame0_local)
+            if frec.pc2_path is not None:
+                cache_mod = ensure_mesh_cache_modifier(obj, frec.pc2_path, self.first)
+                if bpy.data.is_saved and bpy.data.filepath:
+                    try:
+                        cache_mod.filepath = bpy.path.relpath(str(frec.pc2_path))
+                    except ValueError:
+                        cache_mod.filepath = str(frec.pc2_path)
+                cache_mod.interpolation = "NONE" if frec.dynamic_topology else "LINEAR"
+                # Ensure MESH_CACHE evaluates BEFORE OpenVDB Liquid Display Geometry Nodes modifier
+                mods = list(obj.modifiers)
+                disp = obj.modifiers.get(DISPLAY_MODIFIER)
+                if disp is not None and mods.index(cache_mod) > mods.index(disp):
+                    obj.modifiers.move(mods.index(cache_mod), mods.index(disp))
+            frec.live_obj = obj
+
+        # 3. Keyframe 6-DOF Rigid Bodies using Blender 5.3 Action/Channelbag API
+        for rrec in self.rigids:
+            if not is_rna_alive(rrec.obj) or not rrec.baked_locations:
+                continue
+            obj = rrec.obj
+            obj.rotation_mode = "QUATERNION"
+            n_f = len(rrec.baked_locations)
+            locs = np.asarray(rrec.baked_locations, dtype=np.float32)
+            quats = np.asarray(rrec.baked_quats_wxyz, dtype=np.float32)
+            for i in range(1, n_f):
+                if float(np.dot(quats[i], quats[i - 1])) < 0.0:
+                    quats[i] = -quats[i]
+
+            obj.location = tuple(locs[0])
+            obj.rotation_quaternion = tuple(quats[0])
+
+            action_name = f"{obj.name}_XPBDWorld"
+            old_act = bpy.data.actions.get(action_name)
+            if old_act is not None:
+                bpy.data.actions.remove(old_act)
+            action = bpy.data.actions.new(action_name)
+            slot = action.slots.new("OBJECT", obj.name)
+            channels = action_ensure_channelbag_for_slot(action, slot)
+
+            coords = np.empty((n_f, 2), dtype=np.float32)
+            coords[:, 0] = np.arange(self.first, self.first + n_f, dtype=np.float32)
+            linear = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["LINEAR"].value
+            interp = np.full(n_f, linear, dtype=np.int32)
+
+            for axis in range(3):
+                fc = channels.fcurves.new("location", index=axis)
+                coords[:, 1] = locs[:, axis]
+                fc.keyframe_points.add(n_f)
+                fc.keyframe_points.foreach_set("co", coords.ravel())
+                fc.keyframe_points.foreach_set("interpolation", interp)
+                fc.update()
+
+            for ch in range(4):
+                fc = channels.fcurves.new("rotation_quaternion", index=ch)
+                coords[:, 1] = quats[:, ch]
+                fc.keyframe_points.add(n_f)
+                fc.keyframe_points.foreach_set("co", coords.ravel())
+                fc.keyframe_points.foreach_set("interpolation", interp)
+                fc.update()
+
+            anim = obj.animation_data_create()
+            anim.action = action
+            anim.action_slot = slot
+
+        self.published = True
+
+    def close(self, restore_live: bool = False) -> None:
+        if restore_live and self.mode == "LIVE":
+            for rec in self.cloths:
+                if is_rna_alive(rec.obj):
+                    me = rec.obj.data
+                    if len(me.vertices) == rec.rest_local_pos.shape[0]:
+                        me.vertices.foreach_set("co", rec.rest_local_pos.ravel())
+                        me.update()
+            for hrec in self.hairs:
+                if is_rna_alive(hrec.obj):
+                    curves = hrec.obj.data
+                    if len(curves.points) == hrec.rest_local_pos.shape[0]:
+                        curves.points.foreach_set("position", hrec.rest_local_pos.ravel())
+            for rrec in self.rigids:
+                if is_rna_alive(rrec.obj):
+                    rrec.obj.location = rrec.rest_location
+                    rrec.obj.rotation_mode = rrec.rest_rotation_mode
+                    rrec.obj.rotation_quaternion = rrec.rest_rotation_quat
+                    rrec.obj.rotation_euler = rrec.rest_rotation_euler
+
+        for rec in self.cloths:
+            if rec.writer is not None:
+                try:
+                    rec.writer.close()
+                finally:
+                    rec.writer = None
+            if self.mode == "BAKE" and not self.published and rec.pc2_path is not None:
+                rec.pc2_path.unlink(missing_ok=True)
+        if self.fluid is not None:
+            if self.fluid.writer is not None:
+                try:
+                    self.fluid.writer.close()
+                finally:
+                    self.fluid.writer = None
+            if self.mode == "BAKE" and not self.published and self.fluid.pc2_path is not None:
+                self.fluid.pc2_path.unlink(missing_ok=True)
+        if self.client is not None:
+            client, self.client = self.client, None
+            client.close()
+        _ACTIVE_WORLD_SESSIONS.discard(self)
+
+
+def free_unified_world_bake(scene: bpy.types.Scene) -> int:
+    removed = 0
+    for obj in list(scene.objects):
+        if not is_rna_alive(obj):
+            continue
+        if obj.get("gpuxpbd_world_liquid_result", False):
+            remove_mesh_cache_modifier(obj, delete_file=True)
+            me = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if me is not None and me.users == 0:
+                bpy.data.meshes.remove(me)
+            removed += 1
+            continue
+        cfg = getattr(obj, "gpuxpbd", None)
+        if cfg is not None and cfg.role == "CLOTH":
+            if obj.modifiers.get(CACHE_MODIFIER_NAME) is not None:
+                remove_mesh_cache_modifier(obj, delete_file=True)
+                removed += 1
+    if getattr(scene, "xpbd_world", None) is not None:
+        scene.xpbd_world.liquid_result = None
+    return removed
