@@ -4,7 +4,7 @@ Phase 0 Verification Suite — Unified XPBD Multi-Physics Engine (v1.0)
 
 Verifies all Phase 0 acceptance gates:
   1. Single-library C ABI v1.0 (XPBD_WORLD_ABI_VERSION == 10000) & zero external runtime deps.
-  2. Cross-backend single-source Slang equivalence: Metal vs Vulkan (MoltenVK) match < 1e-5
+  2. Cross-backend single-source Slang equivalence: Metal or CUDA vs Vulkan match < 1e-5
      on particle positions, velocities, and signed 6-DOF wave-reduced atomic accumulators.
   3. Hot-kernel Metal override (shaders/overrides/metal/phase0_override.metal) empirically active.
   4. Dynamic 2x-growable ParticlePool (> 300k particles) & RigidBodyPool (> 16 rigid bodies)
@@ -323,6 +323,28 @@ def library_path() -> Path:
     return BIN_DIR / "libgpu_xpbd_world.so"
 
 
+def platform_backends() -> tuple[int, ...]:
+    if sys.platform == "darwin":
+        return (XPBD_BACKEND_METAL, XPBD_BACKEND_VULKAN)
+    if sys.platform == "win32":
+        return (XPBD_BACKEND_CUDA, XPBD_BACKEND_VULKAN)
+    # Probe the driver, not world_create: a broken embedded CUDA shader is a
+    # test failure on a CUDA host, not a reason to skip that backend.
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+    except OSError as exc:
+        if "libcuda.so.1: cannot open shared object file: No such file" not in str(exc):
+            raise
+        return (XPBD_BACKEND_VULKAN,)
+    rc = driver.cuInit(0)
+    if rc == 100:  # CUDA_ERROR_NO_DEVICE
+        return (XPBD_BACKEND_VULKAN,)
+    assert rc == 0, f"cuInit failed: {rc}"
+    count = ctypes.c_int()
+    assert driver.cuDeviceGetCount(ctypes.byref(count)) == 0
+    return (XPBD_BACKEND_CUDA, XPBD_BACKEND_VULKAN) if count.value else (XPBD_BACKEND_VULKAN,)
+
+
 def load_world_lib() -> ctypes.CDLL:
     path = library_path()
     assert path.is_file(), f"Missing world library: {path}"
@@ -479,8 +501,8 @@ def test_abi_and_runtime_deps(lib: ctypes.CDLL) -> None:
         info = XpbdWorldInfo()
         info.struct_size = ctypes.sizeof(XpbdWorldInfo)
         assert lib.xpbd_world_get_info(w, ctypes.byref(info)) == XPBD_STATUS_OK
+        assert info.backend == platform_backends()[0]
         if sys.platform == "darwin":
-            assert info.backend == XPBD_BACKEND_METAL
             assert info.uma_zero_copy == 1
             assert info.hot_kernel_override_active == 1
         print(
@@ -559,6 +581,8 @@ def run_cross_backend_scenario(lib: ctypes.CDLL, backend: int):
             velocities_xyz=None,
             particle_radius=0.025,
             rest_density=1000.0,
+            domain_lower=(ctypes.c_float * 3)(-1, -1, 0),
+            domain_upper=(ctypes.c_float * 3)(1, 1, 2),
         )
         fluid_id = lib.xpbd_add_fluid_domain(w, ctypes.byref(fdesc))
         assert fluid_id != 0, last_err(lib)
@@ -644,6 +668,17 @@ def run_cross_backend_scenario(lib: ctypes.CDLL, backend: int):
         assert lib.xpbd_world_step(w, ctypes.byref(probe_step), ctypes.byref(probe_stats)) == XPBD_STATUS_OK
         probe_accum = [float(probe_stats.rigid_accumulator[i]) for i in range(6)]
 
+        info = XpbdWorldInfo(struct_size=ctypes.sizeof(XpbdWorldInfo))
+        assert lib.xpbd_world_get_info(w, ctypes.byref(info)) == XPBD_STATUS_OK
+        assert info.backend == stats.backend == backend and info.shader_content_hash != 0
+        assert info.hot_kernel_override_active == stats.hot_kernel_override_active
+        if sys.platform == "win32":
+            assert info.uma_zero_copy == 0 and info.binary_archive_bypassed == 0
+            if backend == XPBD_BACKEND_CUDA or not info.archive_path:
+                assert not info.archive_path and not info.binary_archive_hit
+            elif info.binary_archive_hit:
+                assert Path(os.fsdecode(info.archive_path)).is_file()
+
         return {
             "backend": stats.backend,
             "override_active": int(stats.hot_kernel_override_active),
@@ -657,53 +692,46 @@ def run_cross_backend_scenario(lib: ctypes.CDLL, backend: int):
         lib.xpbd_world_destroy(w)
 
 
-def test_metal_vs_vulkan_equivalence_and_override(lib: ctypes.CDLL) -> None:
-    mtl = run_cross_backend_scenario(lib, XPBD_BACKEND_METAL)
-    vk = run_cross_backend_scenario(lib, XPBD_BACKEND_VULKAN)
+def test_backend_equivalence_and_override(lib: ctypes.CDLL, backends: tuple[int, ...]) -> None:
+    results = {}
+    for backend in backends:
+        result = run_cross_backend_scenario(lib, backend)
+        delta = result["probe_accum"][0] - result["normal_accum"][0]
+        expected = 1.0 if backend == XPBD_BACKEND_METAL else -0.75
+        assert abs(delta - expected) < 1e-4, (backend, delta, expected)
+        assert result["normal_accum"][2] < -1.0
+        if backend == XPBD_BACKEND_METAL:
+            assert result["override_active"] == 1
+        elif backend == XPBD_BACKEND_VULKAN:
+            assert result["override_active"] == 0
+        print(f"[PASS] backend={backend} Phase 0 GPU probe: delta={delta:+.4f}")
+        results[backend] = result
+    if len(backends) == 1:
+        return
+    primary, vk = (results[b] for b in backends)
 
     max_pos_diff = 0.0
-    for a, b in zip(mtl["cloth_pos"] + mtl["fluid_pos"], vk["cloth_pos"] + vk["fluid_pos"]):
+    for a, b in zip(primary["cloth_pos"] + primary["fluid_pos"], vk["cloth_pos"] + vk["fluid_pos"], strict=True):
         for k in range(4):
             max_pos_diff = max(max_pos_diff, abs(a[k] - b[k]))
 
     max_vel_diff = 0.0
-    for a, b in zip(mtl["cloth_vel"], vk["cloth_vel"]):
+    for a, b in zip(primary["cloth_vel"], vk["cloth_vel"], strict=True):
         for k in range(4):
             max_vel_diff = max(max_vel_diff, abs(a[k] - b[k]))
 
-    accum_diffs = [abs(mtl["normal_accum"][i] - vk["normal_accum"][i]) for i in range(6)]
+    accum_diffs = [abs(primary["normal_accum"][i] - vk["normal_accum"][i]) for i in range(6)]
     max_accum_diff = max(accum_diffs)
 
-    assert max_pos_diff < 1e-5, f"Metal vs Vulkan position mismatch: {max_pos_diff}"
-    assert max_vel_diff < 1e-5, f"Metal vs Vulkan velocity mismatch: {max_vel_diff}"
-    assert max_accum_diff < 1e-5, (
-        f"Metal vs Vulkan 6-DOF accumulator mismatch: {max_accum_diff}\n"
-        f"  Metal : {mtl['normal_accum']}\n"
-        f"  Vulkan: {vk['normal_accum']}"
-    )
-    # Confirm negative gravity produced negative force in Z (component 2) on both backends!
-    assert mtl["normal_accum"][2] < -1.0 and vk["normal_accum"][2] < -1.0
-
-    # Verify Metal hot-kernel override executed on GPU silicon (probe delta = +1.0 on Metal vs -0.75 on Vulkan).
-    assert mtl["override_active"] == 1
-    assert vk["override_active"] == 0
-    mtl_probe_delta = mtl["probe_accum"][0] - mtl["normal_accum"][0]
-    vk_probe_delta = vk["probe_accum"][0] - vk["normal_accum"][0]
-    assert abs(mtl_probe_delta - 1.0) < 1e-4, f"Metal override probe delta {mtl_probe_delta} != +1.0"
-    assert abs(vk_probe_delta - (-0.75)) < 1e-4, f"Vulkan Slang probe delta {vk_probe_delta} != -0.75"
-
+    assert max(max_pos_diff, max_vel_diff, max_accum_diff) < 1e-5, (max_pos_diff, max_vel_diff, max_accum_diff)
     print(
-        f"[PASS] Metal vs Vulkan (MoltenVK) Slang equivalence: "
+        f"[PASS] backends={backends} Slang equivalence: "
         f"max_pos_diff={max_pos_diff:.2e}, max_vel_diff={max_vel_diff:.2e}, max_accum_diff={max_accum_diff:.2e}"
     )
-    print(
-        f"[PASS] Hot-kernel Metal override verified on GPU: "
-        f"Metal probe_delta={mtl_probe_delta:+.4f} (phase0_hot_override) vs Vulkan={vk_probe_delta:+.4f} (Slang)"
-    )
 
 
-def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
-    desc = make_world_desc(XPBD_BACKEND_METAL, init_p=64, init_r=4, init_c=16)
+def test_dynamic_pools_and_mapping_guard(lib: ctypes.CDLL, backend: int) -> None:
+    desc = make_world_desc(backend, init_p=64, init_r=4, init_c=16)
     w = lib.xpbd_world_create(ctypes.byref(desc))
     assert w != 0, last_err(lib)
 
@@ -737,6 +765,8 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
                 velocities_xyz=None,
                 particle_radius=0.02,
                 rest_density=1000.0,
+                domain_lower=(ctypes.c_float * 3)(-1, -1, -1),
+                domain_upper=(ctypes.c_float * 3)(1, 1, 1),
             )
             fid = lib.xpbd_add_fluid_domain(w, ctypes.byref(fdesc))
             assert fid != 0, f"Fluid chunk {chunk} growth failed: {last_err(lib)}"
@@ -786,7 +816,7 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
             assert abs(com[0] - float(check_idx)) < 1e-6 and abs(com[3] - expected_inv_mass) < 1e-3
             lib.xpbd_unmap_entity_buffer(w, ctypes.byref(rview))
 
-        # 4. Verify UMA zero-copy mapping lifetime guard blocks step() while mapped!
+        # The mapping lifetime guard applies to both UMA and staging mappings.
         view = XpbdMappedView()
         assert lib.xpbd_map_entity_buffer(w, sentinel_cloth, XPBD_BUFFER_POS, ctypes.byref(view)) == XPBD_STATUS_OK
         assert lib.xpbd_world_get_info(w, ctypes.byref(info)) == XPBD_STATUS_OK
@@ -814,7 +844,7 @@ def test_dynamic_pools_and_uma_guard(lib: ctypes.CDLL) -> None:
         assert all(math.isfinite(stats.rigid_accumulator[i]) for i in range(6))
 
         print(
-            f"[PASS] Dynamic pools & UMA guard: particles={info.particle_count} (cap={info.particle_capacity}), "
+            f"[PASS] backend={backend} dynamic pools & mapping guard: particles={info.particle_count} (cap={info.particle_capacity}), "
             f"rigids={info.rigid_body_count} (cap={info.rigid_body_capacity}), map/unmap guard verified"
         )
     finally:
@@ -940,9 +970,11 @@ def main() -> int:
 
     lib = load_world_lib()
     test_abi_and_runtime_deps(lib)
+    backends = platform_backends()
+    test_backend_equivalence_and_override(lib, backends)
+    for backend in backends:
+        test_dynamic_pools_and_mapping_guard(lib, backend)
     if sys.platform == "darwin":
-        test_metal_vs_vulkan_equivalence_and_override(lib)
-        test_dynamic_pools_and_uma_guard(lib)
         test_metal_archive_and_shader_validation()
     print("=== ALL PHASE 0 GATES PASSED ===")
     return 0

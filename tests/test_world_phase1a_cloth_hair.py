@@ -12,12 +12,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from test_world_phase0 import library_path, platform_backends
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN_DIR = ROOT / "addon" / "gpu_xpbd_cloth" / "bin"
-
-BACKEND_METAL = 1
-BACKEND_VULKAN = 3
 STATUS_OK = 0
 
 BUFFER_POS = 1
@@ -190,8 +187,7 @@ class MappedView(ctypes.Structure):
 
 
 def load_library() -> ctypes.CDLL:
-    path = BIN_DIR / ("libgpu_xpbd_world.dylib" if sys.platform == "darwin" else "libgpu_xpbd_world.so")
-    lib = ctypes.CDLL(str(path))
+    lib = ctypes.CDLL(str(library_path()))
     lib.xpbd_world_create.argtypes = [ctypes.POINTER(WorldDesc)]
     lib.xpbd_world_create.restype = ctypes.c_uint64
     lib.xpbd_world_destroy.argtypes = [ctypes.c_uint64]
@@ -202,6 +198,8 @@ def load_library() -> ctypes.CDLL:
     lib.xpbd_add_cloth.restype = ctypes.c_uint32
     lib.xpbd_add_hair.argtypes = [ctypes.c_uint64, ctypes.POINTER(HairDesc)]
     lib.xpbd_add_hair.restype = ctypes.c_uint32
+    lib.xpbd_remove_entity.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
+    lib.xpbd_remove_entity.restype = ctypes.c_int32
     lib.xpbd_add_collider.argtypes = [ctypes.c_uint64, ctypes.POINTER(ColliderDesc)]
     lib.xpbd_add_collider.restype = ctypes.c_uint32
     lib.xpbd_update_collider_mesh.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
@@ -432,6 +430,82 @@ def test_closed_volume(lib: ctypes.CDLL, backend: int) -> None:
         lib.xpbd_world_destroy(world)
 
 
+def test_dense_self_collision(lib: ctypes.CDLL, backends: tuple[int, ...]) -> None:
+    n, edge = 17, 1.0 / 64
+    xyz = [(x * edge, y * edge, 0.) for y in range(n) for x in range(n)]
+    faces = [t for i in range(n * (n - 1)) if i % n != n - 1
+             for t in ((i, i + 1, i + n), (i + 1, i + n + 1, i + n))]
+    reference = None
+    for backend in backends:
+        world = create_world(lib, backend, gravity=(0., 0., 0.))
+        try:
+            # Prime the GPU tables, then retire a near-overlapping entity
+            # without renumbering the remaining particles.
+            old, _keep_old = make_cloth_desc([(x, y, edge / 4) for x, y, _ in xyz[:2] + [xyz[n]]],
+                                              [(0, 1, 2)], [1.] * 3, CLOTH_SELF)
+            retired = lib.xpbd_add_cloth(world, ctypes.byref(old))
+            assert retired, last_error(lib)
+            step(lib, world, substeps=1, iterations=1)
+            desc, _keep = make_cloth_desc(xyz, faces, [1.] * len(xyz), CLOTH_SELF)
+            # Only direct horizontal/vertical neighbors overlap, never the opposite quad diagonal.
+            desc.thickness = 0.625 * edge
+            entity = lib.xpbd_add_cloth(world, ctypes.byref(desc))
+            assert entity and lib.xpbd_remove_entity(world, retired) == STATUS_OK, last_error(lib)
+            for _ in range(3):
+                step(lib, world, substeps=2, iterations=3)
+            out = read_float4(lib, world, entity, BUFFER_RENDER_POS)
+            residual = read_floats(lib, world, entity, BUFFER_RESIDUAL_ERROR)
+            assert_finite(out)
+            assert len(residual) == len(xyz) and all(0 <= r < 1e-3 for r in residual), max(residual)
+            drift = max(math.dist(p[:3], q) for p, q in zip(out, xyz, strict=True))
+            assert drift < 1e-3 * edge, (backend, drift)
+            if reference is not None:
+                assert max(math.dist(p[:3], q[:3]) for p, q in zip(out, reference, strict=True)) < 1e-3 * edge
+            reference = out
+            print(f"[PASS] backend={backend} dense 1-ring: drift={drift:.3g}, residual={max(residual):.3g}")
+        finally:
+            lib.xpbd_world_destroy(world)
+
+
+def test_high_inv_mass_volume(lib: ctypes.CDLL, backend: int) -> None:
+    # Closed outward tetrahedron; refine one corner for high inverse mass without
+    # shrinking the whole shell (scaling it uniformly would also shrink |grad V|).
+    xyz = [(0., 0., 0.)] + [tuple(size if k == axis else 0. for k in range(3))
+                              for size in (4., 0.025) for axis in range(3)]
+    faces = [(1, 2, 3)] + [t for i, j in ((2, 1), (1, 3), (3, 2))
+                            for t in ((0, i + 3, j + 3), (i + 3, i, j), (i + 3, j, j + 3))]
+    world = create_world(lib, backend, gravity=(0., 0., 0.))
+    try:
+        desc, _keep = make_cloth_desc(xyz, faces, [1.] * len(xyz), CLOTH_PRESSURE,
+                                      volume_compliance=0., volume_scale=1.02)
+        mass_weights = (ctypes.c_float * len(xyz))(*([0.02] * len(xyz)))
+        desc.mass_weights = mass_weights
+        entity = lib.xpbd_add_cloth(world, ctypes.byref(desc))
+        assert entity, last_error(lib)
+        rest = read_float4(lib, world, entity, BUFFER_POS)
+        gradients = [[0.] * 3 for _ in rest]
+        for a, b, c in faces:
+            for i, j, k in ((a, b, c), (b, c, a), (c, a, b)):
+                for d in range(3):
+                    u, v = (d + 1) % 3, (d + 2) % 3
+                    gradients[i][d] += (rest[j][u] * rest[k][v] - rest[j][v] * rest[k][u]) / 6.
+        denom = sum(p[3] * sum(gd * gd for gd in g) for p, g in zip(rest, gradients, strict=True))
+        assert max(p[3] for p in rest) > 3000 and denom > 2048, (rest, denom)
+        volume = sum(signed_tetra_volume([rest[a], rest[b], rest[c], xyz[0]]) for a, b, c in faces)
+        dlambda = volume * (desc.volume_scale - 1.) / denom
+        expected = [tuple(p[d] + p[3] * dlambda * g[d] for d in range(3))
+                    for p, g in zip(rest, gradients, strict=True)]
+        step(lib, world, substeps=1, iterations=1)
+        out = read_float4(lib, world, entity, BUFFER_POS)
+        assert_finite(out)
+        error = max(math.dist(p[:3], q) for p, q in zip(out, expected, strict=True))
+        inflated = sum(signed_tetra_volume([out[a], out[b], out[c], xyz[0]]) for a, b, c in faces)
+        assert error < 1e-4 and abs(inflated / volume - desc.volume_scale) < 0.002, (backend, denom, error, inflated)
+        print(f"[PASS] backend={backend} high-inverse-mass shell: denom={denom:.1f}, projection error={error:.3g}")
+    finally:
+        lib.xpbd_world_destroy(world)
+
+
 def make_force(kind: int) -> ForceField:
     f = ForceField()
     f.struct_size = ctypes.sizeof(ForceField)
@@ -537,7 +611,7 @@ def test_counting_sort() -> None:
 
 def run_validation_child() -> None:
     lib = load_library()
-    world = create_world(lib, BACKEND_METAL, capacity=32)
+    world = create_world(lib, platform_backends()[0], capacity=32)
     try:
         plane, keep_plane = add_plane(lib, world)
         desc, keep = make_cloth_desc([(0.0, 0.0, 0.8), (0.2, 0.0, 0.8), (0.0, 0.2, 0.8)], [(0, 1, 2)], [1.0] * 3, CLOTH_BODY | CLOTH_GROUND)
@@ -549,10 +623,8 @@ def run_validation_child() -> None:
         lib.xpbd_world_destroy(world)
 
 
-def run_m5_performance_benchmark() -> None:
-    if sys.platform != "darwin":
-        print("[SKIP] M5 benchmark requires macOS Metal")
-        return
+def run_performance_benchmark() -> None:
+    backend = platform_backends()[0]
     import numpy as np
 
     def grid(size: int):
@@ -571,7 +643,7 @@ def run_m5_performance_benchmark() -> None:
         pins = np.zeros(vertices.shape[0], dtype=np.float32)
         pins[:size] = 1.0
         world_lib = load_library()
-        world = create_world(world_lib, BACKEND_METAL, capacity=int(vertices.shape[0]))
+        world = create_world(world_lib, backend, capacity=int(vertices.shape[0]))
         try:
             desc, keep = make_cloth_desc(
                 [tuple(row) for row in vertices],
@@ -622,7 +694,7 @@ def run_m5_performance_benchmark() -> None:
         vertices, pins, offsets, segments = strands(count)
         total = int(vertices.shape[0])
         world_lib = load_library()
-        world = create_world(world_lib, BACKEND_METAL, capacity=total)
+        world = create_world(world_lib, backend, capacity=total)
         try:
             positions = (ctypes.c_float * (total * 3))(*vertices.ravel().tolist())
             inverse = (ctypes.c_float * total)(*[1.0] * total)
@@ -675,11 +747,14 @@ def main() -> int:
         run_validation_child()
         return 0
     if "--benchmark" in sys.argv:
-        run_m5_performance_benchmark()
+        run_performance_benchmark()
         return 0
     lib = load_library()
     test_counting_sort()
-    for backend in (BACKEND_METAL, BACKEND_VULKAN):
+    backends = platform_backends()
+    test_dense_self_collision(lib, backends)
+    for backend in backends:
+        test_high_inv_mass_volume(lib, backend)
         test_cloth_bvh_pins_lra(lib, backend)
         test_closed_volume(lib, backend)
         test_force_fields(lib, backend)

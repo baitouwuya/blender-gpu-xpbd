@@ -17,12 +17,9 @@ using CUcontext = void*;
 using CUmodule = void*;
 using CUfunction = void*;
 using CUstream = void*;
-using CUgraph = void*;
-using CUgraphExec = void*;
 
 constexpr CUresult CUDA_SUCCESS = 0;
 constexpr unsigned int CU_STREAM_NON_BLOCKING = 0x1;
-constexpr int CU_STREAM_CAPTURE_MODE_RELAXED = 2;
 constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
 constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
 constexpr int CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16;
@@ -55,12 +52,6 @@ struct CudaDriverApi {
     CUresult (*cuStreamCreate)(CUstream*, unsigned int) = nullptr;
     CUresult (*cuStreamDestroy_v2)(CUstream) = nullptr;
     CUresult (*cuStreamSynchronize)(CUstream) = nullptr;
-    CUresult (*cuStreamBeginCapture_v2)(CUstream, int) = nullptr;
-    CUresult (*cuStreamEndCapture)(CUstream, CUgraph*) = nullptr;
-    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec*, CUgraph, unsigned long long) = nullptr;
-    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream) = nullptr;
-    CUresult (*cuGraphExecDestroy)(CUgraphExec) = nullptr;
-    CUresult (*cuGraphDestroy)(CUgraph) = nullptr;
     CUresult (*cuLaunchKernel)(
         CUfunction,
         unsigned int, unsigned int, unsigned int,
@@ -122,12 +113,6 @@ struct CudaDriverApi {
 
         opt_sym(cuMemAllocHost_v2, "cuMemAllocHost_v2", "cuMemAllocHost");
         opt_sym(cuMemFreeHost, "cuMemFreeHost");
-        opt_sym(cuStreamBeginCapture_v2, "cuStreamBeginCapture_v2");
-        opt_sym(cuStreamEndCapture, "cuStreamEndCapture");
-        opt_sym(cuGraphInstantiateWithFlags, "cuGraphInstantiateWithFlags");
-        opt_sym(cuGraphLaunch, "cuGraphLaunch");
-        opt_sym(cuGraphExecDestroy, "cuGraphExecDestroy");
-        opt_sym(cuGraphDestroy, "cuGraphDestroy");
 
         CUresult rc = cuInit(0);
         if (rc != CUDA_SUCCESS) {

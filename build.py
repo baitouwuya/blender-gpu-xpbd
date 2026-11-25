@@ -4,8 +4,8 @@ Unified XPBD Multi-Physics Engine (v1.0) — Cross-Platform Build & Packaging Sc
 
 1. Compiles single-source Slang compute shaders (`shaders/`) via `tools/compile_shaders.py`
    into embedded MSL 3.0, Vulkan 1.1 SPIR-V 1.3, and portable CUDA C++ headers.
-2. On Windows/Linux CUDA build hosts with NVRTC available, precompiles embedded PTX into
-   `native/generated/world_shaders_cuda.h` so end users require zero CUDA Toolkit.
+2. On Windows/Linux CUDA build hosts with NVRTC available, precompiles embedded sm_89 CUBIN
+   plus compute_80 PTX into `native/generated/world_shaders_cuda.h` so end users require zero CUDA Toolkit.
 3. Compiles the single Unified XPBD World native library (`libgpu_xpbd_world.{dylib,dll,so}`)
    with Metal + Vulkan + CUDA Compute RHI and verifies C ABI v1.0 (10000).
 4. Packages a clean Blender 5.3+ extension zip archive (`dist/gpu_xpbd_cloth-1.0.0-<platform>.zip`).
@@ -182,17 +182,43 @@ def format_c_byte_array(name: str, data: bytes) -> str:
     return "\n".join(lines)
 
 
-def nvrtc_compile_ptx(nvrtc_dll_path: Path, cu_source: bytes, arch_flag: bytes = b"--gpu-architecture=compute_80") -> bytes:
+def locate_slang_cuda_prelude() -> Path | None:
+    slang_root = ROOT / ".cache" / "tools" / "slang"
+    if slang_root.is_dir():
+        matches = sorted(slang_root.rglob("slang-cuda-prelude.h"), reverse=True)
+        if matches:
+            return matches[0]
+    return None
+
+
+def nvrtc_compile_binary(
+    nvrtc_dll_path: Path,
+    cu_source: bytes,
+    arch_flag: bytes,
+    output_kind: str,
+) -> bytes:
     bin_dir = str(nvrtc_dll_path.parent)
     os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
     nvrtc = ctypes.CDLL(str(nvrtc_dll_path))
 
+    prelude_path = locate_slang_cuda_prelude()
+    headers_arr = None
+    names_arr = None
+    num_headers = 0
+    if prelude_path is not None and prelude_path.is_file():
+        prelude_bytes = prelude_path.read_bytes()
+        headers_arr = (ctypes.c_char_p * 1)(prelude_bytes)
+        names_arr = (ctypes.c_char_p * 1)(b"slang-cuda-prelude.h")
+        num_headers = 1
+
     prog = ctypes.c_void_p()
-    rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), cu_source, b"world_shaders.cu", 0, None, None)
+    rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), cu_source, b"world_shaders.cu", num_headers, headers_arr, names_arr)
     if rc != 0:
         raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
 
     opts = [arch_flag, b"--use_fast_math", b"-std=c++17"]
+    if prelude_path is not None:
+        opts.append(f"-I{prelude_path.parent}".encode("utf-8"))
     c_opts = (ctypes.c_char_p * len(opts))(*opts)
     rc = nvrtc.nvrtcCompileProgram(prog, len(opts), c_opts)
 
@@ -210,42 +236,90 @@ def nvrtc_compile_ptx(nvrtc_dll_path: Path, cu_source: bytes, arch_flag: bytes =
     if log_text:
         print(f"[NVRTC {arch_flag.decode()} log]\n{log_text}")
 
+    if output_kind == "ptx":
+        get_size = nvrtc.nvrtcGetPTXSize
+        get_binary = nvrtc.nvrtcGetPTX
+    elif output_kind == "cubin":
+        try:
+            get_size = nvrtc.nvrtcGetCUBINSize
+            get_binary = nvrtc.nvrtcGetCUBIN
+        except AttributeError as exc:
+            nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+            raise RuntimeError("NVRTC does not expose nvrtcGetCUBINSize/nvrtcGetCUBIN") from exc
+    else:
+        nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        raise ValueError(f"Unsupported NVRTC output kind: {output_kind}")
+
     out_sz = ctypes.c_size_t()
-    nvrtc.nvrtcGetPTXSize(prog, ctypes.byref(out_sz))
+    if get_size(prog, ctypes.byref(out_sz)) != 0 or out_sz.value == 0:
+        nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        raise RuntimeError(f"NVRTC failed to query {output_kind} size")
     buf = ctypes.create_string_buffer(out_sz.value)
-    nvrtc.nvrtcGetPTX(prog, buf)
+    if get_binary(prog, buf) != 0:
+        nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
+        raise RuntimeError(f"NVRTC failed to retrieve {output_kind}")
     data = buf.raw
-    if not data.endswith(b"\x00"):
+    if output_kind == "ptx" and not data.endswith(b"\x00"):
         data += b"\x00"
     nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
     return data
 
 
-def embed_world_cuda_ptx() -> int:
-    """On Windows/Linux hosts with NVRTC, compile Slang CUDA source into embedded PTX."""
+def embed_world_cuda_binaries() -> tuple[int, int]:
+    """On Windows/Linux hosts with NVRTC, embed sm_89 CUBIN and compute_80 PTX."""
     nvrtc_path = locate_nvrtc_dll()
     if nvrtc_path is None:
-        return 0
+        return 0, 0
     cuda_hdr = GENERATED_DIR / "world_shaders_cuda.h"
     text = cuda_hdr.read_text(encoding="utf-8")
     m = re.search(r'static const char g_world_cuda_source\[\]\s*=\s*R"([^(]*)\((.*?)\)\1";', text, flags=re.S)
     if not m:
         raise RuntimeError(f"Could not extract g_world_cuda_source from {cuda_hdr}")
     cu_src = m.group(2).encode("utf-8")
-    ptx = nvrtc_compile_ptx(nvrtc_path, cu_src, arch_flag=b"--gpu-architecture=compute_80")
-    placeholder = (
+    ptx = nvrtc_compile_binary(
+        nvrtc_path,
+        cu_src,
+        arch_flag=b"--gpu-architecture=compute_80",
+        output_kind="ptx",
+    )
+    cubin = b""
+    try:
+        cubin = nvrtc_compile_binary(
+            nvrtc_path,
+            cu_src,
+            arch_flag=b"--gpu-architecture=sm_89",
+            output_kind="cubin",
+        )
+    except RuntimeError as exc:
+        print(f"      NVRTC sm_89 CUBIN unavailable; keeping PTX fallback: {exc}")
+
+    cubin_placeholder = (
+        "static constexpr const unsigned char* g_world_cuda_cubin_sm89 = nullptr;\n"
+        "static constexpr size_t g_world_cuda_cubin_sm89_size = 0u;"
+    )
+    ptx_placeholder = (
         "static constexpr const unsigned char* g_world_cuda_ptx = nullptr;\n"
         "static constexpr size_t g_world_cuda_ptx_size = 0u;"
     )
-    if placeholder not in text:
-        raise RuntimeError(f"Missing PTX placeholder in {cuda_hdr}")
-    replacement = (
+    if cubin_placeholder not in text or ptx_placeholder not in text:
+        raise RuntimeError(f"Missing CUDA binary placeholder in {cuda_hdr}")
+    cubin_replacement = (
+        format_c_byte_array("g_world_cuda_cubin_sm89", cubin)
+        + "\nstatic constexpr size_t g_world_cuda_cubin_sm89_size = sizeof(g_world_cuda_cubin_sm89);"
+        if cubin
+        else cubin_placeholder
+    )
+    ptx_replacement = (
         format_c_byte_array("g_world_cuda_ptx", ptx)
         + "\nstatic constexpr size_t g_world_cuda_ptx_size = sizeof(g_world_cuda_ptx);"
     )
-    cuda_hdr.write_text(text.replace(placeholder, replacement, 1), encoding="utf-8")
+    text = text.replace(cubin_placeholder, cubin_replacement, 1)
+    text = text.replace(ptx_placeholder, ptx_replacement, 1)
+    cuda_hdr.write_text(text, encoding="utf-8")
     print(f"      Embedded NVRTC compute_80 PTX via {nvrtc_path.name}: {len(ptx):,} bytes")
-    return len(ptx)
+    if cubin:
+        print(f"      Embedded NVRTC sm_89 CUBIN via {nvrtc_path.name}: {len(cubin):,} bytes")
+    return len(cubin), len(ptx)
 
 
 def compile_world_shaders(offline: bool = False) -> None:
@@ -257,7 +331,7 @@ def compile_world_shaders(offline: bool = False) -> None:
     if offline:
         cmd.append("--offline")
     subprocess.run(cmd, cwd=str(ROOT), check=True)
-    embed_world_cuda_ptx()
+    embed_world_cuda_binaries()
 
 
 def verify_world_library(lib_path: Path) -> None:
@@ -350,9 +424,9 @@ def build_world_library(offline_slang: bool = False) -> Path:
             "@echo off\r\n"
             f'call "{vcvars}" >nul\r\n'
             "if errorlevel 1 exit /b 1\r\n"
-            f'cl.exe /nologo /O2 /Oi /Ot /DNDEBUG /DXPBD_WORLD_BUILD_DLL /std:c++20 /EHsc /MD /LD '
+            f'cl.exe /nologo /utf-8 /O2 /Oi /Ot /DNDEBUG /DXPBD_WORLD_BUILD_DLL /std:c++20 /EHsc /MD /LD '
             f'/I"{NATIVE_DIR}" /I"{NATIVE_DIR / "include"}" '
-            f'"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" "{fluid_rigid_cpp}" "{coupling_cpp}" '
+            f'/Tp"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" "{fluid_rigid_cpp}" "{coupling_cpp}" '
             f'/Fo"{world_build}\\\\" '
             f'/link /IMPLIB:"{world_build}\\gpu_xpbd_world.lib" /OUT:"{out_lib}"\r\n',
             encoding="utf-8",

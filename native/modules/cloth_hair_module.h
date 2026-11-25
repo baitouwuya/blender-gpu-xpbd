@@ -165,6 +165,11 @@ private:
     rhi::RhiBuffer self_hash_heads_{};
     rhi::RhiBuffer self_hash_indices_{};
     rhi::RhiBuffer self_hash_block_sums_{};
+    rhi::RhiBuffer self_1ring_offsets_{}, self_1ring_ids_{};
+    std::vector<uint32_t> host_1ring_offsets_{0u}, host_1ring_ids_;
+    size_t synced_1ring_offsets_ = 0, synced_1ring_ids_ = 0;
+    struct RetiredRange { uint32_t offset, count; };
+    std::vector<RetiredRange> retired_particles_;
 
     std::vector<core::Uint4> host_triangles_;
     std::vector<core::Float4> host_vertex_maps_;
@@ -188,6 +193,7 @@ private:
     bool upload_broadphase(const XpbdModuleContext& ctx, std::string& err);
     bool build_self_hash(const XpbdModuleContext& ctx, std::string& err);
     bool ensure_self_hash_buffers(uint32_t particle_count, std::string& err);
+    bool upload_self_1ring(std::string& err);
     bool append_constraints(
         const std::vector<core::Uint4>& indices,
         const std::vector<core::Float4>& rest,

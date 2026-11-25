@@ -16,6 +16,7 @@
 #endif
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 static_assert(sizeof(void*) == 8, "64-bit target required for Vulkan non-dispatchable handles");
@@ -64,6 +65,7 @@ constexpr uint32_t VK_VER_MAJOR(uint32_t v) { return (v >> 22) & 0x7FU; }
 constexpr uint32_t VK_VER_MINOR(uint32_t v) { return (v >> 12) & 0x3FFU; }
 
 constexpr int32_t VK_SUCCESS_V = 0;
+constexpr int32_t VK_INCOMPLETE_V = 5;
 
 // VkStructureType
 constexpr int32_t VK_STYPE_APPLICATION_INFO = 0;
@@ -250,6 +252,10 @@ struct VkPhysicalDeviceProperties {
     VkPhysicalDeviceSparseProperties sparseProperties;
 };
 static_assert(sizeof(VkPhysicalDeviceProperties) == 824, "VkPhysicalDeviceProperties ABI mismatch");
+static_assert(offsetof(VkPhysicalDeviceProperties, vendorID) == 8, "VkPhysicalDeviceProperties::vendorID ABI mismatch");
+static_assert(offsetof(VkPhysicalDeviceProperties, deviceID) == 12, "VkPhysicalDeviceProperties::deviceID ABI mismatch");
+static_assert(offsetof(VkPhysicalDeviceProperties, pipelineCacheUUID) == 276, "VkPhysicalDeviceProperties::pipelineCacheUUID ABI mismatch");
+static_assert(sizeof(VkBuffer) == 8 && sizeof(VkPipelineCache) == 8, "Vulkan non-dispatchable handle ABI mismatch");
 
 struct VkDeviceQueueCreateInfo {
     int32_t sType;
@@ -312,6 +318,7 @@ struct VkPipelineCacheCreateInfo {
     size_t initialDataSize;
     const void* pInitialData;
 };
+static_assert(sizeof(VkPipelineCacheCreateInfo) == 40, "VkPipelineCacheCreateInfo ABI mismatch");
 
 struct VkDescriptorSetLayoutBinding {
     uint32_t binding;
@@ -392,6 +399,7 @@ struct VkDescriptorBufferInfo {
     VkDeviceSize offset;
     VkDeviceSize range;
 };
+static_assert(sizeof(VkDescriptorBufferInfo) == 24, "VkDescriptorBufferInfo ABI mismatch");
 
 struct VkWriteDescriptorSet {
     int32_t sType;
@@ -497,6 +505,7 @@ struct VulkanApiTable {
     void (VKAPI_PTR* vkDestroyShaderModule)(VkDevice, VkShaderModule, const void*) = nullptr;
     int32_t (VKAPI_PTR* vkCreatePipelineCache)(VkDevice, const VkPipelineCacheCreateInfo*, const void*, VkPipelineCache*) = nullptr;
     void (VKAPI_PTR* vkDestroyPipelineCache)(VkDevice, VkPipelineCache, const void*) = nullptr;
+    int32_t (VKAPI_PTR* vkGetPipelineCacheData)(VkDevice, VkPipelineCache, size_t*, void*) = nullptr;
     int32_t (VKAPI_PTR* vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*) = nullptr;
     void (VKAPI_PTR* vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void*) = nullptr;
     int32_t (VKAPI_PTR* vkCreatePipelineLayout)(VkDevice, const VkPipelineLayoutCreateInfo*, const void*, VkPipelineLayout*) = nullptr;
@@ -645,7 +654,7 @@ struct VulkanApiTable {
             fn = reinterpret_cast<std::decay_t<decltype(fn)>>(p);
             return true;
         };
-        return sym(vkDestroyDevice, "vkDestroyDevice") &&
+        const bool device_procs_loaded = sym(vkDestroyDevice, "vkDestroyDevice") &&
                sym(vkGetDeviceQueue, "vkGetDeviceQueue") &&
                sym(vkCreateBuffer, "vkCreateBuffer") &&
                sym(vkDestroyBuffer, "vkDestroyBuffer") &&
@@ -689,5 +698,9 @@ struct VulkanApiTable {
                sym(vkQueueSubmit, "vkQueueSubmit") &&
                sym(vkQueueWaitIdle, "vkQueueWaitIdle") &&
                sym(vkDeviceWaitIdle, "vkDeviceWaitIdle");
+        vkGetPipelineCacheData = reinterpret_cast<decltype(vkGetPipelineCacheData)>(
+            vkGetDeviceProcAddr(dev, "vkGetPipelineCacheData")
+        );
+        return device_procs_loaded;
     }
 };

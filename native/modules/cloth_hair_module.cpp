@@ -104,6 +104,7 @@ void set_default_topology(PreparedClothHair& out, uint32_t count, const float* p
     out.topology.render_to_sim.resize(count);
     out.topology.sim_to_render_rep.resize(count);
     out.topology.sim_garment_id.assign(count, 0);
+    out.topology.sc_1ring_offsets.assign(static_cast<size_t>(count) + 1, 0u);
     out.topology.sim_pos.assign(static_cast<size_t>(count) * 3u, 0.0f);
     out.topology.sim_pin.assign(count, 0.0f);
     out.topology.inv_mass.resize(count, 1.0f);
@@ -187,8 +188,12 @@ bool ClothHairModule::on_register(XpbdModuleContext& ctx, std::string& err) {
 bool ClothHairModule::ensure_self_hash_buffers(uint32_t particle_count, std::string& err) {
     if (!device_ || particle_count == 0) return true;
     const uint32_t required_particles = std::max(particle_count, particles_ ? particles_->capacity : particle_count);
+    // The single top scan covers 2048 block sums of 512 buckets. A bucket
+    // can hold any number of particles; only the table, not the scatter, is bounded.
+    constexpr uint32_t max_buckets = 2048u * 512u;
+    const uint32_t target_buckets = std::min(required_particles, max_buckets / 2u) * 2u;
     uint32_t required_table = 1024u;
-    while (required_table < required_particles * 2u) required_table <<= 1u;
+    while (required_table < target_buckets) required_table <<= 1u;
     const uint32_t required_blocks = (required_table + 511u) / 512u;
     const bool particles_ok = required_particles <= self_hash_particle_capacity_;
     const bool table_ok = required_table == self_hash_table_size_;
@@ -221,6 +226,25 @@ bool ClothHairModule::ensure_self_hash_buffers(uint32_t particle_count, std::str
     return true;
 }
 
+bool ClothHairModule::upload_self_1ring(std::string& err) {
+    // ParticlePool is append-only and may have grown through a different module.
+    host_1ring_offsets_.resize(static_cast<size_t>(particles_->count) + 1, host_1ring_offsets_.back());
+    auto upload = [&](rhi::RhiBuffer& buf, const std::vector<uint32_t>& words, size_t& synced, const char* label) {
+        // Empty ID tables still need a real storage-buffer descriptor.
+        const size_t bytes = std::max<size_t>(1, words.size()) * sizeof(uint32_t);
+        if (bytes > buf.byte_size) {
+            if (!core::grow_gpu_buffer(*device_, buf, 0, std::max(bytes, buf.byte_size * 2), label, err)) return false;
+            synced = 0;
+        }
+        if (synced != words.size() && !device_->upload_buffer(buf, synced * sizeof(uint32_t), words.data() + synced,
+                (words.size() - synced) * sizeof(uint32_t), err)) return false;
+        synced = words.size();
+        return true;
+    };
+    return upload(self_1ring_offsets_, host_1ring_offsets_, synced_1ring_offsets_, "ClothHair.self_1ring_offsets") &&
+           upload(self_1ring_ids_, host_1ring_ids_, synced_1ring_ids_, "ClothHair.self_1ring_ids");
+}
+
 bool ClothHairModule::build_self_hash(const XpbdModuleContext& ctx, std::string& err) {
     bool needed = false;
     float max_thickness = 0.001f;
@@ -231,7 +255,7 @@ bool ClothHairModule::build_self_hash(const XpbdModuleContext& ctx, std::string&
         max_thickness = std::max(max_thickness, std::max(0.001f, it->second.thickness));
     }
     if (!needed || particles_->count == 0) return true;
-    if (!ensure_self_hash_buffers(particles_->count, err)) return false;
+    if (!upload_self_1ring(err) || !ensure_self_hash_buffers(particles_->count, err)) return false;
     self_hash_inv_cell_size_ = 1.0f / std::max(0.002f, max_thickness * 2.0f);
     SelfHashParamsHost p{};
     p.particle_count = particles_->count;
@@ -313,6 +337,20 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
     }
     std::vector<uint32_t> raw_segments;
     std::vector<int> render_garment_ids(desc.point_count, 0);
+    if (desc.strand_count > 0 && desc.strand_offsets) {
+        if (desc.strand_offsets[0] != 0 || desc.strand_offsets[desc.strand_count] != desc.point_count) {
+            err = "Strand offsets must cover the point stream";
+            return false;
+        }
+        for (uint32_t s = 0; s < desc.strand_count; ++s) {
+            const uint32_t begin = desc.strand_offsets[s], end = desc.strand_offsets[s + 1];
+            if (begin > end || end > desc.point_count) {
+                err = "Invalid strand point range";
+                return false;
+            }
+            std::fill(render_garment_ids.begin() + begin, render_garment_ids.begin() + end, static_cast<int>(s));
+        }
+    }
     if (desc.segment_count > 0 && desc.segment_indices) {
         raw_segments.reserve(static_cast<size_t>(desc.segment_count) * 3u);
         for (uint32_t s = 0; s < desc.segment_count; ++s) {
@@ -331,7 +369,6 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
                 raw_segments.push_back(i + 1u);
                 raw_segments.push_back(i + 1u);
             }
-            for (uint32_t i = begin; i < end && i < desc.point_count; ++i) render_garment_ids[i] = static_cast<int>(s);
         }
     }
     if (raw_segments.empty()) {
@@ -439,6 +476,11 @@ bool ClothHairModule::add_entity(
         return false;
     }
     ClothHairEntityState state{};
+    const auto& topo = prepared.topology;
+    if (topo.sc_1ring_ids.size() > std::numeric_limits<uint32_t>::max() - host_1ring_ids_.size()) {
+        err = "World self-collision adjacency exceeds 32-bit CSR offsets";
+        return false;
+    }
     state.id = id;
     state.kind = kind;
     state.particle_offset = particle_offset;
@@ -586,7 +628,11 @@ bool ClothHairModule::add_entity(
     if (state.stretch.color_offsets.empty() && state.stretch.count > 0) state.stretch.color_offsets = {0u, state.stretch.count};
     if (state.sewing.color_offsets.empty() && state.sewing.count > 0) state.sewing.color_offsets = {0u, state.sewing.count};
     if (state.bend.color_offsets.empty() && state.bend.count > 0) state.bend.color_offsets = {0u, state.bend.count};
-    entities_.emplace(id, state);
+    const uint32_t base = static_cast<uint32_t>(host_1ring_ids_.size());
+    host_1ring_offsets_.resize(static_cast<size_t>(particle_offset) + 1, base);
+    for (size_t i = 1; i < topo.sc_1ring_offsets.size(); ++i) host_1ring_offsets_.push_back(base + topo.sc_1ring_offsets[i]);
+    for (uint32_t neighbor : topo.sc_1ring_ids) host_1ring_ids_.push_back(particle_offset + neighbor);
+    entities_.emplace(id, std::move(state));
     entity_order_.push_back(id);
     return true;
 }
@@ -680,6 +726,13 @@ bool ClothHairModule::dispatch_entity(
 }
 
 bool ClothHairModule::on_frame_prep(XpbdModuleContext& ctx, std::string& err) {
+    // Removing an entity does not compact ParticlePool. Retire its phase before
+    // any module hashes the pool again (including when the last cloth was removed).
+    for (const auto& range : retired_particles_) {
+        if (!device_->zero_buffer(particles_->meta, static_cast<size_t>(range.offset) * sizeof(core::Uint4),
+                static_cast<size_t>(range.count) * sizeof(core::Uint4), err)) return false;
+    }
+    retired_particles_.clear();
     if (entity_order_.empty()) return true;
     if (!ensure_module_buffers(err)) return false;
     if (!upload_force_fields(ctx.force_fields, err) || !upload_broadphase(ctx, err)) return false;
@@ -702,6 +755,7 @@ bool ClothHairModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
         if (e.triangle_count > 0 && (e.air_drag != 0.0f || e.air_lift != 0.0f || e.pressure != 0.0f)) {
             const rhi::RhiBuffer aero_buffers[4] = {triangle_indices_, particles_->pos, particles_->vel, particles_->ext_force};
             if (!dispatch_entity(e, aero, p, aero_buffers, 4u, e.triangle_count, err)) return false;
+            batch_->barrier();
         }
         const rhi::RhiBuffer field_data = force_field_pool_ ? force_field_pool_->data : force_field_data_;
         const rhi::RhiBuffer field_meta = force_field_pool_ ? force_field_pool_->meta : force_field_meta_;
@@ -765,6 +819,7 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
             constraints_->compliance_damping_limit, constraints_->flags, constraints_->lambdas, particles_->pin_target,
         };
         if (!dispatch_entity(e, pins, p, pin_buffers, 7u, e.particle_count, err)) return false;
+        batch_->barrier();
         if (e.volume.count > 0) {
             const rhi::RhiPipeline* volume_clear = ctx.device->get_pipeline(KERNEL_CLOTH_HAIR_VOLUME_CLEAR);
             const rhi::RhiPipeline* volume = ctx.device->get_pipeline(KERNEL_CLOTH_HAIR_SOLVE_VOLUME);
@@ -795,10 +850,11 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
             self_params.inv_cell_size = self_hash_inv_cell_size_;
             self_params.thickness = std::max(0.001f, e.thickness);
             self_params.dt = ctx.substep_dt;
-            const rhi::RhiBuffer self_buffers[4] = {
+            const rhi::RhiBuffer self_buffers[6] = {
                 particles_->pred_pos, particles_->meta, self_hash_indices_, self_hash_offsets_,
+                self_1ring_offsets_, self_1ring_ids_,
             };
-            if (!self_collision || !batch_->dispatch(*self_collision, e.particle_count, self_buffers, 4u, &self_params, sizeof(self_params), err)) return false;
+            if (!self_collision || !batch_->dispatch(*self_collision, e.particle_count, self_buffers, 6u, &self_params, sizeof(self_params), err)) return false;
             batch_->barrier();
         }
         const bool need_collision = (e.flags & XPBD_CLOTH_FLAG_ENABLE_GROUND) != 0u ||
@@ -916,8 +972,19 @@ bool ClothHairModule::map_buffer(
 }
 
 bool ClothHairModule::remove_entity(XpbdEntityId id) {
-    if (!has_entity(id)) return false;
-    entities_.erase(id);
+    auto it = entities_.find(id);
+    if (it == entities_.end()) return false;
+    const size_t first = it->second.particle_offset, end = first + it->second.particle_count;
+    retired_particles_.push_back({it->second.particle_offset, it->second.particle_count});
+    const uint32_t lo = host_1ring_offsets_[first], hi = host_1ring_offsets_[end];
+    if (lo != hi) {
+        host_1ring_ids_.erase(host_1ring_ids_.begin() + lo, host_1ring_ids_.begin() + hi);
+        std::fill(host_1ring_offsets_.begin() + first + 1, host_1ring_offsets_.begin() + end, lo);
+        for (size_t i = end; i < host_1ring_offsets_.size(); ++i) host_1ring_offsets_[i] -= hi - lo;
+        synced_1ring_offsets_ = std::min(synced_1ring_offsets_, first + 1);
+        synced_1ring_ids_ = std::min<size_t>(synced_1ring_ids_, lo);
+    }
+    entities_.erase(it);
     entity_order_.erase(std::remove(entity_order_.begin(), entity_order_.end(), id), entity_order_.end());
     return true;
 }

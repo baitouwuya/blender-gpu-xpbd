@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Phase 2A verification: Two-Way Multi-Physics Coupling (Fluid, Cloth, Hair, 6-DOF Rigid).
 
-Covers on BOTH Metal and Vulkan (MoltenVK) + Metal Debug Layer / Shader Validation:
+Covers Metal or CUDA and Vulkan, plus Metal Shader Validation on macOS:
   1. Waterfall hitting hanging cloth drape (deflection, push-back, wetness > 0, wet sag > dry control)
   2. Long hair immersed in flowing water (drag/buoyancy drift, fluid momentum disturbance, wetness)
   3. Cloth hammock catching heavy falling 6-DOF rigid sphere (zero penetration, sag, converging vel)
   4. Wind-driven cloth sail attached to floating 6-DOF boat in water (downwind accel, wake, attachment)
-  5. Extreme Hybrid Stress Test on Metal: 500k fluid + 50k cloth + 4 dynamic 6-DOF rigids (pool growth, 0 NaN, ms/frame)
+  5. Primary backend stress: 500k fluid + 50k cloth + 4 dynamic 6-DOF rigids (pool growth, 0 NaN, ms/frame)
 """
 
 from __future__ import annotations
@@ -18,14 +18,9 @@ import statistics
 import subprocess
 import sys
 import time
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / "addon" / "gpu_xpbd_cloth" / "bin"
+from test_world_phase0 import library_path, platform_backends, XPBD_BACKEND_METAL, XPBD_BACKEND_CUDA, XPBD_BACKEND_VULKAN
 
 OK = 0
-BACKEND_METAL = 1
-BACKEND_VULKAN = 3
 
 BUF_POS = 1
 BUF_VEL = 4
@@ -315,11 +310,7 @@ class MappedView(C.Structure):
 
 
 def load_library() -> C.CDLL:
-    name = (
-        "libgpu_xpbd_world.dylib" if sys.platform == "darwin"
-        else ("gpu_xpbd_world.dll" if sys.platform == "win32" else "libgpu_xpbd_world.so")
-    )
-    lib = C.CDLL(str(BIN / name))
+    lib = C.CDLL(str(library_path()))
     lib.xpbd_world_abi_version.restype = C.c_uint32
     lib.xpbd_world_last_error.restype = C.c_char_p
     lib.xpbd_world_create.argtypes = [C.POINTER(WorldDesc)]
@@ -359,7 +350,7 @@ def last_err(lib: C.CDLL) -> str:
 
 
 def backend_name(backend: int) -> str:
-    return "Metal" if backend == BACKEND_METAL else "Vulkan"
+    return {XPBD_BACKEND_METAL: "Metal", XPBD_BACKEND_CUDA: "CUDA", XPBD_BACKEND_VULKAN: "Vulkan"}[backend]
 
 
 def create_world(lib: C.CDLL, backend: int, cap: int = 512, rigid_cap: int = 16, gravity=(0.0, 0.0, -9.81)) -> int:
@@ -1045,13 +1036,13 @@ def run_scenario4_sail_boat(lib: C.CDLL, backend: int, compact: bool = False) ->
 
 
 # ---------------------------------------------------------------------------
-# Scenario 5: Extreme Hybrid Stress Test on Metal (500k fluid + 50k cloth + rigids)
+# Scenario 5: Extreme hybrid stress on the platform's primary backend.
 # ---------------------------------------------------------------------------
-def run_scenario5_stress_metal(lib: C.CDLL) -> dict[str, float]:
+def run_scenario5_stress(lib: C.CDLL, backend: int) -> dict[str, float]:
     import numpy as np
 
     # Start with small initial capacity to prove dynamic 2x pool growth to 550k+
-    world = create_world(lib, BACKEND_METAL, cap=1024, rigid_cap=4)
+    world = create_world(lib, backend, cap=1024, rigid_cap=4)
     try:
         # 50,176 cloth vertices (224 x 224 grid, 99,458 triangles)
         nx, ny = 224, 224
@@ -1181,6 +1172,7 @@ def run_scenario5_stress_metal(lib: C.CDLL) -> dict[str, float]:
             view = MappedView()
             assert lib.xpbd_map_entity_buffer(world, eid, BUF_POS, C.byref(view)) == OK, last_err(lib)
             try:
+                assert view.stride == 16 and view.byte_size >= expected_n * view.stride
                 arr = np.ctypeslib.as_array(C.cast(view.data, C.POINTER(C.c_float)), shape=(expected_n, 4))
                 assert np.all(np.isfinite(arr)), f"Non-finite positions in entity {eid}"
             finally:
@@ -1193,7 +1185,7 @@ def run_scenario5_stress_metal(lib: C.CDLL) -> dict[str, float]:
         med_1x1 = statistics.median(frame_ms_1x1)
         med_2x2 = statistics.median(frame_ms_2x2)
         print(
-            f"[PASS] Metal  Scenario 5 (Hybrid Stress 500k fluid + 50k cloth + 4 rigids): "
+            f"[PASS] {backend_name(backend)} Scenario 5 (Hybrid Stress 500k fluid + 50k cloth + 4 rigids): "
             f"particles={info.particle_count} (cap={info.particle_capacity}), "
             f"1x1={med_1x1:.2f}ms/frame, 2x2={med_2x2:.2f}ms/frame, 0 NaN/Inf"
         )
@@ -1209,10 +1201,11 @@ def run_scenario5_stress_metal(lib: C.CDLL) -> dict[str, float]:
 
 def validation_child() -> int:
     lib = load_library()
-    run_scenario1_waterfall_cloth(lib, BACKEND_METAL, compact=False)
-    run_scenario2_hair_water(lib, BACKEND_METAL, compact=False)
-    run_scenario3_hammock_sphere(lib, BACKEND_METAL, compact=False)
-    run_scenario4_sail_boat(lib, BACKEND_METAL, compact=False)
+    primary = platform_backends()[0]
+    run_scenario1_waterfall_cloth(lib, primary, compact=False)
+    run_scenario2_hair_water(lib, primary, compact=False)
+    run_scenario3_hammock_sphere(lib, primary, compact=False)
+    run_scenario4_sail_boat(lib, primary, compact=False)
     print("VALIDATION_CHILD_PASS")
     return 0
 
@@ -1223,7 +1216,8 @@ def main() -> int:
     lib = load_library()
     assert lib.xpbd_world_abi_version() == 10000
 
-    for backend in (BACKEND_METAL, BACKEND_VULKAN):
+    backends = platform_backends()
+    for backend in backends:
         run_scenario1_waterfall_cloth(lib, backend)
         run_scenario2_hair_water(lib, backend)
         run_scenario3_hammock_sphere(lib, backend)
@@ -1245,7 +1239,7 @@ def main() -> int:
         )
         print("[PASS] Metal Debug Layer + Shader Validation (all 4 coupling scenarios): 0 validation errors")
 
-    run_scenario5_stress_metal(lib)
+    run_scenario5_stress(lib, backends[0])
     print("=== ALL PHASE 2A MULTI-PHYSICS COUPLING GATES PASSED ===")
     return 0
 

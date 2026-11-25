@@ -13,13 +13,209 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
 #include <mutex>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace xpbd::rhi {
 namespace {
+
+namespace fs = std::filesystem;
+
+std::string environment_value(const char* name) {
+#if defined(_WIN32)
+    char* value = nullptr;
+    size_t value_length = 0;
+    if (_dupenv_s(&value, &value_length, name) != 0 || !value) return {};
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    const char* value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+#endif
+}
+
+std::string hex_u32(uint32_t value) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result(8, '0');
+    for (size_t i = 0; i < result.size(); ++i) {
+        result[result.size() - 1u - i] = digits[value & 0x0fu];
+        value >>= 4u;
+    }
+    return result;
+}
+
+std::string hex_bytes(const uint8_t* bytes, size_t count) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string result(count * 2u, '0');
+    for (size_t i = 0; i < count; ++i) {
+        result[i * 2u] = digits[(bytes[i] >> 4u) & 0x0fu];
+        result[i * 2u + 1u] = digits[bytes[i] & 0x0fu];
+    }
+    return result;
+}
+
+fs::path vulkan_pipeline_cache_dir() {
+    const std::string custom = environment_value("XPBD_WORLD_ARCHIVE_DIR");
+    if (!custom.empty()) {
+        return fs::path(custom);
+    }
+#if defined(_WIN32)
+    const std::string local_app_data = environment_value("LOCALAPPDATA");
+    if (!local_app_data.empty()) {
+        return fs::path(local_app_data) / "gpu_xpbd_cloth" / "vk_cache";
+    }
+#elif defined(__APPLE__)
+    const std::string home = environment_value("HOME");
+    if (!home.empty()) {
+        return fs::path(home) / "Library" / "Caches" / "gpu_xpbd_cloth" / "vk_cache";
+    }
+#else
+    const std::string xdg_cache = environment_value("XDG_CACHE_HOME");
+    if (!xdg_cache.empty()) {
+        return fs::path(xdg_cache) / "gpu_xpbd_cloth" / "vk_cache";
+    }
+    const std::string home = environment_value("HOME");
+    if (!home.empty()) {
+        return fs::path(home) / ".cache" / "gpu_xpbd_cloth" / "vk_cache";
+    }
+#endif
+    return {};
+}
+
+fs::path vulkan_pipeline_cache_path(const VkPhysicalDeviceProperties& props) {
+    const fs::path dir = vulkan_pipeline_cache_dir();
+    if (dir.empty()) return {};
+    const std::string filename =
+        std::string("world_pso_") + XPBD_WORLD_SPIRV_CONTENT_HASH_STR +
+        "_v" + hex_u32(props.vendorID) +
+        "_d" + hex_u32(props.deviceID) +
+        "_u" + hex_bytes(props.pipelineCacheUUID, VK_UUID_SIZE_V) + ".vkcache";
+    return dir / filename;
+}
+
+bool read_binary_file(const fs::path& path, std::vector<uint8_t>& bytes) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) return false;
+    const uintmax_t file_size = fs::file_size(path, ec);
+    if (ec || file_size == 0 || file_size > std::numeric_limits<size_t>::max()) return false;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    bytes.resize(static_cast<size_t>(file_size));
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!input) {
+        bytes.clear();
+        return false;
+    }
+    return true;
+}
+
+bool atomic_replace_file(const fs::path& temporary, const fs::path& destination) {
+#if defined(_WIN32)
+    return MoveFileExW(
+        temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    ) != 0;
+#else
+    std::error_code ec;
+    fs::rename(temporary, destination, ec);
+    return !ec;
+#endif
+}
+
+bool write_binary_file_atomic(const fs::path& destination, const std::vector<uint8_t>& bytes) {
+    if (destination.empty() || bytes.empty()) return false;
+    std::error_code ec;
+    fs::create_directories(destination.parent_path(), ec);
+    if (ec) return false;
+
+    const uint64_t nonce = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count()
+    ) ^ static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    fs::path temporary = destination;
+    temporary += ".tmp." + hex_u32(static_cast<uint32_t>(nonce >> 32u)) + hex_u32(static_cast<uint32_t>(nonce));
+
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) return false;
+        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        output.flush();
+        if (!output) {
+            output.close();
+            fs::remove(temporary, ec);
+            return false;
+        }
+    }
+    if (!atomic_replace_file(temporary, destination)) {
+        fs::remove(temporary, ec);
+        return false;
+    }
+    return true;
+}
+
+bool query_pipeline_cache_data(
+    const VulkanApiTable& api,
+    VkDevice device,
+    VkPipelineCache cache,
+    std::vector<uint8_t>& bytes
+) {
+    if (!api.vkGetPipelineCacheData || !cache) return false;
+    size_t byte_count = 0;
+    if (api.vkGetPipelineCacheData(device, cache, &byte_count, nullptr) != VK_SUCCESS_V || byte_count == 0) {
+        return false;
+    }
+    bytes.resize(byte_count);
+    const int32_t rc = api.vkGetPipelineCacheData(device, cache, &byte_count, bytes.data());
+    if (rc != VK_SUCCESS_V && rc != VK_INCOMPLETE_V) {
+        bytes.clear();
+        return false;
+    }
+    bytes.resize(byte_count);
+    return true;
+}
+
+size_t map_staging_capacity(size_t bytes) {
+    constexpr size_t kMinimum = 64u * 1024u;
+    constexpr size_t kAlignment = 4096u;
+    size_t capacity = kMinimum;
+    while (capacity < bytes && capacity <= std::numeric_limits<size_t>::max() / 2u) {
+        capacity *= 2u;
+    }
+    if (capacity < bytes) capacity = bytes;
+    return align_up_size(std::max<size_t>(16u, capacity), kAlignment);
+}
+
+struct DescriptorKey {
+    uint32_t kernel_id = 0;
+    std::array<uint64_t, RHI_MAX_BUFFER_SLOTS> buffer_ids{};
+
+    bool operator==(const DescriptorKey& other) const {
+        return kernel_id == other.kernel_id && buffer_ids == other.buffer_ids;
+    }
+};
+
+struct DescriptorKeyHash {
+    size_t operator()(const DescriptorKey& key) const noexcept {
+        uint64_t hash = 1469598103934665603ULL;
+        auto add = [&hash](uint64_t value) {
+            for (unsigned i = 0; i < sizeof(value); ++i) {
+                hash ^= static_cast<uint8_t>(value >> (i * 8u));
+                hash *= 1099511628211ULL;
+            }
+        };
+        add(key.kernel_id);
+        for (uint64_t id : key.buffer_ids) add(id);
+        return static_cast<size_t>(hash);
+    }
+};
 
 struct VkWorldBufferRecord {
     VkBuffer buffer = VK_NULL_H;
@@ -37,6 +233,14 @@ struct VkWorldPipelineRecord {
     RhiPipeline meta{};
 };
 
+struct VkPooledStagingBuffer {
+    VkBuffer buffer = VK_NULL_H;
+    VkDeviceMemory memory = VK_NULL_H;
+    void* mapped = nullptr;
+    size_t capacity = 0;
+    bool in_use = false;
+};
+
 struct VkStagingMapRecord {
     uint64_t buffer_id = 0;
     VkBuffer staging_buf = VK_NULL_H;
@@ -44,6 +248,8 @@ struct VkStagingMapRecord {
     void* mapped_ptr = nullptr;
     size_t byte_offset = 0;
     size_t byte_size = 0;
+    size_t pool_index = std::numeric_limits<size_t>::max();
+    bool pooled = false;
 };
 
 class RhiVulkanDevice;
@@ -52,9 +258,13 @@ class RhiVulkanCommandBatch final : public RhiCommandBatch {
     RhiVulkanDevice* dev_ = nullptr;
     VkCommandPool cmd_pool_ = VK_NULL_H;
     VkCommandBuffer cmd_buf_ = nullptr;
-    VkDescriptorPool desc_pool_ = VK_NULL_H;
+    std::vector<VkDescriptorPool> desc_pools_;
+    std::unordered_map<DescriptorKey, VkDescriptorSet, DescriptorKeyHash> descriptor_cache_;
+    size_t active_pool_idx_ = 0;
     VkFence fence_ = VK_NULL_H;
     bool recording_ = false;
+
+    bool create_descriptor_pool(uint32_t max_sets, uint32_t max_descriptors, VkDescriptorPool& out_pool, std::string& err);
 
 public:
     explicit RhiVulkanCommandBatch(RhiVulkanDevice* dev) : dev_(dev) {}
@@ -109,11 +319,14 @@ public:
     RhiDeviceInfo info_{};
 
     mutable std::mutex mtx_;
+    std::mutex io_mtx_;
     std::mutex queue_mtx_;
     uint64_t next_buffer_id_ = 1;
     uint32_t next_mapping_token_ = 1;
     std::unordered_map<uint64_t, VkWorldBufferRecord> buffers_;
     std::unordered_map<uint32_t, VkStagingMapRecord> mappings_;
+    std::vector<VkPooledStagingBuffer> map_stage_pool_;
+    static constexpr size_t kMapStagePoolLimit = 8u;
 
     ~RhiVulkanDevice() override { shutdown(); }
 
@@ -121,13 +334,23 @@ public:
         if (device_) {
             if (api_.vkDeviceWaitIdle) api_.vkDeviceWaitIdle(device_);
             for (auto& kv : mappings_) {
-                if (kv.second.mapped_ptr && api_.vkUnmapMemory) {
+                if (!kv.second.pooled && kv.second.mapped_ptr && api_.vkUnmapMemory) {
                     api_.vkUnmapMemory(device_, kv.second.staging_mem);
                 }
-                if (kv.second.staging_buf) api_.vkDestroyBuffer(device_, kv.second.staging_buf, nullptr);
-                if (kv.second.staging_mem) api_.vkFreeMemory(device_, kv.second.staging_mem, nullptr);
+                if (!kv.second.pooled) {
+                    if (kv.second.staging_buf) api_.vkDestroyBuffer(device_, kv.second.staging_buf, nullptr);
+                    if (kv.second.staging_mem) api_.vkFreeMemory(device_, kv.second.staging_mem, nullptr);
+                }
             }
             mappings_.clear();
+
+            for (auto& stage : map_stage_pool_) {
+                if (stage.mapped && api_.vkUnmapMemory) api_.vkUnmapMemory(device_, stage.memory);
+                if (stage.buffer) api_.vkDestroyBuffer(device_, stage.buffer, nullptr);
+                if (stage.memory) api_.vkFreeMemory(device_, stage.memory, nullptr);
+                stage = {};
+            }
+            map_stage_pool_.clear();
 
             for (auto& kv : buffers_) {
                 if (kv.second.buffer) api_.vkDestroyBuffer(device_, kv.second.buffer, nullptr);
@@ -266,11 +489,81 @@ public:
             return false;
         }
         if (api_.vkMapMemory(device_, io_stage_mem_, 0, new_cap, 0, &io_stage_mapped_) != VK_SUCCESS_V) {
+            api_.vkDestroyBuffer(device_, io_stage_buf_, nullptr);
+            api_.vkFreeMemory(device_, io_stage_mem_, nullptr);
+            io_stage_buf_ = VK_NULL_H;
+            io_stage_mem_ = VK_NULL_H;
             err = "vkMapMemory failed on staging buffer";
             return false;
         }
         io_stage_capacity_ = new_cap;
         return true;
+    }
+
+    bool acquire_map_stage(size_t bytes, VkStagingMapRecord& out, std::string& err) {
+        const size_t capacity = map_staging_capacity(bytes);
+        std::lock_guard<std::mutex> lock(mtx_);
+
+        for (size_t i = 0; i < map_stage_pool_.size(); ++i) {
+            auto& stage = map_stage_pool_[i];
+            if (!stage.in_use && stage.capacity >= capacity) {
+                stage.in_use = true;
+                out.staging_buf = stage.buffer;
+                out.staging_mem = stage.memory;
+                out.mapped_ptr = stage.mapped;
+                out.pool_index = i;
+                out.pooled = true;
+                return true;
+            }
+        }
+
+        const bool keep_pooled = map_stage_pool_.size() < kMapStagePoolLimit;
+        VkBuffer stage_buf = VK_NULL_H;
+        VkDeviceMemory stage_mem = VK_NULL_H;
+        if (!alloc_vk_buffer(
+                capacity,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT_V,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT_V | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT_V,
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT_V,
+                stage_buf,
+                stage_mem,
+                err)) {
+            return false;
+        }
+        void* mapped = nullptr;
+        if (api_.vkMapMemory(device_, stage_mem, 0, capacity, 0, &mapped) != VK_SUCCESS_V) {
+            api_.vkDestroyBuffer(device_, stage_buf, nullptr);
+            api_.vkFreeMemory(device_, stage_mem, nullptr);
+            err = "Vulkan map_buffer: vkMapMemory failed";
+            return false;
+        }
+
+        if (keep_pooled) {
+            map_stage_pool_.push_back(VkPooledStagingBuffer{stage_buf, stage_mem, mapped, capacity, true});
+            out.staging_buf = stage_buf;
+            out.staging_mem = stage_mem;
+            out.mapped_ptr = mapped;
+            out.pool_index = map_stage_pool_.size() - 1u;
+            out.pooled = true;
+        } else {
+            out.staging_buf = stage_buf;
+            out.staging_mem = stage_mem;
+            out.mapped_ptr = mapped;
+            out.pool_index = std::numeric_limits<size_t>::max();
+            out.pooled = false;
+        }
+        return true;
+    }
+
+    void release_map_stage(const VkStagingMapRecord& stage) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (stage.pooled) {
+            map_stage_pool_[stage.pool_index].in_use = false;
+            return;
+        }
+        if (stage.mapped_ptr) api_.vkUnmapMemory(device_, stage.staging_mem);
+        if (stage.staging_buf) api_.vkDestroyBuffer(device_, stage.staging_buf, nullptr);
+        if (stage.staging_mem) api_.vkFreeMemory(device_, stage.staging_mem, nullptr);
     }
 
     bool submit_cmd_sync(VkCommandBuffer cmd, VkFence fence, std::string& err) {
@@ -455,9 +748,40 @@ public:
         }
         api_.vkGetDeviceQueue(device_, queue_family_, 0, &compute_queue_);
 
+        const fs::path pipeline_cache_path = vulkan_pipeline_cache_path(props_);
+        std::vector<uint8_t> pipeline_cache_initial_data;
+        bool pipeline_cache_loaded = false;
+        bool pipeline_cache_bypassed = false;
+        if (!pipeline_cache_path.empty()) {
+            std::error_code cache_dir_ec;
+            fs::create_directories(pipeline_cache_path.parent_path(), cache_dir_ec);
+            if (!cache_dir_ec) {
+                pipeline_cache_loaded = read_binary_file(pipeline_cache_path, pipeline_cache_initial_data);
+            }
+        }
+
         VkPipelineCacheCreateInfo pcci{};
         pcci.sType = VK_STYPE_PIPELINE_CACHE_CREATE_INFO;
-        api_.vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_);
+        if (pipeline_cache_loaded) {
+            pcci.initialDataSize = pipeline_cache_initial_data.size();
+            pcci.pInitialData = pipeline_cache_initial_data.data();
+        }
+        rc = api_.vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_);
+        if (rc != VK_SUCCESS_V && pipeline_cache_loaded) {
+            std::error_code remove_ec;
+            fs::remove(pipeline_cache_path, remove_ec);
+            pipeline_cache_initial_data.clear();
+            pipeline_cache_loaded = false;
+            pipeline_cache_bypassed = true;
+            pcci.initialDataSize = 0;
+            pcci.pInitialData = nullptr;
+            rc = api_.vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_);
+        }
+        if (rc != VK_SUCCESS_V || !pipeline_cache_) {
+            err = "vkCreatePipelineCache failed with code " + std::to_string(rc);
+            shutdown();
+            return false;
+        }
 
         VkCommandPoolCreateInfo cpci{};
         cpci.sType = VK_STYPE_COMMAND_POOL_CREATE_INFO;
@@ -591,14 +915,26 @@ public:
             pipes_[k].pipeline = out_pipes[k];
         }
 
+        std::vector<uint8_t> pipeline_cache_data;
+        const bool cache_data_available = query_pipeline_cache_data(
+            api_, device_, pipeline_cache_, pipeline_cache_data
+        );
+        const bool cache_grew =
+            cache_data_available && (!pipeline_cache_loaded || pipeline_cache_data.size() > pipeline_cache_initial_data.size());
+        const bool cache_written =
+            cache_grew && write_binary_file_atomic(pipeline_cache_path, pipeline_cache_data);
+
         info_.backend = XPBD_BACKEND_VULKAN;
         info_.device_name = props_.deviceName[0] ? std::string(props_.deviceName) : "Vulkan Compute GPU";
         info_.shader_content_hash = XPBD_WORLD_SPIRV_CONTENT_HASH;
         info_.uma_zero_copy = false;
         info_.fixed_point_atomics = true;
         info_.hot_kernel_override_active = false;
-        info_.binary_archive_hit = false;
-        info_.binary_archive_bypassed = false;
+        info_.binary_archive_hit = pipeline_cache_loaded;
+        info_.binary_archive_bypassed = pipeline_cache_bypassed;
+        if (pipeline_cache_loaded || cache_written) {
+            info_.archive_path = pipeline_cache_path.string();
+        }
         return true;
     }
 
@@ -652,10 +988,12 @@ public:
         }
         VkBuffer dst_buf = VK_NULL_H;
         size_t alloc_bytes = 0;
-        if (!lookup_vk_buffer(buf.id, dst_buf, alloc_bytes) || dst_offset + bytes > alloc_bytes) {
+        if (!lookup_vk_buffer(buf.id, dst_buf, alloc_bytes) ||
+            dst_offset > alloc_bytes || bytes > alloc_bytes - dst_offset) {
             err = "Vulkan upload_buffer: invalid buffer or out-of-range";
             return false;
         }
+        std::lock_guard<std::mutex> io_lock(io_mtx_);
         if (!ensure_io_stage(bytes, err)) return false;
         std::memcpy(io_stage_mapped_, src, bytes);
 
@@ -690,10 +1028,12 @@ public:
         }
         VkBuffer src_buf = VK_NULL_H;
         size_t alloc_bytes = 0;
-        if (!lookup_vk_buffer(buf.id, src_buf, alloc_bytes) || src_offset + bytes > alloc_bytes) {
+        if (!lookup_vk_buffer(buf.id, src_buf, alloc_bytes) ||
+            src_offset > alloc_bytes || bytes > alloc_bytes - src_offset) {
             err = "Vulkan download_buffer: invalid buffer or out-of-range";
             return false;
         }
+        std::lock_guard<std::mutex> io_lock(io_mtx_);
         if (!ensure_io_stage(bytes, err)) return false;
 
         api_.vkResetCommandBuffer(util_cmd_buf_, 0);
@@ -728,12 +1068,17 @@ public:
             err = "Vulkan zero_buffer: invalid buffer";
             return false;
         }
+        if (offset > alloc_bytes) {
+            err = "Vulkan zero_buffer: invalid range or 4-byte alignment";
+            return false;
+        }
         const size_t len = (bytes == 0) ? (alloc_bytes - offset) : bytes;
-        if (offset + len > alloc_bytes || (offset & 3u) != 0 || (len & 3u) != 0) {
+        if (len > alloc_bytes - offset || (offset & 3u) != 0 || (len & 3u) != 0) {
             err = "Vulkan zero_buffer: invalid range or 4-byte alignment";
             return false;
         }
         if (len == 0) return true;
+        std::lock_guard<std::mutex> io_lock(io_mtx_);
         api_.vkResetCommandBuffer(util_cmd_buf_, 0);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -759,10 +1104,12 @@ public:
         VkBuffer s = VK_NULL_H, d = VK_NULL_H;
         size_t s_alloc = 0, d_alloc = 0;
         if (!lookup_vk_buffer(src.id, s, s_alloc) || !lookup_vk_buffer(dst.id, d, d_alloc) ||
-            src_off + bytes > s_alloc || dst_off + bytes > d_alloc) {
+            src_off > s_alloc || dst_off > d_alloc ||
+            bytes > s_alloc - src_off || bytes > d_alloc - dst_off) {
             err = "Vulkan copy_buffer_sync: invalid buffer or out-of-range";
             return false;
         }
+        std::lock_guard<std::mutex> io_lock(io_mtx_);
         api_.vkResetCommandBuffer(util_cmd_buf_, 0);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -792,24 +1139,19 @@ public:
             err = "Vulkan map_buffer: invalid buffer handle";
             return false;
         }
-        const size_t len = (bytes == 0) ? (logical_bytes - offset) : bytes;
-        if (offset + len > alloc_bytes) {
+        if (offset > logical_bytes) {
             err = "Vulkan map_buffer: out-of-range";
             return false;
         }
-        const size_t stage_bytes = align_up_size(std::max<size_t>(16u, len), 16u);
-        VkBuffer stage_buf = VK_NULL_H;
-        VkDeviceMemory stage_mem = VK_NULL_H;
-        if (!alloc_vk_buffer(
-                stage_bytes,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT_V,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT_V | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT_V,
-                VK_MEMORY_PROPERTY_HOST_CACHED_BIT_V,
-                stage_buf,
-                stage_mem,
-                err)) {
+        const size_t len = (bytes == 0) ? (logical_bytes - offset) : bytes;
+        if (offset > alloc_bytes || len > alloc_bytes - offset) {
+            err = "Vulkan map_buffer: out-of-range";
             return false;
         }
+        std::lock_guard<std::mutex> io_lock(io_mtx_);
+
+        VkStagingMapRecord stage{};
+        if (!acquire_map_stage(len, stage, err)) return false;
 
         if (len > 0) {
             api_.vkResetCommandBuffer(util_cmd_buf_, 0);
@@ -818,7 +1160,7 @@ public:
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT_V;
             api_.vkBeginCommandBuffer(util_cmd_buf_, &bi);
             VkBufferCopy region{static_cast<VkDeviceSize>(offset), 0, static_cast<VkDeviceSize>(len)};
-            api_.vkCmdCopyBuffer(util_cmd_buf_, src_buf, stage_buf, 1, &region);
+            api_.vkCmdCopyBuffer(util_cmd_buf_, src_buf, stage.staging_buf, 1, &region);
             VkMemoryBarrier mb{};
             mb.sType = VK_STYPE_MEMORY_BARRIER;
             mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT_V;
@@ -831,27 +1173,21 @@ public:
             );
             api_.vkEndCommandBuffer(util_cmd_buf_);
             if (!submit_cmd_sync(util_cmd_buf_, util_fence_, err)) {
-                api_.vkDestroyBuffer(device_, stage_buf, nullptr);
-                api_.vkFreeMemory(device_, stage_mem, nullptr);
+                release_map_stage(stage);
                 return false;
             }
-        }
-
-        void* mapped = nullptr;
-        if (api_.vkMapMemory(device_, stage_mem, 0, stage_bytes, 0, &mapped) != VK_SUCCESS_V) {
-            api_.vkDestroyBuffer(device_, stage_buf, nullptr);
-            api_.vkFreeMemory(device_, stage_mem, nullptr);
-            err = "Vulkan map_buffer: vkMapMemory failed";
-            return false;
         }
 
         std::lock_guard<std::mutex> lock(mtx_);
         auto bit = buffers_.find(buf.id);
         if (bit != buffers_.end()) bit->second.active_maps++;
         const uint32_t token = next_mapping_token_++;
-        mappings_.emplace(token, VkStagingMapRecord{buf.id, stage_buf, stage_mem, mapped, offset, len});
+        stage.buffer_id = buf.id;
+        stage.byte_offset = offset;
+        stage.byte_size = len;
+        mappings_.emplace(token, stage);
 
-        out_view.data = mapped;
+        out_view.data = stage.mapped_ptr;
         out_view.byte_size = len;
         out_view.byte_offset = offset;
         out_view.buffer = buf;
@@ -869,9 +1205,13 @@ public:
             if (bit != buffers_.end() && bit->second.active_maps > 0) {
                 bit->second.active_maps--;
             }
-            if (it->second.mapped_ptr) api_.vkUnmapMemory(device_, it->second.staging_mem);
-            if (it->second.staging_buf) api_.vkDestroyBuffer(device_, it->second.staging_buf, nullptr);
-            if (it->second.staging_mem) api_.vkFreeMemory(device_, it->second.staging_mem, nullptr);
+            if (it->second.pooled) {
+                map_stage_pool_[it->second.pool_index].in_use = false;
+            } else {
+                if (it->second.mapped_ptr) api_.vkUnmapMemory(device_, it->second.staging_mem);
+                if (it->second.staging_buf) api_.vkDestroyBuffer(device_, it->second.staging_buf, nullptr);
+                if (it->second.staging_mem) api_.vkFreeMemory(device_, it->second.staging_mem, nullptr);
+            }
             mappings_.erase(it);
         }
         view = {};
@@ -897,8 +1237,33 @@ public:
 RhiVulkanCommandBatch::~RhiVulkanCommandBatch() {
     if (!dev_ || !dev_->device_) return;
     if (fence_) dev_->api_.vkDestroyFence(dev_->device_, fence_, nullptr);
-    if (desc_pool_) dev_->api_.vkDestroyDescriptorPool(dev_->device_, desc_pool_, nullptr);
+    for (VkDescriptorPool pool : desc_pools_) {
+        if (pool) dev_->api_.vkDestroyDescriptorPool(dev_->device_, pool, nullptr);
+    }
+    desc_pools_.clear();
     if (cmd_pool_) dev_->api_.vkDestroyCommandPool(dev_->device_, cmd_pool_, nullptr);
+}
+
+bool RhiVulkanCommandBatch::create_descriptor_pool(
+    uint32_t max_sets,
+    uint32_t max_descriptors,
+    VkDescriptorPool& out_pool,
+    std::string& err
+) {
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_V;
+    pool_size.descriptorCount = max_descriptors;
+
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = max_sets;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &pool_size;
+    if (dev_->api_.vkCreateDescriptorPool(dev_->device_, &dpci, nullptr, &out_pool) != VK_SUCCESS_V) {
+        err = "Vulkan batch vkCreateDescriptorPool failed";
+        return false;
+    }
+    return true;
 }
 
 bool RhiVulkanCommandBatch::init(std::string& err) {
@@ -920,19 +1285,12 @@ bool RhiVulkanCommandBatch::init(std::string& err) {
         return false;
     }
 
-    VkDescriptorPoolSize pool_size{};
-    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_V;
-    pool_size.descriptorCount = 32768u;
-
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 4096u;
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &pool_size;
-    if (dev_->api_.vkCreateDescriptorPool(dev_->device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS_V) {
-        err = "Vulkan batch vkCreateDescriptorPool failed";
+    VkDescriptorPool first_pool = VK_NULL_H;
+    if (!create_descriptor_pool(8192u, 131072u, first_pool, err)) {
         return false;
     }
+    desc_pools_.push_back(first_pool);
+    active_pool_idx_ = 0;
 
     VkFenceCreateInfo fci{};
     fci.sType = VK_STYPE_FENCE_CREATE_INFO;
@@ -944,10 +1302,15 @@ bool RhiVulkanCommandBatch::init(std::string& err) {
 }
 
 bool RhiVulkanCommandBatch::begin(std::string& err) {
-    if (dev_->vkResetDescriptorPool_(dev_->device_, desc_pool_, 0) != VK_SUCCESS_V) {
-        err = "vkResetDescriptorPool failed";
-        return false;
+    for (VkDescriptorPool pool : desc_pools_) {
+        if (dev_->vkResetDescriptorPool_(dev_->device_, pool, 0) != VK_SUCCESS_V) {
+            err = "vkResetDescriptorPool failed";
+            return false;
+        }
     }
+    active_pool_idx_ = 0;
+    descriptor_cache_.clear();
+    descriptor_cache_.reserve(1024u);
     if (dev_->api_.vkResetCommandBuffer(cmd_buf_, 0) != VK_SUCCESS_V) {
         err = "vkResetCommandBuffer failed";
         return false;
@@ -970,8 +1333,12 @@ bool RhiVulkanCommandBatch::fill_zero(RhiBuffer buf, size_t offset, size_t bytes
         err = "Vulkan batch fill_zero: invalid buffer";
         return false;
     }
+    if (offset > alloc_bytes) {
+        err = "Vulkan batch fill_zero: invalid range or alignment";
+        return false;
+    }
     const size_t len = (bytes == 0) ? (alloc_bytes - offset) : bytes;
-    if (offset + len > alloc_bytes || (offset & 3u) != 0 || (len & 3u) != 0) {
+    if (len > alloc_bytes - offset || (offset & 3u) != 0 || (len & 3u) != 0) {
         err = "Vulkan batch fill_zero: invalid range or alignment";
         return false;
     }
@@ -987,7 +1354,8 @@ bool RhiVulkanCommandBatch::copy_buffer(
     VkBuffer s = VK_NULL_H, d = VK_NULL_H;
     size_t s_alloc = 0, d_alloc = 0;
     if (!dev_->lookup_vk_buffer(src.id, s, s_alloc) || !dev_->lookup_vk_buffer(dst.id, d, d_alloc) ||
-        src_off + bytes > s_alloc || dst_off + bytes > d_alloc) {
+        src_off > s_alloc || dst_off > d_alloc ||
+        bytes > s_alloc - src_off || bytes > d_alloc - dst_off) {
         err = "Vulkan batch copy_buffer: invalid buffer or out-of-range";
         return false;
     }
@@ -1026,38 +1394,70 @@ bool RhiVulkanCommandBatch::dispatch(
     }
     const auto& p = dev_->pipes_[pipeline.kernel_id];
 
-    VkDescriptorSet ds = VK_NULL_H;
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = desc_pool_;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &p.ds_layout;
-    if (dev_->api_.vkAllocateDescriptorSets(dev_->device_, &dsai, &ds) != VK_SUCCESS_V) {
-        err = "vkAllocateDescriptorSets failed";
-        return false;
-    }
-
+    DescriptorKey key{};
+    key.kernel_id = pipeline.kernel_id;
     std::array<VkDescriptorBufferInfo, RHI_MAX_BUFFER_SLOTS> buf_infos{};
     std::array<VkWriteDescriptorSet, RHI_MAX_BUFFER_SLOTS> writes{};
+    std::array<VkBuffer, RHI_MAX_BUFFER_SLOTS> vk_buffers{};
     for (uint32_t i = 0; i < p.meta.num_storage_buffers; ++i) {
-        VkBuffer vk_buf = dev_->dummy_buf_;
         if (i < buffer_count && buffers && buffers[i].valid()) {
             size_t alloc_bytes = 0;
-            if (!dev_->lookup_vk_buffer(buffers[i].id, vk_buf, alloc_bytes)) {
+            if (!dev_->lookup_vk_buffer(buffers[i].id, vk_buffers[i], alloc_bytes)) {
                 err = "Vulkan dispatch: invalid buffer at slot " + std::to_string(i);
                 return false;
             }
+            key.buffer_ids[i] = buffers[i].id;
+        } else {
+            vk_buffers[i] = dev_->dummy_buf_;
         }
-        buf_infos[i] = VkDescriptorBufferInfo{vk_buf, 0, VK_WHOLE_SIZE_V};
-        writes[i].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = ds;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_V;
-        writes[i].pBufferInfo = &buf_infos[i];
     }
-    if (p.meta.num_storage_buffers > 0) {
-        dev_->api_.vkUpdateDescriptorSets(dev_->device_, p.meta.num_storage_buffers, writes.data(), 0, nullptr);
+
+    VkDescriptorSet ds = VK_NULL_H;
+    auto cache_it = descriptor_cache_.find(key);
+    if (cache_it != descriptor_cache_.end()) {
+        ds = cache_it->second;
+    } else {
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &p.ds_layout;
+        bool allocated = false;
+        while (active_pool_idx_ < desc_pools_.size()) {
+            dsai.descriptorPool = desc_pools_[active_pool_idx_];
+            if (dev_->api_.vkAllocateDescriptorSets(dev_->device_, &dsai, &ds) == VK_SUCCESS_V) {
+                allocated = true;
+                break;
+            }
+            ++active_pool_idx_;
+        }
+        if (!allocated) {
+            const uint32_t scale = static_cast<uint32_t>(std::min<size_t>(16u, size_t(1u) << std::min<size_t>(desc_pools_.size(), 4u)));
+            VkDescriptorPool extra_pool = VK_NULL_H;
+            if (!create_descriptor_pool(8192u * scale, 131072u * scale, extra_pool, err)) {
+                return false;
+            }
+            desc_pools_.push_back(extra_pool);
+            active_pool_idx_ = desc_pools_.size() - 1u;
+            dsai.descriptorPool = extra_pool;
+            if (dev_->api_.vkAllocateDescriptorSets(dev_->device_, &dsai, &ds) != VK_SUCCESS_V) {
+                err = "vkAllocateDescriptorSets failed";
+                return false;
+            }
+        }
+
+        for (uint32_t i = 0; i < p.meta.num_storage_buffers; ++i) {
+            buf_infos[i] = VkDescriptorBufferInfo{vk_buffers[i], 0, VK_WHOLE_SIZE_V};
+            writes[i].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = ds;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_V;
+            writes[i].pBufferInfo = &buf_infos[i];
+        }
+        if (p.meta.num_storage_buffers > 0) {
+            dev_->api_.vkUpdateDescriptorSets(dev_->device_, p.meta.num_storage_buffers, writes.data(), 0, nullptr);
+        }
+        descriptor_cache_.emplace(key, ds);
     }
 
     dev_->api_.vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE_V, p.pipeline);

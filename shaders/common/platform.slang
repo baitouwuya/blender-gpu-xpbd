@@ -52,8 +52,10 @@ struct Phase0Params {
 // Signed 32-bit fixed-point (Q11.20, scale = 2^20 = 1048576) avoids Vulkan float32 atomic extensions
 // and correctly handles signed (negative) forces, torques, and position deltas.
 typedef int XpbdAtomicScalar;
+typedef uint XpbdExactAtomicFloat;
 #else
 typedef float XpbdAtomicScalar;
+typedef float XpbdExactAtomicFloat;
 #endif
 
 float wave_sum_float(float value) {
@@ -66,8 +68,23 @@ bool wave_is_leader() {
 
 void xpbd_atomic_add_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index, float value) {
 #if XPBD_TARGET_VULKAN
-    int fixed_value = (int)round(value * XPBD_FP_SCALE);
-    InterlockedAdd(target[index], fixed_value);
+    const int hi = 2147483647;
+    const int lo = -2147483647 - 1;
+    // INT_MAX rounds up to 2^31 in float: never convert that float to int.
+    float scaled = round(value * XPBD_FP_SCALE);
+    int delta;
+    if (scaled >= 2147483648.0) delta = hi;
+    else if (scaled <= -2147483648.0) delta = lo;
+    else delta = int(scaled);
+    if (delta == 0) return;
+    int expected = 0;
+    for (;;) {
+        int next = clamp(expected, lo - min(delta, 0), hi - max(delta, 0)) + delta;
+        int seen;
+        InterlockedCompareExchange(target[index], expected, next, seen);
+        if (seen == expected) break;
+        expected = seen;
+    }
 #else
     InterlockedAdd(target[index], value);
 #endif
@@ -83,6 +100,32 @@ float xpbd_atomic_decode_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint
 
 void atomic_add_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index, float value) {
     xpbd_atomic_add_float(target, index, value);
+}
+
+void xpbd_atomic_add_exact_float(RWStructuredBuffer<XpbdExactAtomicFloat> target, uint index, float value) {
+#if XPBD_TARGET_VULKAN
+    uint expected = 0u;
+    for (;;) {
+        uint seen;
+        InterlockedCompareExchange(target[index], expected, asuint(asfloat(expected) + value), seen);
+        if (seen == expected) break;
+        expected = seen;
+    }
+#else
+    InterlockedAdd(target[index], value);
+#endif
+}
+
+float xpbd_atomic_decode_exact_float(RWStructuredBuffer<XpbdExactAtomicFloat> target, uint index) {
+#if XPBD_TARGET_VULKAN
+    return asfloat(target[index]);
+#else
+    return target[index];
+#endif
+}
+
+void xpbd_atomic_zero_exact_float(RWStructuredBuffer<XpbdExactAtomicFloat> target, uint index) {
+    target[index] = 0;
 }
 
 float decode_atomic_float(RWStructuredBuffer<XpbdAtomicScalar> target, uint index) {

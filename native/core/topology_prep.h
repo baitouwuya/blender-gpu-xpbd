@@ -288,6 +288,7 @@ struct PreparedClothTopology {
 
     std::vector<int> sc_nbr_offsets;
     std::vector<int> sc_nbr_ids; // Sorted 2-ring rows; a leading -1 marks a cloth point without an incident face.
+    std::vector<uint32_t> sc_1ring_offsets, sc_1ring_ids;
     std::vector<int> tether_anchor;
     std::vector<float> tether_dist;
 };
@@ -1308,6 +1309,27 @@ inline bool prepare_cloth_topology(
         }
     }
     {
+        // unique_edges includes welded triangle sides and strand segments, but not
+        // synthetic stretch diagonals. sew_edges is unique and disjoint from it.
+        if (unique_edges.size() + sew_edges.size() > std::numeric_limits<uint32_t>::max() / 2u) {
+            out_err = "Self-collision adjacency exceeds 32-bit CSR offsets";
+            return false;
+        }
+        auto visit_edges = [&](auto visit) {
+            for (const auto& e : unique_edges) visit(e.u, e.v);
+            for (const auto& [u, v] : sew_edges) visit(u, v);
+        };
+        auto& offsets = out.sc_1ring_offsets;
+        auto& ids = out.sc_1ring_ids;
+        offsets.assign(static_cast<size_t>(V) + 1, 0u);
+        visit_edges([&](int u, int v) { ++offsets[u + 1]; ++offsets[v + 1]; });
+        for (int i = 0; i < V; ++i) offsets[i + 1] += offsets[i];
+        ids.resize(offsets.back());
+        auto cursor = offsets;
+        visit_edges([&](int u, int v) { ids[cursor[u]++] = v; ids[cursor[v]++] = u; });
+        for (int i = 0; i < V; ++i) {
+            std::sort(ids.begin() + offsets[i], ids.begin() + offsets[i + 1]);
+        }
         std::vector<int>().swap(edge_u_offsets);
         std::vector<UniqueStructuralEdge>().swap(unique_edges);
     }

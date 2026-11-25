@@ -9,13 +9,9 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
+from test_world_phase0 import library_path, platform_backends
 
-ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / "addon" / "gpu_xpbd_cloth" / "bin"
 OK = 0
-METAL = 1
-VULKAN = 3
 POS = 1
 RIGID_STATE = 9
 ACTIVE = 12
@@ -101,11 +97,7 @@ class StepStats(C.Structure):
 
 
 def load_library() -> C.CDLL:
-    lib_name = (
-        "libgpu_xpbd_world.dylib" if sys.platform == "darwin"
-        else ("gpu_xpbd_world.dll" if sys.platform == "win32" else "libgpu_xpbd_world.so")
-    )
-    lib = C.CDLL(str(BIN / lib_name))
+    lib = C.CDLL(str(library_path()))
     lib.xpbd_world_create.argtypes = [C.POINTER(WorldDesc)]
     lib.xpbd_world_create.restype = C.c_uint64
     lib.xpbd_world_destroy.argtypes = [C.c_uint64]
@@ -354,7 +346,7 @@ def test_320k_capacity(lib: C.CDLL, backend: int) -> None:
 
 def validation_child() -> int:
     lib = load_library()
-    world = create_world(lib, METAL, particle_capacity=128)
+    world = create_world(lib, platform_backends()[0], particle_capacity=128)
     try:
         pos = positions_grid(4, 4, 2)
         desc, keep = fluid_desc(pos)
@@ -373,6 +365,7 @@ def benchmark() -> None:
 
     lib = load_library()
     rows = []
+    backend = platform_backends()[0]
     for n in (100000, 200000, 300000):
         np_pos = np.empty((n, 3), dtype=np.float32)
         for i in range(n):
@@ -381,7 +374,7 @@ def benchmark() -> None:
             np_pos[i, 2] = 0.25 + (i // 10000) * 0.045
         pos = (C.c_float * (n * 3))(*np_pos.reshape(-1).tolist())
         for mode, vort_on in (("Open Vort-Off", False), ("Multi-Solid Vort-On", True)):
-            world = create_world(lib, METAL, particle_capacity=n, gravity=(0.0, 0.0, -9.81))
+            world = create_world(lib, backend, particle_capacity=n, gravity=(0.0, 0.0, -9.81))
             keep: list[object] = [pos]
             if vort_on:
                 for body_index in range(4):
@@ -407,7 +400,7 @@ def main() -> int:
     if "--validation-child" in sys.argv:
         return validation_child()
     lib = load_library()
-    for backend in (METAL, VULKAN):
+    for backend in platform_backends():
         test_dam_break_and_fields(lib, backend)
         test_animated_bvh(lib, backend)
         test_emitters_outflows(lib, backend)

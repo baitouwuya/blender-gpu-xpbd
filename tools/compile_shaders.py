@@ -6,7 +6,7 @@ Compiles single-source Slang compute shaders (`shaders/`) into three embedded
 C++20 headers with zero end-user runtime SDK dependencies:
   - native/generated/world_shaders_msl.h    (MSL 3.0 text + Metal hot-kernel overrides)
   - native/generated/world_shaders_spirv.h  (Vulkan 1.1 / SPIR-V 1.3 words, no float32 atomics)
-  - native/generated/world_shaders_cuda.h   (Portable CUDA C++ + reflection + optional PTX)
+  - native/generated/world_shaders_cuda.h   (Portable CUDA C++ + reflection + PTX/CUBIN placeholders)
 
 Enforces cross-backend architecture invariants at build time using Slang reflection:
   - Buffer slot count <= 20 per kernel
@@ -113,6 +113,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             num_storage_buffers=7,
             push_constant_bytes=128,
         ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/cloth_hair_hot.cu",
+            entry="cloth_hair_solve_distance_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_BEND",
@@ -126,6 +133,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             num_storage_buffers=7,
             push_constant_bytes=128,
         ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/cloth_hair_hot.cu",
+            entry="cloth_hair_solve_bend_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_SOLVE_PINS_LRA",
@@ -135,6 +149,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/cloth_hair_pins.metal",
             entry="cloth_hair_solve_pins_lra_override",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/cloth_hair_hot.cu",
+            entry="cloth_hair_solve_pins_lra_cuda",
             threadgroup_size=256,
             num_storage_buffers=7,
             push_constant_bytes=128,
@@ -278,6 +299,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             num_storage_buffers=13,
             push_constant_bytes=128,
         ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_clear_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_FLUID_GRID_COUNT",
@@ -287,6 +315,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/fluid_grid.metal",
             entry="fluid_grid_count_override",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_count_cuda",
             threadgroup_size=256,
             num_storage_buffers=13,
             push_constant_bytes=128,
@@ -304,6 +339,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             num_storage_buffers=13,
             push_constant_bytes=128,
         ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_scan_blocks_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_FLUID_GRID_SCAN_TOP",
@@ -313,6 +355,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/fluid_grid.metal",
             entry="fluid_grid_scan_top_override",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_scan_top_cuda",
             threadgroup_size=256,
             num_storage_buffers=13,
             push_constant_bytes=128,
@@ -330,6 +379,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             num_storage_buffers=13,
             push_constant_bytes=128,
         ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_scan_add_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_FLUID_GRID_SCATTER",
@@ -339,6 +395,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/fluid_grid.metal",
             entry="fluid_grid_scatter_override",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_scatter_cuda",
             threadgroup_size=256,
             num_storage_buffers=13,
             push_constant_bytes=128,
@@ -358,6 +421,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/fluid_density.metal",
             entry="fluid_density_override",
+            threadgroup_size=256,
+            num_storage_buffers=5,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_density_cuda",
             threadgroup_size=256,
             num_storage_buffers=5,
             push_constant_bytes=128,
@@ -423,12 +493,26 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             num_storage_buffers=11,
             push_constant_bytes=128,
         ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_velocity_post_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=11,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_FLUID_COMMIT",
         logical_name="fluid_commit",
         source="shaders/modules/fluid_post.slang",
         entry="fluid_commit",
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_commit_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=10,
+            push_constant_bytes=128,
+        ),
     ),
     KernelSpec(
         enum_name="XPBD_WORLD_KERNEL_FLUID_VORTICITY",
@@ -438,6 +522,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/fluid_post.metal",
             entry="fluid_vorticity_override",
+            threadgroup_size=256,
+            num_storage_buffers=11,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_vorticity_cuda",
             threadgroup_size=256,
             num_storage_buffers=11,
             push_constant_bytes=128,
@@ -457,6 +548,13 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         metal_override=OverrideSpec(
             path="shaders/overrides/metal/fluid_grid.metal",
             entry="fluid_grid_refresh_override",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/fluid_hot.cu",
+            entry="fluid_grid_refresh_cuda",
             threadgroup_size=256,
             num_storage_buffers=13,
             push_constant_bytes=128,
@@ -674,13 +772,25 @@ def strip_duplicate_metal_preamble(code: str, source_id: int = 0) -> str:
 
 
 def sanitize_cuda_source(code: str, source_id: int = 0) -> str:
-    # Replace machine-specific absolute slang-cuda-prelude.h path with portable include.
-    sanitized = re.sub(
-        r'#include\s+"[^"]*slang-cuda-prelude\.h"',
-        '#include "slang-cuda-prelude.h"',
-        code,
-    )
-    return uniquify_generated_symbols(sanitized, source_id)
+    # Replace machine-specific absolute slang-cuda-prelude.h path with portable include
+    # (keep only one include at the top of the concatenated CUDA translation unit).
+    if source_id == 0:
+        sanitized = re.sub(
+            r'#include\s+"[^"]*slang-cuda-prelude\.h"',
+            '#include "slang-cuda-prelude.h"',
+            code,
+        )
+    else:
+        sanitized = re.sub(
+            r'#include\s+"[^"]*slang-cuda-prelude\.h"\s*',
+            "",
+            code,
+        )
+    sanitized = uniquify_generated_symbols(sanitized, source_id)
+    # Each Slang CUDA translation unit emits its own distinct GlobalParams struct layout
+    # under the symbol `SLANG_globalParams`; uniquify per translation unit before merging.
+    sanitized = re.sub(r"\bSLANG_globalParams\b", f"xpbd_m{source_id}_SLANG_globalParams", sanitized)
+    return sanitized
 
 
 def kernel_enum_block() -> str:
@@ -967,6 +1077,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                     "tg_x": tg_x,
                     "num_ssbos": len(slot_offsets),
                     "push_bytes": pc_size,
+                    "global_params_name": f"xpbd_m{src_idx}_SLANG_globalParams",
                     "global_params_size": global_params_size,
                     "params_offset": params_offset,
                     "slot_offsets": slot_offsets,
@@ -976,6 +1087,14 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
         for spec in WORLD_KERNELS:
             if spec.cuda_override is not None:
                 ov = spec.cuda_override
+                if ov.num_storage_buffers > MAX_BUFFER_SLOTS:
+                    raise RuntimeError(
+                        f"CUDA override {ov.entry} storage buffers ({ov.num_storage_buffers}) > {MAX_BUFFER_SLOTS}"
+                    )
+                if ov.push_constant_bytes > MAX_PUSH_CONSTANT_BYTES:
+                    raise RuntimeError(
+                        f"CUDA override {ov.entry} push constants ({ov.push_constant_bytes} B) > {MAX_PUSH_CONSTANT_BYTES}"
+                    )
                 if ov.path not in appended_cuda_overrides:
                     ov_code = (ROOT / ov.path).read_text(encoding="utf-8").strip()
                     cuda_sections.append(f"// --- CUDA Hot-Kernel Override: {ov.path} ---\n{ov_code}")
@@ -987,6 +1106,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                         "tg_x": ov.threadgroup_size,
                         "num_ssbos": ov.num_storage_buffers,
                         "push_bytes": ov.push_constant_bytes,
+                        "global_params_name": "",
                         "global_params_size": 0,
                         "params_offset": 0,
                         "slot_offsets": [],
@@ -1002,6 +1122,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                         "tg_x": info["tg_x"],
                         "num_ssbos": info["num_ssbos"],
                         "push_bytes": info["push_bytes"],
+                        "global_params_name": info["global_params_name"],
                         "global_params_size": info["global_params_size"],
                         "params_offset": info["params_offset"],
                         "slot_offsets": info["slot_offsets"],
@@ -1122,7 +1243,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
         padded_slots = list(m["slot_offsets"]) + [0xFFFFFFFF] * (MAX_BUFFER_SLOTS - len(m["slot_offsets"]))
         slots_lit = ", ".join(f"0x{v:x}u" for v in padded_slots)
         cuda_rows.append(
-            f'    {{{spec.enum_name}, "{spec.logical_name}", "{m["entry_name"]}", '
+            f'    {{{spec.enum_name}, "{spec.logical_name}", "{m["entry_name"]}", "{m["global_params_name"]}", '
             f'{m["tg_x"]}u, {m["num_ssbos"]}u, {m["push_bytes"]}u, '
             f'{m["global_params_size"]}u, {m["params_offset"]}u, {{{slots_lit}}}, '
             f'{"true" if m["is_override"] else "false"}}},'
@@ -1143,6 +1264,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
             "    XpbdWorldKernelId id;",
             "    const char* logical_name;",
             "    const char* entry_name;",
+            "    const char* global_params_name;",
             "    uint32_t threadgroup_size;",
             "    uint32_t num_storage_buffers;",
             "    uint32_t push_constant_bytes;",
@@ -1158,7 +1280,11 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
             "",
             format_c_raw_string("g_world_cuda_source", unified_cuda),
             "",
-            "// Precompiled PTX placeholder when built on non-CUDA hosts (populated via NVRTC on CUDA builds).",
+            "// Precompiled CUDA binaries (populated by build.py when NVRTC is available).",
+            "#define XPBD_WORLD_CUDA_HAS_CUBIN 1",
+            "static constexpr const unsigned char* g_world_cuda_cubin_sm89 = nullptr;",
+            "static constexpr size_t g_world_cuda_cubin_sm89_size = 0u;",
+            "",
             "static constexpr const unsigned char* g_world_cuda_ptx = nullptr;",
             "static constexpr size_t g_world_cuda_ptx_size = 0u;",
             "",

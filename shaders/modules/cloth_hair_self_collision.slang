@@ -18,6 +18,19 @@ struct ClothHairSelfCollisionParams {
 [[vk::binding(1, 0)]] StructuredBuffer<uint4> self_collision_meta;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> self_collision_indices;
 [[vk::binding(3, 0)]] StructuredBuffer<uint> self_collision_offsets;
+[[vk::binding(4, 0)]] StructuredBuffer<uint> self_1ring_offsets;
+[[vk::binding(5, 0)]] StructuredBuffer<uint> self_1ring_ids;
+
+bool is_direct_neighbor(uint begin, uint end, uint candidate) {
+    while (begin < end) {
+        uint mid = begin + (end - begin) / 2u;
+        uint id = self_1ring_ids[mid];
+        if (id == candidate) return true;
+        if (id < candidate) begin = mid + 1u;
+        else end = mid;
+    }
+    return false;
+}
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -33,6 +46,8 @@ void cloth_hair_solve_self_collision(uint3 dispatch_id : SV_DispatchThreadID) {
     float min_distance = max(1e-5, self_collision_params.thickness * 2.0);
     float3 correction = float3(0.0, 0.0, 0.0);
     uint contacts = 0u;
+    uint row_begin = self_1ring_offsets[i];
+    uint row_end = self_1ring_offsets[i + 1u];
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
@@ -44,11 +59,11 @@ void cloth_hair_solve_self_collision(uint3 dispatch_id : SV_DispatchThreadID) {
                     if (j == i) continue;
                     uint4 mj = self_collision_meta[j];
                     if ((mj.z & self_collision_params.phase_mask) == 0u) continue;
-                    if (mj.x == self_collision_meta[i].x && abs(int(j) - int(i)) <= 1) continue;
                     float4 pj = self_collision_positions[j];
                     float3 delta = pi.xyz - pj.xyz;
                     float distance_sq = dot(delta, delta);
                     if (distance_sq >= min_distance * min_distance || distance_sq <= 1e-12) continue;
+                    if (is_direct_neighbor(row_begin, row_end, j)) continue;
                     float distance = sqrt(distance_sq);
                     float3 normal = delta / distance;
                     float wj = max(0.0, pj.w);

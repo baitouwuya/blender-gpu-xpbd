@@ -342,12 +342,17 @@ bool FluidRigidModule::rebuild_grid(const FluidParamsHost& params, std::string& 
     };
     const uint32_t span = particle_span(params);
     const uint32_t blocks = (params.table_size + 1023u) / 1024u;
-    if (!dispatch(KERNEL_FLUID_GRID_CLEAR, std::max(span, params.table_size), buffers, 13u, params, err) ||
-        !dispatch(KERNEL_FLUID_GRID_COUNT, span, buffers, 13u, params, err) ||
-        !dispatch(KERNEL_FLUID_GRID_SCAN_BLOCKS, blocks * 256u, buffers, 13u, params, err) ||
-        !dispatch(KERNEL_FLUID_GRID_SCAN_TOP, 256u, buffers, 13u, params, err) ||
-        !dispatch(KERNEL_FLUID_GRID_SCAN_ADD, params.table_size, buffers, 13u, params, err) ||
-        !dispatch(KERNEL_FLUID_GRID_SCATTER, span, buffers, 13u, params, err)) return false;
+    if (!dispatch(KERNEL_FLUID_GRID_CLEAR, std::max(span, params.table_size), buffers, 13u, params, err)) return false;
+    batch_->barrier();
+    if (!dispatch(KERNEL_FLUID_GRID_COUNT, span, buffers, 13u, params, err)) return false;
+    batch_->barrier();
+    if (!dispatch(KERNEL_FLUID_GRID_SCAN_BLOCKS, blocks * 256u, buffers, 13u, params, err)) return false;
+    batch_->barrier();
+    if (!dispatch(KERNEL_FLUID_GRID_SCAN_TOP, 256u, buffers, 13u, params, err)) return false;
+    batch_->barrier();
+    if (!dispatch(KERNEL_FLUID_GRID_SCAN_ADD, params.table_size, buffers, 13u, params, err)) return false;
+    batch_->barrier();
+    if (!dispatch(KERNEL_FLUID_GRID_SCATTER, span, buffers, 13u, params, err)) return false;
     batch_->barrier();
     return true;
 }
@@ -389,14 +394,23 @@ bool FluidRigidModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
         emitter_data_, emitter_meta_, outflow_data_, outflow_meta_,
     };
     const uint32_t span = particle_span(params);
-    if (params.outflow_count > 0u && !dispatch(KERNEL_FLUID_OUTFLOW, span, emit_buffers, 14u, params, err)) return false;
-    if (params.emitter_count > 0u && !dispatch(KERNEL_FLUID_INFLOW, params.emitter_count, emit_buffers, 14u, params, err)) return false;
+    if (params.outflow_count > 0u) {
+        if (!dispatch(KERNEL_FLUID_OUTFLOW, span, emit_buffers, 14u, params, err)) return false;
+        batch_->barrier();
+    }
+    if (params.emitter_count > 0u) {
+        if (!dispatch(KERNEL_FLUID_INFLOW, params.emitter_count, emit_buffers, 14u, params, err)) return false;
+        batch_->barrier();
+    }
 
     const rhi::RhiBuffer body_buffers[9] = {
         particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
         rigids_->states, rigids_->sdf_pool, rigids_->schur_A, rigids_->schur_g, rigids_->drag_impulse,
     };
-    if (params.rigid_count > 0u && !dispatch(KERNEL_FLUID_BODY_PREDICT, params.rigid_count, body_buffers, 9u, params, err)) return false;
+    if (params.rigid_count > 0u) {
+        if (!dispatch(KERNEL_FLUID_BODY_PREDICT, params.rigid_count, body_buffers, 9u, params, err)) return false;
+        batch_->barrier();
+    }
 
     const rhi::RhiBuffer predict_buffers[19] = {
         particles_->pos, particles_->prev_pos, particles_->pred_pos, particles_->vel, particles_->ext_force,
@@ -497,7 +511,7 @@ bool FluidRigidModule::on_post_vel(XpbdModuleContext& ctx, std::string& err) {
         if (params.vorticity > 0.0f && !dispatch(KERNEL_FLUID_VORTICITY, span, post_neighbor_buffers, 11u, params, err)) return false;
         if (params.vorticity > 0.0f) batch_->barrier();
         if (!dispatch(KERNEL_FLUID_VELOCITY_POST, span, post_neighbor_buffers, 11u, params, err)) return false;
-        if (params.rigid_count > 0u) batch_->barrier();
+        batch_->barrier();
     }
     if (params.rigid_count > 0u) {
         if (!dispatch(KERNEL_FLUID_BODY_DRAG_GATHER, span, body_buffers, 9u, params, err)) return false;
