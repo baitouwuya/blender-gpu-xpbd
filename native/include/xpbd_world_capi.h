@@ -68,6 +68,7 @@ typedef enum XpbdBufferSemantic {
     XPBD_BUFFER_RIGID_STATE = 9,
     XPBD_BUFFER_RENDER_POS = 10,
     XPBD_BUFFER_RESIDUAL_ERROR = 11,
+    XPBD_BUFFER_ACTIVE = 12,
 } XpbdBufferSemantic;
 
 typedef enum XpbdForceFieldType {
@@ -85,6 +86,11 @@ typedef enum XpbdColliderType {
     XPBD_COLLIDER_BOX = 3,
     XPBD_COLLIDER_CAPSULE = 4,
 } XpbdColliderType;
+
+typedef enum XpbdRigidShapeType {
+    XPBD_RIGID_SHAPE_SPHERE = 0,
+    XPBD_RIGID_SHAPE_MESH = 1,
+} XpbdRigidShapeType;
 
 // Phase / particle flags (stored in ParticlePool.meta.z / meta.w)
 enum {
@@ -227,6 +233,20 @@ typedef struct XpbdHairDesc {
     float air_lift;
 } XpbdHairDesc;
 
+typedef struct XpbdFluidEmitterSample {
+    float position[3];
+    float velocity[3];
+    int32_t frame_start;
+    int32_t frame_end;
+} XpbdFluidEmitterSample;
+
+typedef struct XpbdFluidOutflow {
+    float center[3];
+    float inverse_basis[9];
+    int32_t frame_start;
+    int32_t frame_end;
+} XpbdFluidOutflow;
+
 typedef struct XpbdFluidDesc {
     uint32_t struct_size;
     uint32_t flags;
@@ -236,6 +256,22 @@ typedef struct XpbdFluidDesc {
     const float* velocities_xyz;
     float particle_radius;
     float rest_density;
+    // Optional Phase 1B extension. The 40-byte base remains valid.
+    float compliance;
+    float viscosity;
+    float vorticity;
+    float pair_separation;
+    float xsph_blend;
+    float surface_tension;
+    float obstacle_margin;
+    float obstacle_friction;
+    float domain_lower[3];
+    float domain_upper[3];
+    float initial_velocity[3];
+    uint32_t emitter_count;
+    const XpbdFluidEmitterSample* emitters;
+    uint32_t outflow_count;
+    const XpbdFluidOutflow* outflows;
 } XpbdFluidDesc;
 
 typedef struct XpbdRigidBodyDesc {
@@ -247,6 +283,15 @@ typedef struct XpbdRigidBodyDesc {
     float angular_velocity[3];
     float inverse_mass;
     float inverse_inertia_body[9];
+    // Optional Phase 1B extension. The 100-byte base remains valid.
+    XpbdRigidShapeType shape_type;
+    uint32_t vertex_count;
+    const float* vertices_xyz;
+    uint32_t triangle_count;
+    const uint32_t* triangle_indices;
+    float radius;
+    float density;
+    float friction;
 } XpbdRigidBodyDesc;
 
 typedef struct XpbdColliderDesc {
@@ -396,8 +441,10 @@ static_assert(sizeof(XpbdColliderDesc) % 8 == 0);
 static_assert(sizeof(XpbdWorldDesc) == 48);
 static_assert(sizeof(XpbdClothDesc) >= 40);
 static_assert(sizeof(XpbdHairDesc) >= 40);
-static_assert(sizeof(XpbdFluidDesc) == 40);
-static_assert(sizeof(XpbdRigidBodyDesc) == 100);
+static_assert(sizeof(XpbdFluidEmitterSample) == 32);
+static_assert(sizeof(XpbdFluidOutflow) == 56);
+static_assert(sizeof(XpbdFluidDesc) >= 40);
+static_assert(sizeof(XpbdRigidBodyDesc) >= 100);
 static_assert(sizeof(XpbdColliderDesc) >= 40);
 static_assert(sizeof(XpbdForceField) == 52);
 static_assert(sizeof(XpbdCouplingConfig) == 24);

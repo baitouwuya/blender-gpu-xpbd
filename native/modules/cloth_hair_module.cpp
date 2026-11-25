@@ -199,6 +199,7 @@ bool ClothHairModule::on_register(XpbdModuleContext& ctx, std::string& err) {
     batch_ = ctx.batch;
     particles_ = ctx.particles;
     constraints_ = ctx.constraints;
+    force_field_pool_ = ctx.force_field_pool;
     shared_bvh_ = ctx.shared_bvh;
     return true;
 }
@@ -645,6 +646,7 @@ bool ClothHairModule::add_entity(
 
 bool ClothHairModule::upload_force_fields(const std::vector<XpbdForceField>* fields, std::string& err) {
     host_force_fields_ = fields ? *fields : std::vector<XpbdForceField>{};
+    if (force_field_pool_) return force_field_pool_->upload(*device_, host_force_fields_, err);
     const uint32_t count = static_cast<uint32_t>(host_force_fields_.size());
     if (!grow_array_buffer<core::Float4>(*device_, force_field_data_, field_data_capacity_, count * 4u, field_data_capacity_ * 4u, "ClothHair.force_field_data", err) ||
         !grow_array_buffer<core::Uint4>(*device_, force_field_meta_, field_meta_capacity_, count, field_meta_capacity_, "ClothHair.force_field_meta", err)) return false;
@@ -751,9 +753,11 @@ bool ClothHairModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
             const rhi::RhiBuffer aero_buffers[4] = {triangle_indices_, particles_->pos, particles_->vel, particles_->ext_force};
             if (!dispatch_entity(e, aero, p, aero_buffers, 4u, e.triangle_count, err)) return false;
         }
+        const rhi::RhiBuffer field_data = force_field_pool_ ? force_field_pool_->data : force_field_data_;
+        const rhi::RhiBuffer field_meta = force_field_pool_ ? force_field_pool_->meta : force_field_meta_;
         const rhi::RhiBuffer buffers[9] = {
             particles_->pos, particles_->pred_pos, particles_->vel, particles_->ext_force, particles_->meta,
-            particles_->pin_target, force_field_data_, force_field_meta_, vertex_maps_,
+            particles_->pin_target, field_data, field_meta, vertex_maps_,
         };
         if (!dispatch_entity(e, predict, p, buffers, 9u, e.particle_count, err)) return false;
     }

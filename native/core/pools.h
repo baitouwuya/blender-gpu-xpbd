@@ -50,15 +50,20 @@ struct alignas(16) RigidBodyGpuState {
     Float4 omega_shape{};          // xyz = angular vel, w = bitcast shape kind
     Float4 pred_com_sdf_off{};     // xyz = predicted COM, w = bitcast sdf_pool offset
     Float4 pred_rot_xyzw{0, 0, 0, 1};
+    Float4 shape_params{};          // x = radius, y = sdf inverse cell, z = bound radius, w = bitcast shape type
+    Float4 sdf_origin{};            // local SDF origin
     float inertia_body[9] = {};
     float inv_inertia_body[9] = {};
     uint32_t entity_id = 0;
     uint32_t sdf_count = 0;
     uint32_t hull_offset = 0;
     uint32_t hull_count = 0;
-    uint32_t reserved[2] = {};
+    uint32_t sdf_nx = 0;
+    uint32_t sdf_ny = 0;
+    uint32_t sdf_nz = 0;
+    uint32_t shape_type = 0;
 };
-static_assert(sizeof(RigidBodyGpuState) % 16 == 0);
+static_assert(sizeof(RigidBodyGpuState) == 240);
 
 // Constraint flags (Phase 3+ tearing / plasticity ready without graph recoloring)
 enum ConstraintFlags : uint32_t {
@@ -120,8 +125,10 @@ public:
 
     // On-demand optional SoA buffers (RFC memory-on-demand principle)
     rhi::RhiBuffer lambda_density{}; // Fluid / Granular only
+    rhi::RhiBuffer pos_delta{};       // Fluid sorted XPBD correction scratch
     rhi::RhiBuffer free_slots{};     // Fluid inflow/outflow slot reuse
     rhi::RhiBuffer free_top{};       // atomic_int top-of-stack counter
+    rhi::RhiBuffer active{};         // uint32_t active mask for fluid slot recycling
     rhi::RhiBuffer pin_target{};     // Cloth / Hair / SoftBody pins only
 
     void release(rhi::RhiDevice* dev) {
@@ -133,8 +140,10 @@ public:
         dev->destroy_buffer(ext_force);
         dev->destroy_buffer(meta);
         dev->destroy_buffer(lambda_density);
+        dev->destroy_buffer(pos_delta);
         dev->destroy_buffer(free_slots);
         dev->destroy_buffer(free_top);
+        dev->destroy_buffer(active);
         dev->destroy_buffer(pin_target);
         count = 0;
         capacity = 0;
@@ -151,8 +160,10 @@ public:
         const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
         const size_t valid_f4 = static_cast<size_t>(count) * sizeof(Float4);
         const size_t valid_u4 = static_cast<size_t>(count) * sizeof(Uint4);
+        const size_t valid_f1 = static_cast<size_t>(count) * sizeof(float);
         const size_t new_f4 = static_cast<size_t>(new_cap) * sizeof(Float4);
         const size_t new_u4 = static_cast<size_t>(new_cap) * sizeof(Uint4);
+        const size_t new_f1 = static_cast<size_t>(new_cap) * sizeof(float);
 
         if (!grow_gpu_buffer(dev, pos, valid_f4, new_f4, "ParticlePool.pos", err) ||
             !grow_gpu_buffer(dev, prev_pos, valid_f4, new_f4, "ParticlePool.prev_pos", err) ||
@@ -163,10 +174,12 @@ public:
             return false;
         }
         if (has_fluid_storage) {
-            const size_t valid_f1 = static_cast<size_t>(count) * sizeof(float);
-            const size_t new_f1 = static_cast<size_t>(new_cap) * sizeof(float);
             if (!grow_gpu_buffer(dev, lambda_density, valid_f1, new_f1, "ParticlePool.lambda_density", err) ||
-                !grow_gpu_buffer(dev, free_slots, valid_f1, new_f1, "ParticlePool.free_slots", err)) {
+                !grow_gpu_buffer(dev, pos_delta, valid_f4, new_f4, "ParticlePool.pos_delta", err) ||
+                !grow_gpu_buffer(dev, free_slots, static_cast<size_t>(count) * sizeof(uint32_t),
+                                 static_cast<size_t>(new_cap) * sizeof(uint32_t), "ParticlePool.free_slots", err) ||
+                !grow_gpu_buffer(dev, active, static_cast<size_t>(count) * sizeof(uint32_t),
+                                 static_cast<size_t>(new_cap) * sizeof(uint32_t), "ParticlePool.active", err)) {
                 return false;
             }
         }
@@ -175,6 +188,20 @@ public:
                 return false;
             }
         }
+        if (!dev.zero_buffer(pos, valid_f4, new_f4 - valid_f4, err) ||
+            !dev.zero_buffer(prev_pos, valid_f4, new_f4 - valid_f4, err) ||
+            !dev.zero_buffer(pred_pos, valid_f4, new_f4 - valid_f4, err) ||
+            !dev.zero_buffer(vel, valid_f4, new_f4 - valid_f4, err) ||
+            !dev.zero_buffer(ext_force, valid_f4, new_f4 - valid_f4, err) ||
+            !dev.zero_buffer(meta, valid_u4, new_u4 - valid_u4, err)) return false;
+        if (has_fluid_storage &&
+            (!dev.zero_buffer(lambda_density, valid_f1, new_f1 - valid_f1, err) ||
+             !dev.zero_buffer(pos_delta, valid_f4, new_f4 - valid_f4, err) ||
+             !dev.zero_buffer(free_slots, static_cast<size_t>(count) * sizeof(uint32_t),
+                              static_cast<size_t>(new_cap - count) * sizeof(uint32_t), err) ||
+             !dev.zero_buffer(active, static_cast<size_t>(count) * sizeof(uint32_t),
+                              static_cast<size_t>(new_cap - count) * sizeof(uint32_t), err))) return false;
+        if (has_pin_storage && !dev.zero_buffer(pin_target, valid_f4, new_f4 - valid_f4, err)) return false;
         capacity = new_cap;
         return true;
     }
@@ -189,7 +216,9 @@ public:
         if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
         const size_t bytes_f1 = static_cast<size_t>(capacity) * sizeof(float);
         if (!grow_gpu_buffer(dev, lambda_density, 0, bytes_f1, "ParticlePool.lambda_density", err) ||
-            !grow_gpu_buffer(dev, free_slots, 0, bytes_f1, "ParticlePool.free_slots", err) ||
+            !grow_gpu_buffer(dev, pos_delta, 0, static_cast<size_t>(capacity) * sizeof(Float4), "ParticlePool.pos_delta", err) ||
+            !grow_gpu_buffer(dev, free_slots, 0, static_cast<size_t>(capacity) * sizeof(uint32_t), "ParticlePool.free_slots", err) ||
+            !grow_gpu_buffer(dev, active, 0, static_cast<size_t>(capacity) * sizeof(uint32_t), "ParticlePool.active", err) ||
             !grow_gpu_buffer(dev, free_top, 0, sizeof(int32_t), "ParticlePool.free_top", err)) {
             return false;
         }
@@ -223,8 +252,73 @@ public:
             case XPBD_BUFFER_META: out_stride = sizeof(Uint4); return meta;
             case XPBD_BUFFER_LAMBDA_DENSITY: out_stride = sizeof(float); return lambda_density;
             case XPBD_BUFFER_PIN_TARGET: out_stride = sizeof(Float4); return pin_target;
+            case XPBD_BUFFER_ACTIVE: out_stride = sizeof(uint32_t); return active;
             default: out_stride = 0; return {};
         }
+    }
+};
+
+// Shared force-field storage. Modules receive the same GPU buffers through the
+// module context instead of maintaining independent copies of scene fields.
+class ForceFieldPool {
+public:
+    uint32_t count = 0;
+    rhi::RhiBuffer data{}; // Float4[4 * count]: position, direction, params, reserved
+    rhi::RhiBuffer meta{}; // Uint4[count]: kind, phase mask, flags, reserved
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(data);
+        dev->destroy_buffer(meta);
+        count = 0;
+    }
+
+    bool upload(rhi::RhiDevice& dev, const std::vector<XpbdForceField>& fields, std::string& err) {
+        if (dev.active_mapping_count() > 0) {
+            err = "Cannot update ForceFieldPool while a buffer mapping is active";
+            return false;
+        }
+        const uint32_t next_count = static_cast<uint32_t>(fields.size());
+        const size_t data_bytes = std::max<size_t>(1u, static_cast<size_t>(next_count) * 4u) * sizeof(Float4);
+        const size_t meta_bytes = std::max<size_t>(1u, static_cast<size_t>(next_count)) * sizeof(Uint4);
+        if (!data.valid() || data.byte_size < data_bytes) {
+            dev.destroy_buffer(data);
+            data = dev.create_buffer(data_bytes, rhi::RHI_BUFFER_DEFAULT, "ForceFieldPool.data", err);
+            if (!data.valid()) return false;
+        }
+        if (!meta.valid() || meta.byte_size < meta_bytes) {
+            dev.destroy_buffer(meta);
+            meta = dev.create_buffer(meta_bytes, rhi::RHI_BUFFER_DEFAULT, "ForceFieldPool.meta", err);
+            if (!meta.valid()) return false;
+        }
+        if (next_count > 0) {
+            std::vector<Float4> packed;
+            std::vector<Uint4> packed_meta;
+            packed.reserve(static_cast<size_t>(next_count) * 4u);
+            packed_meta.reserve(next_count);
+            for (const XpbdForceField& field : fields) {
+                packed.push_back(Float4{field.position[0], field.position[1], field.position[2], 0.0f});
+                packed.push_back(Float4{field.direction[0], field.direction[1], field.direction[2], 0.0f});
+                packed.push_back(Float4{field.strength, field.radius, field.frequency, field.phase});
+                packed.push_back(Float4{});
+                const uint32_t mask = field.flags == 0u ? XPBD_FORCE_MASK_ALL : field.flags;
+                uint32_t kind = 0u;
+                switch (field.type) {
+                    case XPBD_FORCE_DIRECTIONAL: kind = 1u; break;
+                    case XPBD_FORCE_POINT: kind = 2u; break;
+                    case XPBD_FORCE_VORTEX: kind = 3u; break;
+                    case XPBD_FORCE_TURBULENCE: kind = 4u; break;
+                    case XPBD_FORCE_HARMONIC: kind = 5u; break;
+                    case XPBD_FORCE_GRAVITY: kind = 2u; break;
+                    default: kind = 0u; break;
+                }
+                packed_meta.push_back(Uint4{kind, mask, 0u, 0u});
+            }
+            if (!dev.upload_buffer(data, 0, packed.data(), packed.size() * sizeof(Float4), err) ||
+                !dev.upload_buffer(meta, 0, packed_meta.data(), packed_meta.size() * sizeof(Uint4), err)) return false;
+        }
+        count = next_count;
+        return true;
     }
 };
 

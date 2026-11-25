@@ -142,6 +142,7 @@ private:
     rhi::RhiCommandBatch* batch_ = nullptr;
     core::ParticlePool* particles_ = nullptr;
     core::ConstraintBank* constraints_ = nullptr;
+    core::ForceFieldPool* force_field_pool_ = nullptr;
     core::DynamicSAHBVH* shared_bvh_ = nullptr;
 
     std::unordered_map<XpbdEntityId, ClothHairEntityState> entities_;

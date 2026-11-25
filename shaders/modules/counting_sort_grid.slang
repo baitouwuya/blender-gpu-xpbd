@@ -35,17 +35,35 @@ void counting_sort_count(uint3 dispatch_id : SV_DispatchThreadID) {
     InterlockedAdd(counts[key], 1u);
 }
 
+groupshared uint counting_sort_scan_shared[512];
+
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void counting_sort_scan(uint3 dispatch_id : SV_DispatchThreadID) {
-    if (dispatch_id.x != 0u) return;
-    uint running = 0u;
-    for (uint i = 0u; i < counting_sort_params.table_size; ++i) {
-        uint count = counts[i];
-        offsets[i] = running;
-        running += count;
+void counting_sort_scan(uint3 group_id : SV_GroupID, uint3 group_thread_id : SV_GroupThreadID) {
+    uint lane = group_thread_id.x;
+    uint base = group_id.x * 512u;
+    counting_sort_scan_shared[lane] = base + lane < counting_sort_params.table_size ? counts[base + lane] : 0u;
+    counting_sort_scan_shared[lane + 256u] = base + lane + 256u < counting_sort_params.table_size ? counts[base + lane + 256u] : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 1u; stride < 512u; stride <<= 1u) {
+        uint index = (lane + 1u) * stride * 2u - 1u;
+        if (index < 512u) counting_sort_scan_shared[index] += counting_sort_scan_shared[index - stride];
+        GroupMemoryBarrierWithGroupSync();
     }
-    offsets[counting_sort_params.table_size] = running;
+    if (lane == 0u) counting_sort_scan_shared[511u] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 256u; stride > 0u; stride >>= 1u) {
+        uint index = (lane + 1u) * stride * 2u - 1u;
+        if (index < 512u) {
+            uint value = counting_sort_scan_shared[index - stride];
+            counting_sort_scan_shared[index - stride] = counting_sort_scan_shared[index];
+            counting_sort_scan_shared[index] += value;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (base + lane < counting_sort_params.table_size) offsets[base + lane] = counting_sort_scan_shared[lane];
+    if (base + lane + 256u < counting_sort_params.table_size) offsets[base + lane + 256u] = counting_sort_scan_shared[lane + 256u];
+    if (base + lane == 0u) offsets[counting_sort_params.table_size] = 0u;
 }
 
 [shader("compute")]

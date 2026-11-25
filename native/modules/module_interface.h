@@ -23,6 +23,7 @@ struct XpbdModuleContext {
     core::ParticlePool* particles = nullptr;
     core::RigidBodyPool* rigids = nullptr;
     core::ConstraintBank* constraints = nullptr;
+    core::ForceFieldPool* force_field_pool = nullptr;
     core::DynamicSAHBVH* shared_bvh = nullptr;
     rhi::RhiBuffer smoke_accumulator{};
 

@@ -3,6 +3,8 @@
 
 #include "world.h"
 #include "../modules/cloth_hair_module.h"
+#include "../modules/fluid_rigid_module.h"
+#include "sdf_inertia.h"
 
 #include <algorithm>
 #include <array>
@@ -184,6 +186,7 @@ XpbdWorld::~XpbdWorld() {
         }
         active_views_.clear();
         device_->destroy_buffer(smoke_accumulator_);
+        force_field_pool_.release(device_.get());
         particles_.release(device_.get());
         rigids_.release(device_.get());
         constraints_.release(device_.get());
@@ -239,7 +242,10 @@ bool XpbdWorld::init(const XpbdWorldDesc& desc, std::string& err) {
     if (!register_module(std::make_unique<Phase0SmokeModule>(), err)) return false;
     auto cloth_hair = std::make_unique<modules::ClothHairModule>();
     cloth_hair_module_ = cloth_hair.get();
-    return register_module(std::move(cloth_hair), err);
+    if (!register_module(std::move(cloth_hair), err)) return false;
+    auto fluid_rigid = std::make_unique<modules::FluidRigidModule>();
+    fluid_rigid_module_ = fluid_rigid.get();
+    return register_module(std::move(fluid_rigid), err);
 }
 
 bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::string& err) {
@@ -253,6 +259,7 @@ bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::
     ctx.particles = &particles_;
     ctx.rigids = &rigids_;
     ctx.constraints = &constraints_;
+    ctx.force_field_pool = &force_field_pool_;
     ctx.shared_bvh = &shared_bvh_;
     ctx.smoke_accumulator = smoke_accumulator_;
     ctx.coupling = &coupling_;
@@ -328,6 +335,10 @@ XpbdEntityId XpbdWorld::add_particle_entity(
         return 0;
     }
     if (!device_->zero_buffer(particles_.ext_force, f4_off, f4_bytes, err)) return 0;
+    if (particles_.active.valid()) {
+        std::vector<uint32_t> active_pack(count, 1u);
+        if (!device_->upload_buffer(particles_.active, static_cast<size_t>(offset) * sizeof(uint32_t), active_pack.data(), static_cast<size_t>(count) * sizeof(uint32_t), err)) return 0;
+    }
     if (particles_.has_pin_storage && !device_->upload_buffer(particles_.pin_target, f4_off, pos_pack.data(), f4_bytes, err)) return 0;
 
     particles_.count = required;
@@ -395,20 +406,28 @@ XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
 }
 
 XpbdEntityId XpbdWorld::add_fluid_domain(const XpbdFluidDesc& desc, std::string& err) {
-    if (desc.struct_size != sizeof(XpbdFluidDesc)) {
+    if (desc.struct_size < 40u || desc.struct_size > sizeof(XpbdFluidDesc)) {
         err = "XpbdFluidDesc struct_size mismatch";
         return 0;
     }
     const float radius = (desc.particle_radius > 0.0f) ? desc.particle_radius : 0.02f;
-    return add_particle_entity(
+    const XpbdEntityId id = add_particle_entity(
         XPBD_ENTITY_FLUID_DOMAIN, XPBD_PHASE_FLUID,
         desc.particle_count, desc.material_id,
         desc.positions_xyz, desc.velocities_xyz, nullptr, radius, err
     );
+    if (id == 0) return 0;
+    auto it = entities_.find(id);
+    if (it == entities_.end() || !fluid_rigid_module_ ||
+        !fluid_rigid_module_->add_entity(id, it->second.particle_offset, desc, err)) {
+        entities_.erase(id);
+        return 0;
+    }
+    return id;
 }
 
 XpbdEntityId XpbdWorld::add_rigid_body(const XpbdRigidBodyDesc& desc, std::string& err) {
-    if (desc.struct_size != sizeof(XpbdRigidBodyDesc)) {
+    if (desc.struct_size < 100u || desc.struct_size > sizeof(XpbdRigidBodyDesc)) {
         err = "XpbdRigidBodyDesc struct_size mismatch";
         return 0;
     }
@@ -418,36 +437,7 @@ XpbdEntityId XpbdWorld::add_rigid_body(const XpbdRigidBodyDesc& desc, std::strin
     }
     const XpbdEntityId id = next_entity_id_++;
 
-    RigidBodyGpuState st{};
-    st.com_inv_mass = Float4{desc.position[0], desc.position[1], desc.position[2], desc.inverse_mass};
-    const float qlen2 = desc.orientation_xyzw[0] * desc.orientation_xyzw[0] +
-                        desc.orientation_xyzw[1] * desc.orientation_xyzw[1] +
-                        desc.orientation_xyzw[2] * desc.orientation_xyzw[2] +
-                        desc.orientation_xyzw[3] * desc.orientation_xyzw[3];
-    if (qlen2 > 1e-12f) {
-        const float inv_q = 1.0f / std::sqrt(qlen2);
-        st.rot_xyzw = Float4{
-            desc.orientation_xyzw[0] * inv_q,
-            desc.orientation_xyzw[1] * inv_q,
-            desc.orientation_xyzw[2] * inv_q,
-            desc.orientation_xyzw[3] * inv_q,
-        };
-    } else {
-        st.rot_xyzw = Float4{0.0f, 0.0f, 0.0f, 1.0f};
-    }
-    float flags_as_float = 0.0f;
-    std::memcpy(&flags_as_float, &desc.flags, sizeof(float));
-    st.vel_flags = Float4{desc.linear_velocity[0], desc.linear_velocity[1], desc.linear_velocity[2], flags_as_float};
-    st.omega_shape = Float4{desc.angular_velocity[0], desc.angular_velocity[1], desc.angular_velocity[2], 0.0f};
-    st.pred_com_sdf_off = Float4{desc.position[0], desc.position[1], desc.position[2], 0.0f};
-    st.pred_rot_xyzw = st.rot_xyzw;
-    std::memcpy(st.inv_inertia_body, desc.inverse_inertia_body, sizeof(st.inv_inertia_body));
-    st.entity_id = id;
-
-    const size_t byte_off = static_cast<size_t>(idx) * sizeof(RigidBodyGpuState);
-    if (!device_->upload_buffer(rigids_.states, byte_off, &st, sizeof(st), err)) {
-        return 0;
-    }
+    if (!sdf_inertia::append_to_pool(*device_, rigids_, idx, id, desc, err)) return 0;
 
     rigids_.count = idx + 1u;
     EntityRecord rec{};
@@ -519,6 +509,7 @@ XpbdStatus XpbdWorld::remove_entity(XpbdEntityId id, std::string& err) {
     }
     it->second.alive = false;
     if (cloth_hair_module_) cloth_hair_module_->remove_entity(id);
+    if (fluid_rigid_module_) fluid_rigid_module_->remove_entity(id);
     if (it->second.kind == XPBD_ENTITY_COLLIDER && !rebuild_shared_bvh(err)) return XPBD_STATUS_BACKEND_FAILURE;
     return XPBD_STATUS_OK;
 }
@@ -574,6 +565,7 @@ XpbdStatus XpbdWorld::set_force_fields(const XpbdForceField* fields, uint32_t co
         }
     }
     force_fields_.assign(fields, fields + count);
+    if (!force_field_pool_.upload(*device_, force_fields_, err)) return XPBD_STATUS_BACKEND_FAILURE;
     return XPBD_STATUS_OK;
 }
 
@@ -608,6 +600,7 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.particles = &particles_;
     ctx.rigids = &rigids_;
     ctx.constraints = &constraints_;
+    ctx.force_field_pool = &force_field_pool_;
     ctx.shared_bvh = &shared_bvh_;
     ctx.smoke_accumulator = smoke_accumulator_;
     ctx.step_params = &params;
@@ -739,7 +732,11 @@ XpbdStatus XpbdWorld::map_entity_buffer(
     size_t byte_size = 0;
     uint32_t stride = 0;
 
-    if (sem == XPBD_BUFFER_RENDER_POS || sem == XPBD_BUFFER_RESIDUAL_ERROR) {
+    if (rec.kind == XPBD_ENTITY_FLUID_DOMAIN && fluid_rigid_module_ &&
+        fluid_rigid_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
+        // Fluid mappings expose the full dynamic slot range so emitters and
+        // drains can be inspected without a second ABI entry point.
+    } else if (sem == XPBD_BUFFER_RENDER_POS || sem == XPBD_BUFFER_RESIDUAL_ERROR) {
         if (!cloth_hair_module_ || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
             !cloth_hair_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
             if (err.empty()) err = "Requested render semantic requires a Cloth/Hair entity";

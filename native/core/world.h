@@ -16,6 +16,7 @@
 
 namespace xpbd::modules {
 class ClothHairModule;
+class FluidRigidModule;
 }
 
 namespace xpbd::core {
@@ -97,6 +98,7 @@ private:
     ParticlePool particles_;
     RigidBodyPool rigids_;
     ConstraintBank constraints_;
+    ForceFieldPool force_field_pool_;
     DynamicSAHBVH shared_bvh_;
     rhi::RhiBuffer smoke_accumulator_{};
 
@@ -113,6 +115,7 @@ private:
     XpbdCouplingConfig coupling_{};
     std::vector<XpbdForceField> force_fields_;
     modules::ClothHairModule* cloth_hair_module_ = nullptr;
+    modules::FluidRigidModule* fluid_rigid_module_ = nullptr;
 };
 
 } // namespace xpbd::core
