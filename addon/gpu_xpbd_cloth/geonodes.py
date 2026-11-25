@@ -25,24 +25,33 @@ from bpy.app.handlers import persistent
 from bpy.props import EnumProperty
 import numpy as np
 
-from .core.binding import (
-    EFF_FORCE,
-    EFF_HARMONIC,
-    EFF_TURBULENCE,
-    EFF_VORTEX,
-    EFF_WIND,
-    MAX_FORCE_EFFECTORS,
-    EffectorPlan,
-    GpuClothSolver,
-    GpuXpbdForceEffector,
-    GpuXpbdGarmentConfig,
-    GpuXpbdParams,
+import ctypes as C
+from .core.world_binding import (
+    XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION,
+    XPBD_CLOTH_FLAG_ENABLE_GROUND,
+    XPBD_CLOTH_FLAG_ENABLE_PRESSURE,
+    XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION,
+    XPBD_CLOTH_FLAG_ENABLE_TETHER,
+    XPBD_CLOTH_FLAG_HARD_PINS,
+    XPBD_COLLIDER_FLAG_RIGID,
+    XPBD_FORCE_DIRECTIONAL,
+    XPBD_FORCE_HARMONIC,
+    XPBD_FORCE_MASK_ALL,
+    XPBD_FORCE_POINT,
+    XPBD_FORCE_TURBULENCE,
+    XPBD_FORCE_VORTEX,
+    XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION,
+    XPBD_HAIR_FLAG_ENABLE_GROUND,
+    XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION,
+    XPBD_HAIR_FLAG_ENABLE_TETHER,
+    XpbdForceField,
+    XpbdWorldClient,
 )
 from .core.hair_guides import DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
 from .core.extractor import HairGuideTopologyError, HairStageContract, _read_hair_topology, evaluated_hair_source
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES, remove_mesh_cache_modifier
 from .core.realtime import AdaptiveStepController
-from .core.session import has_active_sessions
+from .core.world_session import has_active_world_sessions
 from .i18n import get_ui_language, tr_iface, tr_rpt
 
 NG_CLOTH_DYNAMICS = "GPU Cloth Dynamics"
@@ -3270,11 +3279,11 @@ def split_field_to_base_and_mult(
 
 
 _SUPPORTED_FIELD_TYPES = {
-    "WIND": EFF_WIND,
-    "FORCE": EFF_FORCE,
-    "VORTEX": EFF_VORTEX,
-    "TURBULENCE": EFF_TURBULENCE,
-    "HARMONIC": EFF_HARMONIC,
+    "WIND": XPBD_FORCE_DIRECTIONAL,
+    "FORCE": XPBD_FORCE_POINT,
+    "VORTEX": XPBD_FORCE_VORTEX,
+    "TURBULENCE": XPBD_FORCE_TURBULENCE,
+    "HARMONIC": XPBD_FORCE_HARMONIC,
 }
 
 
@@ -3286,27 +3295,20 @@ def _is_uniform_wind_field(fld) -> bool:
     return not (has_falloff or has_noise)
 
 
-def extract_force_effectors_for_garments(
+def extract_world_force_fields(
     scene: bpy.types.Scene,
     garment_objs: Sequence[bpy.types.Object],
     gn_bindings: Sequence[Optional[GnClothBinding]],
     depsgraph: Optional[bpy.types.Depsgraph],
     current_frame: float,
     fps: float,
-) -> EffectorPlan:
-    """
-    Collects up to `MAX_FORCE_EFFECTORS` spatial Blender Force Field effectors (`WIND`, `FORCE`,
-    `VORTEX`, `TURBULENCE`, `HARMONIC`) in deterministic `(name, ptr)` order, preserving exact
-    per-garment ownership for arbitrary garment counts via `EffectorPlan.garment_masks` (1 dedicated
-    `uint32` effector-slot mask per garment, never sharing bits across garments `>= 32`).
-    """
-    n_garments = len(garment_objs)
-    masks = np.full(n_garments, np.uint32(0x80000000), dtype=np.uint32)
+    resolved_settings: Optional[Sequence["GnClothResolvedSettings"]] = None,
+) -> List[XpbdForceField]:
+    """Collects Blender Force Field effectors as v1.0 `XpbdForceField` descriptors."""
     ptr_to_obj: Dict[int, bpy.types.Object] = {}
-    ptr_to_garments: Dict[int, Set[int]] = {}
     scene_objs: Optional[List[bpy.types.Object]] = None
 
-    for gi, (g, b) in enumerate(zip(garment_objs, gn_bindings)):
+    for g, b in zip(garment_objs, gn_bindings):
         ecol: Optional[bpy.types.Collection] = None
         is_gn_ecol = False
 
@@ -3336,7 +3338,6 @@ def extract_force_effectors_for_garments(
             fld = getattr(eo, "field", None)
             if fld is None:
                 continue
-            # Uniform WIND inside a GN cloth's own Effectors Collection is already folded into gp.wind_vel
             if is_gn_ecol and _is_uniform_wind_field(fld):
                 continue
             ftype = str(getattr(fld, "type", "NONE"))
@@ -3344,27 +3345,15 @@ def extract_force_effectors_for_garments(
                 continue
             if abs(float(getattr(fld, "strength", 0.0))) <= 1e-7:
                 continue
-            ptr = eo.as_pointer()
-            ptr_to_obj[ptr] = eo
-            ptr_to_garments.setdefault(ptr, set()).add(gi)
+            ptr_to_obj[eo.as_pointer()] = eo
 
-    cand_objs = [eo for ptr, eo in ptr_to_obj.items() if ptr_to_garments.get(ptr)]
-    if not cand_objs:
-        return EffectorPlan([], garment_masks=masks)
-
+    cand_objs = list(ptr_to_obj.values())
     cand_objs.sort(key=lambda o: (o.name, o.as_pointer()))
-    if len(cand_objs) > MAX_FORCE_EFFECTORS:
-        raise ValueError(
-            f"Active spatial Force Field effectors ({len(cand_objs)}) exceed GPU limit ({MAX_FORCE_EFFECTORS})."
-        )
 
     time_sec = float(current_frame) / max(1.0, float(fps))
-    out: List[GpuXpbdForceEffector] = []
+    out: List[XpbdForceField] = []
 
     for eo in cand_objs:
-        g_set = ptr_to_garments.get(eo.as_pointer())
-        if not g_set:
-            continue
         ev_eo = eo.evaluated_get(depsgraph) if depsgraph is not None else eo
         fld = getattr(ev_eo, "field", None) or getattr(eo, "field", None)
         if fld is None:
@@ -3374,50 +3363,51 @@ def extract_force_effectors_for_garments(
         if kind <= 0:
             continue
 
-        ei = len(out)
-        eff_bit = np.uint32(1 << ei)
-        for gi in g_set:
-            masks[gi] |= eff_bit
-
-        legacy_mask = 0
-        if n_garments <= 31:
-            for gi in g_set:
-                legacy_mask |= (1 << gi)
-
         mw = np.asarray(ev_eo.matrix_world, dtype=np.float32)
         pos = mw[:3, 3]
         z_ax = mw[:3, 2]
         zn = float(np.linalg.norm(z_ax))
         d = (z_ax / zn) if zn > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        strength = float(getattr(fld, "strength", 0.0))
 
-        eff = GpuXpbdForceEffector()
-        eff.kind = int(kind)
-        eff.garment_mask = int(legacy_mask)
-        eff.pos[:] = (float(pos[0]), float(pos[1]), float(pos[2]))
-        eff.dir[:] = (float(d[0]), float(d[1]), float(d[2]))
-        eff.strength = float(getattr(fld, "strength", 0.0))
-        if ftype == "VORTEX":
-            eff.flow = float(getattr(fld, "inflow", 0.0))
-        else:
-            eff.flow = max(0.0, float(getattr(fld, "flow", 0.0)))
-        eff.size = max(0.02, float(getattr(fld, "size", 0.35) or 0.35))
-        eff.noise = max(0.0, float(getattr(fld, "noise", 0.0)))
-        eff.falloff_exp = max(0.0, float(getattr(fld, "falloff_power", 0.0)))
-        eff.min_dist = (
-            max(0.0, float(getattr(fld, "distance_min", 0.0)))
-            if bool(getattr(fld, "use_min_distance", False))
-            else 0.0
-        )
-        eff.max_dist = (
-            max(0.0, float(getattr(fld, "distance_max", 0.0)))
-            if bool(getattr(fld, "use_max_distance", False))
-            else 0.0
-        )
+        item = XpbdForceField()
+        item.struct_size = C.sizeof(XpbdForceField)
+        item.type = int(kind)
+        item.flags = XPBD_FORCE_MASK_ALL
+        item.position[:] = (float(pos[0]), float(pos[1]), float(pos[2]))
+        item.radius = max(0.0, float(getattr(fld, "distance_max", 0.0))) if bool(getattr(fld, "use_max_distance", False)) else 0.0
+        item.frequency = max(0.02, float(getattr(fld, "size", 0.35) or 0.35))
         seed = int(getattr(fld, "seed", 0))
-        eff.phase = float(seed) * 1.618034 + time_sec * 0.85
-        out.append(eff)
+        item.phase = float(seed) * 1.618034 + time_sec * 0.85
 
-    return EffectorPlan(out, garment_masks=masks)
+        if ftype == "WIND":
+            speed = min(15.0, abs(strength))
+            sign = 1.0 if strength >= 0.0 else -1.0
+            item.direction[:] = (float(d[0] * speed * sign), float(d[1] * speed * sign), float(d[2] * speed * sign))
+            item.strength = 0.0025
+        else:
+            item.direction[:] = (float(d[0]), float(d[1]), float(d[2]))
+            item.strength = strength * 0.02
+        out.append(item)
+
+    if resolved_settings:
+        for rs in resolved_settings:
+            if rs.enable_wind:
+                wx, wy, wz = rs.wind_vel
+                if wx * wx + wy * wy + wz * wz > 1e-8:
+                    item = XpbdForceField()
+                    item.struct_size = C.sizeof(XpbdForceField)
+                    item.type = XPBD_FORCE_DIRECTIONAL
+                    item.flags = XPBD_FORCE_MASK_ALL
+                    item.position[:] = (0.0, 0.0, 0.0)
+                    item.direction[:] = (float(wx), float(wy), float(wz))
+                    item.strength = max(0.001, float(rs.air_drag) * 0.01)
+                    item.radius = 0.0
+                    item.frequency = 1.0
+                    item.phase = time_sec
+                    out.append(item)
+                    break
+    return out
 
 
 @dataclass
@@ -3476,86 +3466,6 @@ class GnClothResolvedSettings:
     thickness_mult: Optional[np.ndarray] = None
     mass_mult: Optional[np.ndarray] = None
     shrink_mult: Optional[np.ndarray] = None
-
-    def to_c_params(self, fps: float) -> GpuXpbdParams:
-        p = GpuXpbdParams()
-        p.substeps = self.substeps
-        p.constraint_iters = self.constraint_iters
-        p.frame_dt = 1.0 / max(1.0, float(fps))
-        p.stretch_compliance = self.stretch_compliance
-        p.bend_compliance = self.bend_compliance
-        p.sew_compliance = self.sew_compliance
-        p.pin_compliance = self.pin_compliance
-        p.shrink_factor = self.shrink_factor
-        p.sew_rest_scale = self.sew_rest_scale
-        p.sor_omega = self.sor_omega
-        p.hard_pin_mode = 1
-        p.enable_tether = 1 if self.enable_tether else 0
-        p.tether_max_scale = self.tether_max_scale
-        p.tether_stiffness = self.tether_stiffness
-        p.gravity[:] = self.gravity if self.enable_gravity else (0.0, 0.0, 0.0)
-        p.damping = self.damping
-        p.max_speed = 25.0
-        p.sleep_threshold = 0.006
-        p.enable_wind = 1 if self.enable_wind else 0
-        p.wind_vel[:] = self.wind_vel
-        p.air_drag = self.air_drag
-        p.air_lift = self.air_lift
-        p.enable_self_collision = 1 if self.enable_self_collision else 0
-        p.self_collision_interval = self.self_collision_interval
-        p.cloth_thickness = self.cloth_thickness
-        p.self_friction = self.friction
-        p.enable_body_collision = 1 if self.enable_body_collision else 0
-        p.collision_margin = self.collision_margin
-        p.body_friction = self.friction
-        p.enable_ground = 1 if self.enable_ground else 0
-        p.ground_z = self.ground_z
-        p.ground_friction = self.friction
-        p.constraint_damping = self.constraint_damping
-        p.enable_pressure = 1 if self.enable_pressure else 0
-        p.pressure = self.pressure
-        p.volume_scale = self.volume_scale
-        p.volume_compliance = self.volume_compliance
-        return p
-
-    def to_garment_config(self, sew_scale_override: Optional[float] = None) -> GpuXpbdGarmentConfig:
-        gc = GpuXpbdGarmentConfig()
-        gc.stretch_compliance = self.stretch_compliance
-        gc.bend_compliance = self.bend_compliance
-        gc.sew_compliance = self.sew_compliance
-        gc.pin_compliance = self.pin_compliance
-        gc.shrink_factor = self.shrink_factor
-        gc.sew_rest_scale = self.sew_rest_scale if sew_scale_override is None else float(sew_scale_override)
-        gc.sor_omega = self.sor_omega
-        gc.hard_pin_mode = 1
-        gc.enable_tether = 1 if self.enable_tether else 0
-        gc.tether_max_scale = self.tether_max_scale
-        gc.tether_stiffness = self.tether_stiffness
-        gc.avg_edge_length = 0.015
-        gc.gravity[:] = self.gravity if self.enable_gravity else (0.0, 0.0, 0.0)
-        gc.damping = self.damping
-        gc.max_speed = 25.0
-        gc.sleep_threshold = 0.006
-        gc.enable_wind = 1 if self.enable_wind else 0
-        gc.wind_vel[:] = self.wind_vel
-        gc.air_drag = self.air_drag
-        gc.air_lift = self.air_lift
-        gc.enable_self_collision = 1 if self.enable_self_collision else 0
-        gc.collide_other_garments = 1 if self.enable_self_collision else 0
-        gc.cloth_thickness = self.cloth_thickness
-        gc.self_friction = self.friction
-        gc.enable_body_collision = 1 if self.enable_body_collision else 0
-        gc.collision_margin = self.collision_margin
-        gc.body_friction = self.friction
-        gc.enable_ground = 1 if self.enable_ground else 0
-        gc.ground_z = self.ground_z
-        gc.ground_friction = self.friction
-        gc.constraint_damping = self.constraint_damping
-        gc.enable_pressure = 1 if self.enable_pressure else 0
-        gc.pressure = self.pressure
-        gc.volume_scale = self.volume_scale
-        gc.volume_compliance = self.volume_compliance
-        return gc
 
 
 def resolve_gn_cloth_settings(
@@ -3783,10 +3693,13 @@ class _GnTimelineRuntime:
     garment_ptrs: Tuple[int, ...]
     vert_counts: Tuple[int, ...]
     coll_ptrs: Tuple[int, ...]
-    solver: GpuClothSolver
+    world: XpbdWorldClient
+    entity_ids: List[int]
+    collider_entity_id: Optional[int]
     garment_objs: List[bpy.types.Object]
     carriers: List[bpy.types.Object]
     slices: List[Tuple[int, int]]
+    pin_weights: List[np.ndarray]
     rest_comb: np.ndarray
     pin_buf: np.ndarray
     base_locals: List[np.ndarray]
@@ -3804,8 +3717,8 @@ class _GnTimelineRuntime:
     adaptive_ctrl: AdaptiveStepController = field(default_factory=AdaptiveStepController)
 
     def close(self) -> None:
-        if self.solver is not None:
-            self.solver.close()
+        if self.world is not None:
+            self.world.close()
 
 
 _TIMELINE_RUNTIME: Optional[_GnTimelineRuntime] = None
@@ -3951,27 +3864,16 @@ def _build_timeline_runtime(
     cset = build_collider_set(coll_objs, depsgraph)
 
     rest_chunks: List[np.ndarray] = []
-    tri_chunks: List[np.ndarray] = []
-    sew_chunks: List[np.ndarray] = []
-    pin_chunks: List[np.ndarray] = []
-    gid_chunks: List[np.ndarray] = []
-    densities: List[float] = []
-    weld_tols: List[float] = []
     slices: List[Tuple[int, int]] = []
     carriers: List[bpy.types.Object] = []
     last_cloth_mws: List[Optional[np.ndarray]] = []
+    pin_weights_list: List[np.ndarray] = []
 
     v_off = 0
     for gi, (g, b, cd, rs) in enumerate(zip(garments, bindings, cloth_datas, resolved)):
         nv = cd.rest_world_pos.shape[0]
         rest_chunks.append(cd.rest_world_pos)
-        tri_chunks.append(cd.triangles + v_off)
-        if rs.enable_sewing and cd.sewing_edges.shape[0] > 0:
-            sew_chunks.append(cd.sewing_edges + v_off)
-        pin_chunks.append(cd.pin_weights)
-        gid_chunks.append(np.full(nv, gi, dtype=np.int32))
-        densities.append(rs.fabric_density)
-        weld_tols.append(0.0002 if rs.weld_uv_seams else 0.0)
+        pin_weights_list.append(np.ascontiguousarray(cd.pin_weights, dtype=np.float32))
         slices.append((v_off, v_off + nv))
         v_off += nv
 
@@ -3991,69 +3893,138 @@ def _build_timeline_runtime(
             last_cloth_mws.append(np.asarray(g.evaluated_get(depsgraph).matrix_world, dtype=np.float32).copy())
 
     comb_rest = np.ascontiguousarray(np.vstack(rest_chunks), dtype=np.float32)
-    comb_tris = np.ascontiguousarray(np.vstack(tri_chunks), dtype=np.int32)
-    comb_sew = (
-        np.ascontiguousarray(np.vstack(sew_chunks), dtype=np.int32)
-        if sew_chunks
-        else np.empty((0, 2), dtype=np.int32)
-    )
-    comb_pin = np.ascontiguousarray(np.concatenate(pin_chunks), dtype=np.float32)
-    comb_gids = np.ascontiguousarray(np.concatenate(gid_chunks), dtype=np.int32)
-
-    def _concat_mult(attr_name: str) -> Optional[np.ndarray]:
-        if not any(getattr(cd, attr_name) is not None for cd in cloth_datas):
-            return None
-        out = np.ones(v_off, dtype=np.float32)
-        for (r0, r1), cd in zip(slices, cloth_datas):
-            m = getattr(cd, attr_name)
-            if m is not None and m.shape[0] == (r1 - r0):
-                out[r0:r1] = m
-        return out
-
-    s_mult = _concat_mult("stretch_comp_mult")
-    b_mult = _concat_mult("bend_comp_mult")
-    t_mult = _concat_mult("thickness_mult")
-    f_mult = _concat_mult("friction_mult")
-    sh_mult = _concat_mult("shrink_mult")
-    m_mult = _concat_mult("mass_mult")
-
-    solver = GpuClothSolver(
-        rest_positions=comb_rest,
-        triangles=comb_tris,
-        sewing_edges=comb_sew,
-        pin_weights=comb_pin,
-        collider_verts=cset.world_verts,
-        collider_tris=cset.triangles,
-        stretch_compliance_mult=s_mult,
-        bend_compliance_mult=b_mult,
-        thickness_mult=t_mult,
-        friction_mult=f_mult,
-        shrink_mult=sh_mult,
-        mass_mult=m_mult,
-        collider_tri_props=cset.tri_props if cset.tri_props.size > 0 else None,
-        garment_ids=comb_gids,
-        garment_densities=densities,
-        garment_weld_tols=weld_tols,
-        backend=scene.gpuxpbd.compute_backend,
-    )
 
     fps = float(scene.render.fps) / max(1e-4, float(scene.render.fps_base))
-    gp = resolved[0].to_c_params(fps)
-    gp.substeps = max(r.substeps for r in resolved)
-    gp.constraint_iters = max(r.constraint_iters for r in resolved)
-    gp.self_collision_interval = min(r.self_collision_interval for r in resolved)
-    solver.set_params(gp)
-    solver.set_garment_configs([r.to_garment_config() for r in resolved])
-    eff_list = extract_force_effectors_for_garments(scene, garments, bindings, depsgraph, cur_frame, fps)
-    solver.set_force_effectors(eff_list)
+    dt = 1.0 / max(1.0, fps)
+    wcfg = getattr(scene, "xpbd_world", None)
+    backend_pref = getattr(wcfg, "backend", None) or getattr(scene.gpuxpbd, "compute_backend", "AUTO")
+    gravity = resolved[0].gravity if resolved[0].enable_gravity else (0.0, 0.0, 0.0)
 
-    st = solver.get_stats()
-    for (r0, r1), g in zip(slices, garments):
-        g.gpuxpbd.stat_sim_verts = st.num_sim_verts if len(garments) == 1 else (r1 - r0)
-        g.gpuxpbd.stat_constraints = (
-            st.num_stretch_constraints + st.num_bend_constraints + st.num_sew_constraints
+    world = XpbdWorldClient(
+        backend=backend_pref,
+        gravity=gravity,
+        fixed_dt=dt,
+        initial_particle_capacity=max(256, int(v_off)),
+        initial_rigid_capacity=8,
+        initial_constraint_capacity=max(1024, int(v_off) * 8),
+    )
+
+    entity_ids: List[int] = []
+    for gi, (g, b, cd, rs) in enumerate(zip(garments, bindings, cloth_datas, resolved)):
+        nv = cd.rest_world_pos.shape[0]
+        if b.is_hair:
+            hflags = 0
+            if rs.enable_self_collision:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION
+            if rs.enable_body_collision:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION
+            if rs.enable_ground:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_GROUND
+            if rs.enable_tether:
+                hflags |= XPBD_HAIR_FLAG_ENABLE_TETHER
+            if cd.guide_binding is not None:
+                gp_n = int(cd.guide_binding.guide_points)
+                soff = np.arange(0, nv + gp_n, gp_n, dtype=np.uint32)
+                eid = world.add_hair(
+                    positions_xyz=cd.rest_world_pos,
+                    strand_offsets=soff,
+                    pin_weights=cd.pin_weights,
+                    flags=hflags,
+                    material_id=100 + gi,
+                    root_stiffness=float(rs.hair_root_stiffness),
+                    shape_retention=float(rs.hair_shape_retention),
+                    tip_taper=float(rs.hair_tip_taper),
+                    self_collision_radius=float(rs.cloth_thickness),
+                    friction=float(rs.friction),
+                    thickness=float(rs.cloth_thickness),
+                    constraint_damping=float(rs.constraint_damping),
+                    tether_max_scale=float(rs.tether_max_scale),
+                    tether_stiffness=float(rs.tether_stiffness),
+                    air_drag=float(rs.air_drag) if rs.enable_wind else 0.0,
+                    air_lift=float(rs.air_lift) if rs.enable_wind else 0.0,
+                )
+            else:
+                segs = np.ascontiguousarray(cd.triangles[:, :2], dtype=np.uint32) if cd.triangles.size > 0 else None
+                eid = world.add_hair(
+                    positions_xyz=cd.rest_world_pos,
+                    segment_indices=segs,
+                    pin_weights=cd.pin_weights,
+                    flags=hflags,
+                    material_id=100 + gi,
+                    root_stiffness=float(rs.hair_root_stiffness),
+                    shape_retention=float(rs.hair_shape_retention),
+                    tip_taper=float(rs.hair_tip_taper),
+                    self_collision_radius=float(rs.cloth_thickness),
+                    friction=float(rs.friction),
+                    thickness=float(rs.cloth_thickness),
+                    constraint_damping=float(rs.constraint_damping),
+                    tether_max_scale=float(rs.tether_max_scale),
+                    tether_stiffness=float(rs.tether_stiffness),
+                    air_drag=float(rs.air_drag) if rs.enable_wind else 0.0,
+                    air_lift=float(rs.air_lift) if rs.enable_wind else 0.0,
+                )
+        else:
+            cflags = XPBD_CLOTH_FLAG_HARD_PINS
+            if rs.enable_self_collision:
+                cflags |= XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION
+            if rs.enable_body_collision:
+                cflags |= XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION
+            if rs.enable_ground:
+                cflags |= XPBD_CLOTH_FLAG_ENABLE_GROUND
+            if rs.enable_pressure:
+                cflags |= XPBD_CLOTH_FLAG_ENABLE_PRESSURE
+            if rs.enable_tether:
+                cflags |= XPBD_CLOTH_FLAG_ENABLE_TETHER
+            eid = world.add_cloth(
+                positions_xyz=cd.rest_world_pos,
+                triangles=cd.triangles,
+                sewing_edges=cd.sewing_edges if (rs.enable_sewing and cd.sewing_edges.size > 0) else None,
+                pin_weights=cd.pin_weights,
+                stretch_weights=cd.stretch_comp_mult,
+                bend_weights=cd.bend_comp_mult,
+                friction_weights=cd.friction_mult,
+                thickness_weights=cd.thickness_mult,
+                mass_weights=cd.mass_mult,
+                shrink_weights=cd.shrink_mult,
+                flags=cflags,
+                material_id=gi,
+                weld_tolerance=0.0002 if rs.weld_uv_seams else 0.0,
+                stretch_compliance=float(rs.stretch_compliance),
+                bend_compliance=float(rs.bend_compliance),
+                sew_compliance=float(rs.sew_compliance),
+                pin_compliance=float(rs.pin_compliance),
+                constraint_damping=float(rs.constraint_damping),
+                thickness=float(rs.cloth_thickness),
+                friction=float(rs.friction),
+                tether_max_scale=float(rs.tether_max_scale),
+                tether_stiffness=float(rs.tether_stiffness),
+                volume_compliance=float(rs.volume_compliance) if rs.enable_pressure else -1.0,
+                volume_scale=float(rs.volume_scale),
+                pressure=float(rs.pressure) if rs.enable_pressure else 0.0,
+                air_drag=float(rs.air_drag) if rs.enable_wind else 0.0,
+                air_lift=float(rs.air_lift) if rs.enable_wind else 0.0,
+            )
+        entity_ids.append(eid)
+
+    coll_eid: Optional[int] = None
+    if cset.world_verts.size > 0 and cset.triangles.size > 0:
+        avg_margin = float(np.mean([r.collision_margin for r in resolved]))
+        avg_fric = float(np.mean([r.friction for r in resolved]))
+        coll_eid = world.add_collider(
+            vertices_xyz=cset.world_verts,
+            triangles=cset.triangles.astype(np.uint32),
+            flags=XPBD_COLLIDER_FLAG_RIGID,
+            margin=avg_margin,
+            friction=avg_fric,
         )
-        g.gpuxpbd.stat_colors = st.num_stretch_colors
+
+    eff_list = extract_world_force_fields(scene, garments, bindings, depsgraph, cur_frame, fps, resolved)
+    world.set_force_fields(eff_list)
+
+    for (r0, r1), g in zip(slices, garments):
+        g.gpuxpbd.stat_sim_verts = r1 - r0
+        g.gpuxpbd.stat_constraints = 0
+        g.gpuxpbd.stat_colors = 0
 
     max_v = max(
         max((cd.sample_point_count for cd in cloth_datas if cd.has_pre_deformers), default=0),
@@ -4065,10 +4036,13 @@ def _build_timeline_runtime(
         garment_ptrs=tuple(g.as_pointer() for g in garments),
         vert_counts=tuple(cd.base_local_pos.shape[0] for cd in cloth_datas),
         coll_ptrs=tuple(o.as_pointer() for o in cset.objects),
-        solver=solver,
+        world=world,
+        entity_ids=entity_ids,
+        collider_entity_id=coll_eid,
         garment_objs=garments,
         carriers=carriers,
         slices=slices,
+        pin_weights=pin_weights_list,
         rest_comb=comb_rest,
         pin_buf=comb_rest.copy(),
         base_locals=[cd.base_local_pos for cd in cloth_datas],
@@ -4086,46 +4060,27 @@ def _build_timeline_runtime(
     )
 
 
-def _sync_live_gn_scalars(rt: _GnTimelineRuntime, scene: bpy.types.Scene, bindings: List[GnClothBinding]) -> bool:
-    """Syncs live slider tweaks & optional adaptive frame budget; returns whether adaptive mode is active."""
-    fps = float(scene.render.fps) / max(1e-4, float(scene.render.fps_base))
+def _resolve_live_gn_step_budget(
+    rt: _GnTimelineRuntime,
+    scene: bpy.types.Scene,
+    bindings: List[GnClothBinding],
+) -> Tuple[int, int, int, bool, List[GnClothResolvedSettings]]:
+    """Resolves live substep/iteration budget with optional adaptive frame scaling."""
     rs_list = [resolve_gn_cloth_settings(b) for b in bindings]
-    # Preserve Field-derived base scalar compliances when per-vertex Field multipliers are present
-    for rs, init_rs in zip(rs_list, rt.initial_resolved):
-        if init_rs.stretch_comp_mult is not None:
-            rs.stretch_compliance = init_rs.stretch_compliance
-        if init_rs.bend_comp_mult is not None:
-            rs.bend_compliance = init_rs.bend_compliance
-        if init_rs.friction_mult is not None:
-            rs.friction = init_rs.friction
-        if init_rs.thickness_mult is not None:
-            rs.cloth_thickness = init_rs.cloth_thickness
-        if init_rs.mass_mult is not None:
-            rs.fabric_density = init_rs.fabric_density
-        if init_rs.shrink_mult is not None:
-            rs.shrink_factor = init_rs.shrink_factor
-
     scfg = getattr(scene, "gpuxpbd", None)
     adaptive_on = bool(getattr(scfg, "adaptive_realtime", False)) or any(r.realtime_adaptive for r in rs_list)
     base_sub = max(r.substeps for r in rs_list)
     base_it = max(r.constraint_iters for r in rs_list)
     base_sc = min(r.self_collision_interval for r in rs_list)
     eff_sub, eff_it, eff_sc = rt.adaptive_ctrl.resolve(base_sub, base_it, base_sc, adaptive_on)
-
-    gp = rs_list[0].to_c_params(fps)
-    gp.substeps = eff_sub
-    gp.constraint_iters = eff_it
-    gp.self_collision_interval = eff_sc
-    rt.solver.set_params(gp)
-    rt.solver.set_garment_configs([r.to_garment_config() for r in rs_list])
-    return adaptive_on
+    return eff_sub, eff_it, eff_sc, adaptive_on, rs_list
 
 
 @persistent
 def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
     """Drives real-time GPU simulation automatically when playing the timeline (`Spacebar`)."""
     global _TIMELINE_RUNTIME, _IN_TIMELINE_HANDLER
-    if _IN_TIMELINE_HANDLER or _HAIR_SAMPLE_DEPTH or has_active_sessions() or not _is_alive(scene):
+    if _IN_TIMELINE_HANDLER or _HAIR_SAMPLE_DEPTH or has_active_world_sessions() or not _is_alive(scene):
         return
     scfg = getattr(scene, "gpuxpbd", None)
     if scfg is None or scfg.bake_running or scfg.live_running:
@@ -4171,50 +4126,8 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
             )
         )
 
-        # At or before start frame: initialize or reset to rest pose
+        # At or before start frame: initialize or cleanly rebuild rest-pose GPU world
         if cur_frame <= f_start or not rt_valid:
-            if cur_frame <= f_start and rt_valid and rt is not None:
-                # Sample current frame rest/skinned positions & reset purely on GPU (zero alloc!)
-                depsgraph = bpy.context.evaluated_depsgraph_get()
-                with ExitStack() as st_stack:
-                    for b, pre, hair in zip(bindings, rt.has_pre_deformers, rt.hair_stages):
-                        if pre and hair is None:
-                            st_stack.enter_context(suspend_gn_post_cloth_for_sample(b))
-                    if any(rt.has_pre_deformers):
-                        depsgraph = bpy.context.evaluated_depsgraph_get()
-                    for gi, ((r0, r1), g, bl, pre) in enumerate(
-                        zip(rt.slices, rt.garment_objs, rt.base_locals, rt.has_pre_deformers)
-                    ):
-                        sample_cloth_skinned_world_positions_ex(
-                            g,
-                            depsgraph,
-                            bl,
-                            pre,
-                            out=rt.pin_buf[r0:r1],
-                            scratch_1d=rt.scratch_1d,
-                            ignore_gn_carrier=True,
-                            last_mw=None,
-                            guide_binding=rt.guide_bindings[gi],
-                            hair_stage=rt.hair_stages[gi],
-                        )
-                        if not pre:
-                            rt.last_cloth_mws[gi] = np.asarray(
-                                g.evaluated_get(depsgraph).matrix_world, dtype=np.float32
-                            ).copy()
-                if rt.coll_objs and isinstance(rt.cset, ColliderSet):
-                    rt.cset.last_matrices = [None] * len(rt.coll_objs)
-                    rt.coll_buf, _ = update_collider_world_verts_ex(
-                        rt.cset, depsgraph, rt.coll_buf, scratch_1d=rt.scratch_1d
-                    )
-                rt.solver.reset(rt.pin_buf, rt.coll_buf)
-                rt.adaptive_ctrl.reset()
-                for (r0, r1), car, b in zip(rt.slices, rt.carriers, bindings):
-                    rst_ratios = np.ones(r1 - r0, dtype=np.float32) if b.needs_residual_error() else None
-                    update_gn_carrier_frame(car, rt.pin_buf[r0:r1], rst_ratios)
-                    b.ensure_cache_active(True)
-                rt.last_frame = cur_frame
-                return
-
             close_gn_timeline_session()
             _TIMELINE_RUNTIME = _build_timeline_runtime(scene, pairs, cur_frame)
             return
@@ -4223,13 +4136,12 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
         if cur_frame == rt.last_frame:
             return
         if cur_frame < rt.last_frame:
-            # Backward scrub while > f_start: hold last simulated state until reset at f_start
             return
 
         steps_to_run = min(4, cur_frame - rt.last_frame)
-        adaptive_on = _sync_live_gn_scalars(rt, scene, bindings)
+        eff_sub, eff_it, eff_sc, adaptive_on, rs_list = _resolve_live_gn_step_budget(rt, scene, bindings)
 
-        any_pins_moved = False
+        moved_garments: List[bool] = [False] * len(rt.garment_objs)
         depsgraph = bpy.context.evaluated_depsgraph_get()
         if any(rt.has_pre_deformers):
             with ExitStack() as st_stack:
@@ -4252,8 +4164,7 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                         guide_binding=rt.guide_bindings[gi],
                         hair_stage=rt.hair_stages[gi],
                     )
-                    if moved:
-                        any_pins_moved = True
+                    moved_garments[gi] = bool(moved)
             depsgraph = bpy.context.evaluated_depsgraph_get()
         else:
             for gi, ((r0, r1), g, bl) in enumerate(zip(rt.slices, rt.garment_objs, rt.base_locals)):
@@ -4269,37 +4180,45 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
                     guide_binding=rt.guide_bindings[gi],
                     hair_stage=rt.hair_stages[gi],
                 )
-                if moved:
-                    any_pins_moved = True
+                moved_garments[gi] = bool(moved)
 
-        any_coll_moved = False
-        if rt.coll_objs and isinstance(rt.cset, ColliderSet):
+        for gi, (moved, (r0, r1), eid, pw) in enumerate(zip(moved_garments, rt.slices, rt.entity_ids, rt.pin_weights)):
+            if moved and float(pw.max(initial=0.0)) > 0.0:
+                targets = np.empty((r1 - r0, 4), dtype=np.float32)
+                targets[:, :3] = rt.pin_buf[r0:r1]
+                targets[:, 3] = pw
+                rt.world.update_pins(eid, targets)
+
+        if rt.coll_objs and isinstance(rt.cset, ColliderSet) and rt.collider_entity_id is not None:
             rt.coll_buf, any_coll_moved = update_collider_world_verts_ex(
                 rt.cset, depsgraph, rt.coll_buf, scratch_1d=rt.scratch_1d
             )
+            if any_coll_moved and rt.coll_buf is not None:
+                rt.world.update_collider_mesh(rt.collider_entity_id, rt.coll_buf)
 
         fps_cur = float(scene.render.fps) / max(1e-4, float(scene.render.fps_base))
-        rt.solver.set_force_effectors(
-            extract_force_effectors_for_garments(scene, rt.garment_objs, bindings, depsgraph, cur_frame, fps_cur)
+        rt.world.set_force_fields(
+            extract_world_force_fields(scene, rt.garment_objs, bindings, depsgraph, cur_frame, fps_cur, rs_list)
         )
 
-        pin_arg = rt.pin_buf if any_pins_moved else None
-        coll_arg = rt.coll_buf if any_coll_moved else None
-        sim_out = rt.pin_buf
-        for s_idx in range(steps_to_run):
-            # Only the first catch-up step carries new frame kinematics; subsequent catch-up steps settle at target
-            sim_out = rt.solver.step_frame(pin_arg if s_idx == 0 else None, coll_arg if s_idx == 0 else None)
+        dt_cur = 1.0 / max(1.0, fps_cur)
+        t_step0 = time.perf_counter()
+        for _ in range(steps_to_run):
+            rt.world.step(
+                dt=dt_cur,
+                substeps=eff_sub,
+                solver_iterations=eff_it,
+                self_collision_interval=eff_sc,
+            )
+        step_ms = (time.perf_counter() - t_step0) * 1000.0
 
         want_err = [b.needs_residual_error() for b in bindings]
-        gpu_vert_ratios = rt.solver.get_vertex_stretch_ratios() if any(want_err) else None
-
-        step_ms = rt.solver.get_stats().last_step_ms
-        for (r0, r1), g, car, b, w_err in zip(rt.slices, rt.garment_objs, rt.carriers, bindings, want_err):
-            g_world = sim_out[r0:r1]
-            v_ratios = gpu_vert_ratios[r0:r1] if (w_err and gpu_vert_ratios is not None) else None
+        for eid, g, car, b, w_err in zip(rt.entity_ids, rt.garment_objs, rt.carriers, bindings, want_err):
+            g_world = rt.world.read_render_positions(eid)
+            v_ratios = rt.world.read_residual_error(eid) if w_err else None
             update_gn_carrier_frame(car, g_world, v_ratios)
             b.ensure_cache_active(True)
-            g.gpuxpbd.stat_last_ms = step_ms
+            g.gpuxpbd.stat_last_ms = float(step_ms)
 
         total_frame_ms = (time.perf_counter() - t_frame_start) * 1000.0
         target_fps = int(getattr(scfg, "realtime_target_fps", 30))
@@ -4310,7 +4229,8 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
         close_gn_timeline_session()
         for _, binding in pairs:
             binding.ensure_cache_active(False)
-    except Exception:
+    except Exception as exc:
+        print(f"GPU XPBD GN timeline error: {exc}")
         close_gn_timeline_session()
     finally:
         _IN_TIMELINE_HANDLER = False
@@ -4426,7 +4346,7 @@ class GPUXPBD_OT_add_gn_modifier(bpy.types.Operator):
             if ob.type != "CURVES":
                 self.report({"ERROR"}, tr_rpt("GPU Hair Dynamics requires a Curves object"))
                 return {"CANCELLED"}
-            if has_active_sessions() or find_gn_cloth_binding(ob) is not None:
+            if has_active_world_sessions() or find_gn_cloth_binding(ob) is not None:
                 self.report({"ERROR"}, "Stop simulation and remove existing GPU Hair Dynamics before adding another boundary.")
                 return {"CANCELLED"}
             try:
@@ -4513,7 +4433,7 @@ class GPUXPBD_OT_place_hair_stage(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj is not None and obj.type == "CURVES" and find_hair_stage(obj) is not None and not has_active_sessions()
+        return obj is not None and obj.type == "CURVES" and find_hair_stage(obj) is not None and not has_active_world_sessions()
 
     def execute(self, context):
         obj = context.active_object
@@ -4663,7 +4583,7 @@ class GPUXPBD_OT_convert_native_hair_gn(bpy.types.Operator):
         src_mod = find_native_blender_hair_gn_modifier(ob)
         if src_mod is None or src_mod.node_group is None:
             return {"CANCELLED"}
-        if has_active_sessions():
+        if has_active_world_sessions():
             self.report({"ERROR"}, "Stop simulation before converting Hair Dynamics.")
             return {"CANCELLED"}
         try:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 RNA PropertyGroups for GPU XPBD Cloth, Hair & Garment Solver (v0.2.6).
+Blender 5.3 RNA PropertyGroups for Unified GPU XPBD World Solver (v1.0.0).
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from bpy.props import (
     StringProperty,
 )
 
-from .core.binding import GpuXpbdGarmentConfig, GpuXpbdParams
 from .core.hair_guides import DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES
 from .core.mac_adapter import backend_enum_items
 from .i18n import ADDON_DOMAIN, LANGUAGE_ENUM_ITEMS, make_translated_enum_callback
@@ -751,86 +750,6 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
     stat_stability_summary: StringProperty(name="Stability Summary", default="")
     stat_collider_warning: BoolProperty(name="Collider Irregularity Warning", default=False)
     stat_collider_summary: StringProperty(name="Collider Topology Summary", default="")
-
-    def to_c_params(self, fps: float) -> GpuXpbdParams:
-        p = GpuXpbdParams()
-        p.substeps = self.substeps
-        p.constraint_iters = self.constraint_iters
-        p.frame_dt = 1.0 / max(1.0, float(fps))
-        p.stretch_compliance = self.stretch_compliance
-        p.bend_compliance = self.bend_compliance
-        p.sew_compliance = self.sew_compliance
-        p.pin_compliance = self.pin_compliance
-        p.shrink_factor = self.shrink_factor
-        p.sew_rest_scale = self.sew_rest_scale
-        p.sor_omega = self.sor_omega
-        p.hard_pin_mode = 1 if self.hard_pin_mode else 0
-        p.enable_tether = 1 if self.enable_tether else 0
-        p.tether_max_scale = self.tether_max_scale
-        p.tether_stiffness = self.tether_stiffness
-        p.gravity[:] = (self.gravity[0], self.gravity[1], self.gravity[2])
-        p.damping = self.damping
-        p.max_speed = self.max_speed
-        p.sleep_threshold = self.sleep_threshold
-        p.enable_wind = 1 if self.enable_wind else 0
-        p.wind_vel[:] = (self.wind_velocity[0], self.wind_velocity[1], self.wind_velocity[2])
-        p.air_drag = self.air_drag
-        p.air_lift = self.air_lift
-        p.enable_self_collision = 1 if self.enable_self_collision else 0
-        p.self_collision_interval = self.self_collision_interval
-        p.cloth_thickness = self.cloth_thickness
-        p.self_friction = self.self_friction
-        p.enable_body_collision = 1 if self.enable_body_collision else 0
-        p.collision_margin = self.collision_margin
-        p.body_friction = self.body_friction
-        p.enable_ground = 1 if self.enable_ground else 0
-        p.ground_z = self.ground_z
-        p.ground_friction = self.ground_friction
-        p.constraint_damping = self.constraint_damping
-        p.enable_pressure = 1 if self.enable_pressure else 0
-        p.pressure = self.pressure
-        p.volume_scale = self.volume_scale
-        p.volume_compliance = self.volume_compliance
-        return p
-
-    def to_garment_config(self, sew_scale_override: float | None = None) -> GpuXpbdGarmentConfig:
-        gc = GpuXpbdGarmentConfig()
-        gc.stretch_compliance = self.stretch_compliance
-        gc.bend_compliance = self.bend_compliance
-        gc.sew_compliance = self.sew_compliance
-        gc.pin_compliance = self.pin_compliance
-        gc.shrink_factor = self.shrink_factor
-        gc.sew_rest_scale = self.sew_rest_scale if sew_scale_override is None else float(sew_scale_override)
-        gc.sor_omega = self.sor_omega
-        gc.hard_pin_mode = 1 if self.hard_pin_mode else 0
-        gc.enable_tether = 1 if self.enable_tether else 0
-        gc.tether_max_scale = self.tether_max_scale
-        gc.tether_stiffness = self.tether_stiffness
-        gc.avg_edge_length = 0.015
-        gc.gravity[:] = (self.gravity[0], self.gravity[1], self.gravity[2])
-        gc.damping = self.damping
-        gc.max_speed = self.max_speed
-        gc.sleep_threshold = self.sleep_threshold
-        gc.enable_wind = 1 if self.enable_wind else 0
-        gc.wind_vel[:] = (self.wind_velocity[0], self.wind_velocity[1], self.wind_velocity[2])
-        gc.air_drag = self.air_drag
-        gc.air_lift = self.air_lift
-        gc.enable_self_collision = 1 if self.enable_self_collision else 0
-        gc.collide_other_garments = 1 if self.collide_other_garments else 0
-        gc.cloth_thickness = self.cloth_thickness
-        gc.self_friction = self.self_friction
-        gc.enable_body_collision = 1 if self.enable_body_collision else 0
-        gc.collision_margin = self.collision_margin
-        gc.body_friction = self.body_friction
-        gc.enable_ground = 1 if self.enable_ground else 0
-        gc.ground_z = self.ground_z
-        gc.ground_friction = self.ground_friction
-        gc.constraint_damping = self.constraint_damping
-        gc.enable_pressure = 1 if self.enable_pressure else 0
-        gc.pressure = self.pressure
-        gc.volume_scale = self.volume_scale
-        gc.volume_compliance = self.volume_compliance
-        return gc
 
 
 def _on_backend_changed(self, _context) -> None:

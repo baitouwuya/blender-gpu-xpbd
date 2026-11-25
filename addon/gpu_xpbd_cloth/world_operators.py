@@ -316,10 +316,120 @@ class GPUXPBD_OT_bake_unified_world(bpy.types.Operator):
         self._close()
 
 
+class GPUXPBD_OT_quick_setup_world_entity(bpy.types.Operator):
+    bl_idname = "gpuxpbd.quick_setup_world_entity"
+    bl_label = "Quick Setup World Entity"
+    bl_description = "Quickly create and configure a Unified XPBD World entity or coupled multi-physics demo"
+    bl_options = {"REGISTER", "UNDO"}
+
+    setup_kind: bpy.props.EnumProperty(
+        name="Setup Kind",
+        items=[
+            ("FLUID_DOMAIN", "Fluid Domain", "Create a cube Empty domain for fluid simulation"),
+            ("FLUID_INFLOW", "Fluid Inflow", "Create a nozzle cube emitting continuous fluid"),
+            ("FLUID_OUTFLOW", "Fluid Outflow", "Create a drain region removing fluid particles"),
+            ("RIGID_DYNAMIC", "6-DOF Rigid Body", "Create a dynamic 6-DOF rigid sphere/cube"),
+            ("COUPLED_DEMO", "Coupled Demo", "Create a waterfall + hanging cloth + rigid body coupled scene"),
+        ],
+        default="FLUID_DOMAIN",
+    )
+
+    def execute(self, context):
+        import bmesh
+
+        scene = context.scene
+        col = context.collection or scene.collection
+        kind = self.setup_kind
+
+        def _make_cube(name: str, loc, scale, subdiv: int = 0) -> bpy.types.Object:
+            me = bpy.data.meshes.new(name)
+            bm = bmesh.new()
+            bmesh.ops.create_cube(bm, size=1.0)
+            bm.to_mesh(me)
+            bm.free()
+            ob = bpy.data.objects.new(name, me)
+            ob.location = loc
+            ob.scale = scale
+            col.objects.link(ob)
+            return ob
+
+        if kind == "FLUID_DOMAIN":
+            ob = bpy.data.objects.new("XPBD World Domain", None)
+            ob.empty_display_type = "CUBE"
+            ob.empty_display_size = 1.0
+            ob.location = (0.0, 0.0, 1.0)
+            ob.scale = (1.5, 1.5, 1.2)
+            col.objects.link(ob)
+            scene.xpbd_world.fluid_domain = ob
+        elif kind == "FLUID_INFLOW":
+            ob = _make_cube("XPBD Fluid Inflow", (0.0, 0.0, 1.6), (0.35, 0.35, 0.15))
+            ob.gpuxpbd.role = "FLUID_INFLOW"
+            ob["gpuxpbd_inflow_velocity"] = (0.0, 0.0, -2.5)
+        elif kind == "FLUID_OUTFLOW":
+            ob = bpy.data.objects.new("XPBD Fluid Outflow", None)
+            ob.empty_display_type = "CUBE"
+            ob.empty_display_size = 0.5
+            ob.location = (0.0, 0.0, 0.1)
+            ob.scale = (1.0, 1.0, 0.2)
+            col.objects.link(ob)
+            ob.gpuxpbd.role = "FLUID_OUTFLOW"
+        elif kind == "RIGID_DYNAMIC":
+            ob = _make_cube("XPBD Rigid Body", (0.0, 0.0, 0.9), (0.3, 0.3, 0.3))
+            ob.gpuxpbd.role = "RIGID_DYNAMIC"
+            ob.gpuxpbd.rigid_density_ratio = 0.55
+        elif kind == "COUPLED_DEMO":
+            dom = bpy.data.objects.new("XPBD Demo Domain", None)
+            dom.empty_display_type = "CUBE"
+            dom.empty_display_size = 1.0
+            dom.location = (0.0, 0.0, 1.0)
+            dom.scale = (1.4, 1.4, 1.2)
+            col.objects.link(dom)
+            scene.xpbd_world.fluid_domain = dom
+
+            src = _make_cube("XPBD Demo Fluid", (0.0, 0.0, 1.55), (0.55, 0.55, 0.35))
+            src.gpuxpbd.role = "FLUID_SOURCE"
+
+            me_c = bpy.data.meshes.new("XPBD Demo Cloth")
+            bm_c = bmesh.new()
+            bmesh.ops.create_grid(bm_c, x_segments=14, y_segments=14, size=0.55)
+            bm_c.to_mesh(me_c)
+            bm_c.free()
+            cloth = bpy.data.objects.new("XPBD Demo Cloth", me_c)
+            cloth.location = (0.0, 0.0, 0.95)
+            col.objects.link(cloth)
+            vg = cloth.vertex_groups.new(name="Pin")
+            vg.add([0, 14], 1.0, "REPLACE")
+            cloth.gpuxpbd.role = "CLOTH"
+            cloth.gpuxpbd.pin_group = "Pin"
+
+            rb = _make_cube("XPBD Demo Rigid", (0.25, 0.0, 0.45), (0.24, 0.24, 0.24))
+            rb.gpuxpbd.role = "RIGID_DYNAMIC"
+            rb.gpuxpbd.rigid_density_ratio = 0.55
+
+        self.report({"INFO"}, tr_rpt("Created Unified XPBD World setup: {kind}").format(kind=kind))
+        return {"FINISHED"}
+
+
 WORLD_OPERATOR_CLASSES = (
     GPUXPBD_OT_create_world_domain,
+    GPUXPBD_OT_quick_setup_world_entity,
     GPUXPBD_OT_toggle_unified_live,
     GPUXPBD_OT_reset_unified_world,
     GPUXPBD_OT_free_unified_bake,
     GPUXPBD_OT_bake_unified_world,
 )
+
+
+def register_world_handlers() -> None:
+    if on_world_frame_change_post not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(on_world_frame_change_post)
+    if on_world_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(on_world_load_pre)
+
+
+def unregister_world_handlers() -> None:
+    cancel_active_world_bake()
+    if on_world_frame_change_post in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(on_world_frame_change_post)
+    if on_world_load_pre in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(on_world_load_pre)

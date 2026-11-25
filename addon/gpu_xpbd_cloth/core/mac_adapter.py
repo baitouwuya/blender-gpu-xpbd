@@ -11,14 +11,6 @@ from pathlib import Path
 from typing import List, Tuple
 
 
-def native_library_filename() -> str:
-    if sys.platform == "win32":
-        return "gpu_xpbd.dll"
-    if sys.platform == "darwin":
-        return "libgpu_xpbd.dylib"
-    return "libgpu_xpbd.so"
-
-
 def world_library_filename() -> str:
     if sys.platform == "win32":
         return "gpu_xpbd_world.dll"

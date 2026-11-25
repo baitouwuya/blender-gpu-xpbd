@@ -1,533 +1,371 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Blender 5.3 Operators for High-Speed GPU Timeline Baking (Synchronous & Cancellable Modal),
-Real-Time Multi-Garment & Armature Live Draping, Shape-Key Capture, and RTX CUDA Benchmarking.
+Blender 5.3 Operators for Unified GPU XPBD v1.0:
+  - Offline .pc2 Point Cache Bake (Cloth/Hair/Multi-Physics via XPBDWorldSession)
+  - Interactive Live Drape + Ctrl+LMB 3D Viewport Grab (via XPBDWorldSession + ClothGrabSession)
+  - Shape Key Snapshot & Cache Management
+  - Unified v1.0 GPU 10k-Vertex Benchmark (libgpu_xpbd_world)
+  - Bilingual UI Language Switching (EN / Simplified Chinese)
 """
 
 from __future__ import annotations
 
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Optional
 
 import bpy
 from bpy.props import StringProperty
+from bpy_extras import view3d_utils
+from mathutils import Vector
 import numpy as np
 
-from .core.binding import GpuClothSolver, GpuXpbdParams, query_gpu_device
-from .core.diagnostics import analyze_collider_topology
 from .core.extractor import is_rna_alive, world_to_local_points
 from .core.pc2_io import (
     CACHE_MODIFIER_NAME,
     LIVE_SHAPEKEY_NAME,
-    POST_CLOTH_MODIFIER_TYPES,
     remove_mesh_cache_modifier,
 )
-from .core.realtime import ClothGrabSession
-from .core.session import BakeFinalizeSummary, SimulationSession
+from .core.realtime import AdaptiveStepController, ClothGrabSession
+from .core.world_binding import (
+    BACKEND_ENUM_TO_NAME,
+    XPBD_CLOTH_FLAG_ENABLE_GROUND,
+    XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION,
+    XPBD_CLOTH_FLAG_ENABLE_TETHER,
+    XPBD_CLOTH_FLAG_HARD_PINS,
+    XpbdWorldClient,
+)
+from .core.world_session import XPBDWorldSession, has_active_world_sessions
 from .i18n import effective_locale, set_ui_language, tr_iface, tr_rpt
 
 
-def _ray_from_view3d_mouse(context, event) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Computes a world-space 3D picking ray `(origin, unit_dir)` when cursor is inside a VIEW_3D window."""
-    screen = getattr(context, "screen", None)
-    if screen is None:
+def _ray_from_mouse(context, event):
+    region = context.region
+    rv3d = context.region_data
+    if region is None or rv3d is None:
+        return None, None
+    coord = (event.mouse_region_x, event.mouse_region_y)
+    origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
+    direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord).normalized()
+    return (
+        np.array([origin.x, origin.y, origin.z], dtype=np.float32),
+        np.array([direction.x, direction.y, direction.z], dtype=np.float32),
+    )
+
+
+def _ray_plane_hit(ray_origin: np.ndarray, ray_dir: np.ndarray, plane_point: np.ndarray, plane_normal: np.ndarray):
+    denom = float(np.dot(ray_dir, plane_normal))
+    if abs(denom) < 1e-6:
         return None
-    mx, my = int(event.mouse_x), int(event.mouse_y)
-    for area in screen.areas:
-        if area.type != "VIEW_3D":
-            continue
-        if not (area.x <= mx < area.x + area.width and area.y <= my < area.y + area.height):
-            continue
-        rv3d = getattr(area.spaces.active, "region_3d", None)
-        if rv3d is None:
-            continue
-        for region in area.regions:
-            if region.type == "WINDOW" and (
-                region.x <= mx < region.x + region.width and region.y <= my < region.y + region.height
-            ):
-                from bpy_extras import view3d_utils
-
-                coord = (mx - region.x, my - region.y)
-                orig = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
-                vec = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
-                orig_np = np.asarray(orig, dtype=np.float32)
-                dir_np = np.asarray(vec, dtype=np.float32)
-                nrm = float(np.linalg.norm(dir_np))
-                if nrm > 1e-8:
-                    return orig_np, dir_np / nrm
-    return None
+    t = float(np.dot(plane_point - ray_origin, plane_normal)) / denom
+    if t <= 0.0:
+        return None
+    return (ray_origin + ray_dir * t).astype(np.float32)
 
 
-def _ensure_live_shapekey(obj: bpy.types.Object) -> bpy.types.ShapeKey:
-    me: bpy.types.Mesh = obj.data
-    if me.shape_keys is None or not me.shape_keys.key_blocks:
+def _view_forward(context) -> np.ndarray:
+    rv3d = context.region_data
+    if rv3d is None:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    v = rv3d.view_rotation @ Vector((0.0, 0.0, -1.0))
+    return np.array([v.x, v.y, v.z], dtype=np.float32)
+
+
+def _sync_live_shapekey(obj: bpy.types.Object, local_pos: np.ndarray) -> None:
+    if obj.type != "MESH" or not is_rna_alive(obj):
+        return
+    me = obj.data
+    if len(me.vertices) != local_pos.shape[0]:
+        return
+    if me.shape_keys is None:
         obj.shape_key_add(name="Basis", from_mix=False)
     sk = me.shape_keys.key_blocks.get(LIVE_SHAPEKEY_NAME)
     if sk is None:
         sk = obj.shape_key_add(name=LIVE_SHAPEKEY_NAME, from_mix=False)
-    sk.mute = False
-    sk.slider_min = 0.0
-    sk.slider_max = 1.0
+    sk.data.foreach_set("co", local_pos.ravel())
     sk.value = 1.0
-    return sk
-
-
-def _emit_bake_report(
-    op: bpy.types.Operator,
-    summary: BakeFinalizeSummary,
-    elapsed_s: float,
-    extra_warnings: List[str],
-    cancelled: bool = False,
-) -> None:
-    co_tag = (
-        tr_rpt(" ({n} garments)").format(n=summary.num_garments)
-        if summary.num_garments > 1
-        else ""
-    )
-    fps_val = 1000.0 / max(0.01, summary.avg_step_ms)
-    if cancelled:
-        perf_msg = tr_rpt(
-            "Cancelled bake at {frames}f{co_tag} in {elapsed:.2f}s ({ms:.2f} ms/f, {fps:.0f} FPS)"
-        ).format(
-            frames=summary.total_frames,
-            co_tag=co_tag,
-            elapsed=elapsed_s,
-            ms=summary.avg_step_ms,
-            fps=fps_val,
-        )
-    else:
-        perf_msg = tr_rpt(
-            "Baked {frames}f{co_tag} in {elapsed:.2f}s ({ms:.2f} ms/f, {fps:.0f} FPS)"
-        ).format(
-            frames=summary.total_frames,
-            co_tag=co_tag,
-            elapsed=elapsed_s,
-            ms=summary.avg_step_ms,
-            fps=fps_val,
-        )
-    warn_parts: List[str] = []
-    if summary.warning_summary:
-        warn_parts.append(summary.warning_summary)
-    if summary.num_garments > 1:
-        for w in extra_warnings:
-            if w not in summary.warning_summary:
-                warn_parts.append(w)
-    warn_tail = f" | {' ; '.join(warn_parts)}" if warn_parts else ""
-
-    if not summary.primary_stability.passed:
-        op.report({"WARNING"}, f"{perf_msg} | {summary.primary_stability.summary}{warn_tail}")
-    elif summary.has_any_warning or extra_warnings or cancelled:
-        op.report({"WARNING"}, f"{perf_msg} | {summary.primary_stability.summary}{warn_tail}")
-    else:
-        op.report({"INFO"}, f"{perf_msg} | {summary.primary_stability.summary} -> {summary.primary_pc2_path.name}")
+    me.update()
+    obj.update_tag()
 
 
 class GPUXPBD_OT_bake_cache(bpy.types.Operator):
     bl_idname = "gpuxpbd.bake_cache"
-    bl_label = "Bake GPU Cloth Cache"
-    bl_description = "Simulate garment(s) on GPU via XPBD (CUDA / Metal / Vulkan) and bind non-destructive .pc2 Mesh Cache (ESC to cancel)"
-    bl_options = {"REGISTER"}
+    bl_label = "Bake GPU Cache (.pc2)"
+    bl_description = "Simulate cloth/hair/world entities on GPU (libgpu_xpbd_world) and stream baked frames to .pc2 Mesh Cache"
 
-    _timer: Optional[bpy.types.Timer] = None
-    _session: Optional[SimulationSession] = None
-    _f_curr: int = 1
-    _f_end: int = 1
-    _orig_frame: int = 1
+    _timer = None
+    _session: Optional[XPBDWorldSession] = None
+    _saved_frame: int = 1
     _t0: float = 0.0
-    _missing_warnings: Sequence[str] = ()
 
     @classmethod
     def poll(cls, context) -> bool:
-        from .geonodes import has_active_gn_cloth
+        scene = context.scene
+        if scene is None:
+            return False
+        scfg = getattr(scene, "gpuxpbd", None)
+        wcfg = getattr(scene, "xpbd_world", None)
+        if scfg is not None and (scfg.bake_running or scfg.live_running):
+            return False
+        if wcfg is not None and wcfg.bake_running:
+            return False
+        return not has_active_world_sessions()
 
-        ob = context.active_object
-        scfg = context.scene.gpuxpbd
-        return (
-            ob is not None
-            and ob.type in ("MESH", "CURVES")
-            and getattr(ob, "gpuxpbd", None) is not None
-            and (ob.gpuxpbd.role in ("CLOTH", "HAIR") or has_active_gn_cloth(ob))
-            and not scfg.live_running
-            and not scfg.bake_running
-        )
+    def _finish(self, context, cancelled: bool = False) -> None:
+        wm = context.window_manager
+        if self._timer is not None:
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+        if getattr(context, "area", None) is not None:
+            context.area.header_text_set(None)
+
+        scene = context.scene
+        scene.gpuxpbd.bake_running = False
+        scene.gpuxpbd.bake_progress_text = ""
+        scene.xpbd_world.bake_running = False
+        scene.xpbd_world.bake_progress_text = ""
+
+        if self._session is not None:
+            sess = self._session
+            self._session = None
+            try:
+                if not cancelled and sess.done >= sess.frames:
+                    sess.publish_bake()
+                    elapsed = max(1e-4, time.perf_counter() - self._t0)
+                    avg_fps = sess.done / elapsed
+                    report_parts = [
+                        tr_rpt("Baked {frames} frames in {sec:.2f}s ({fps:.1f} FPS)").format(
+                            frames=sess.done, sec=elapsed, fps=avg_fps
+                        )
+                    ]
+                    for rec in sess.cloths:
+                        if rec.stability_report is not None:
+                            report_parts.append(rec.stability_report.summary)
+                    self.report({"INFO"}, " | ".join(report_parts))
+                elif cancelled:
+                    self.report({"WARNING"}, tr_rpt("GPU XPBD bake cancelled by user"))
+            finally:
+                sess.close()
+        scene.frame_set(self._saved_frame)
+        if getattr(context, "area", None) is not None:
+            context.area.tag_redraw()
 
     def execute(self, context):
-        """Synchronous execution path (used by headless CLI, Python scripts, and batch pipelines)."""
+        from .geonodes import close_gn_timeline_session
+
+        close_gn_timeline_session()
         scene = context.scene
-        obj = context.active_object
-
-        if context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-
-        f_start = int(scene.frame_start)
-        f_end = int(scene.frame_end)
+        self._saved_frame = int(scene.frame_current)
+        wcfg = scene.xpbd_world
+        f_start = int(wcfg.bake_frame_start if wcfg.use_custom_frame_range else scene.frame_start)
+        f_end = int(wcfg.bake_frame_end if wcfg.use_custom_frame_range else scene.frame_end)
         if f_end < f_start:
-            self.report({"ERROR"}, tr_rpt("Scene frame_end must be >= frame_start"))
+            self.report({"ERROR"}, tr_rpt("End frame must be >= Start frame"))
             return {"CANCELLED"}
 
-        orig_frame = scene.frame_current
-        total_frames = f_end - f_start + 1
-        wm = context.window_manager
-        wm.progress_begin(0, total_frames)
+        scene.frame_set(f_start)
         t0 = time.perf_counter()
-
-        scene.gpuxpbd.bake_running = True
         try:
-            try:
-                with SimulationSession(context, obj, for_bake=True, f_start=f_start) as session:
-                    session.open(context)
-                    missing_warns = session.collect_all_missing_group_warnings()
-                    for idx, frame in enumerate(range(f_start, f_end + 1)):
-                        session.step_bake_frame(context, frame)
-                        wm.progress_update(idx + 1)
-                    summary = session.finalize_bake(total_frames)
-            finally:
-                scene.frame_set(orig_frame)
+            sess = XPBDWorldSession(context, mode="BAKE", frame_start=f_start, frame_end=f_end)
         except Exception as exc:
-            self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
+            scene.frame_set(self._saved_frame)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        try:
+            for f in range(f_start + 1, f_end + 1):
+                scene.frame_set(f)
+                depsgraph = context.evaluated_depsgraph_get()
+                sess.step_frame(depsgraph, frame=f)
+            sess.publish_bake()
+            elapsed = max(1e-4, time.perf_counter() - t0)
+            self.report(
+                {"INFO"},
+                tr_rpt("Baked {frames} frames in {sec:.2f}s ({fps:.1f} FPS)").format(
+                    frames=sess.done, sec=elapsed, fps=sess.done / elapsed
+                ),
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         finally:
-            scene.gpuxpbd.bake_running = False
-            wm.progress_end()
-
-        _emit_bake_report(self, summary, time.perf_counter() - t0, missing_warns, cancelled=False)
+            sess.close()
+            scene.frame_set(self._saved_frame)
         return {"FINISHED"}
 
     def invoke(self, context, _event):
-        """Interactive non-blocking modal execution path when clicked in 3D Viewport UI (ESC cancellable)."""
-        if bpy.app.background or context.window is None:
+        if bpy.app.background:
             return self.execute(context)
 
+        from .geonodes import close_gn_timeline_session
+
+        close_gn_timeline_session()
         scene = context.scene
-        obj = context.active_object
-        if context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-
-        f_start = int(scene.frame_start)
-        f_end = int(scene.frame_end)
+        self._saved_frame = int(scene.frame_current)
+        wcfg = scene.xpbd_world
+        f_start = int(wcfg.bake_frame_start if wcfg.use_custom_frame_range else scene.frame_start)
+        f_end = int(wcfg.bake_frame_end if wcfg.use_custom_frame_range else scene.frame_end)
         if f_end < f_start:
-            self.report({"ERROR"}, tr_rpt("Scene frame_end must be >= frame_start"))
+            self.report({"ERROR"}, tr_rpt("End frame must be >= Start frame"))
             return {"CANCELLED"}
 
-        self._orig_frame = scene.frame_current
-        self._f_curr = f_start
-        self._f_end = f_end
-        self._t0 = time.perf_counter()
-
+        scene.frame_set(f_start)
         try:
-            self._session = SimulationSession(context, obj, for_bake=True, f_start=f_start)
-            self._session.open(context)
-            self._missing_warnings = self._session.collect_all_missing_group_warnings()
+            self._session = XPBDWorldSession(context, mode="BAKE", frame_start=f_start, frame_end=f_end)
         except Exception as exc:
-            if self._session is not None:
-                self._session.close()
-                self._session = None
-            scene.frame_set(self._orig_frame)
-            self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
+            scene.frame_set(self._saved_frame)
+            self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        total_frames = f_end - f_start + 1
+        self._t0 = time.perf_counter()
         scene.gpuxpbd.bake_running = True
-        scene.gpuxpbd.bake_progress_text = tr_iface("Baking {done}/{total} (ESC to cancel)").format(
-            done=0,
-            total=total_frames,
-        )
-
+        scene.xpbd_world.bake_running = True
         wm = context.window_manager
-        wm.progress_begin(0, total_frames)
-        self._timer = wm.event_timer_add(0.01, window=context.window)
+        self._timer = wm.event_timer_add(0.005, window=context.window)
         wm.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
-        scene = getattr(context, "scene", None)
-        if not is_rna_alive(scene) or self._session is None or not self._session.are_objects_valid(scene):
-            self._abort_modal(context)
+        if event.type == "ESC":
+            self._finish(context, cancelled=True)
+            return {"CANCELLED"}
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        if self._session is None or not self._session.is_open:
+            self._finish(context, cancelled=True)
             return {"CANCELLED"}
 
-        if event.type == "ESC" or not scene.gpuxpbd.bake_running:
-            baked = max(0, self._f_curr - int(scene.frame_start))
-            self._finish_modal(context, baked_frames=baked, cancelled=True)
-            return {"FINISHED"}
+        sess = self._session
+        scene = context.scene
+        try:
+            if sess.done < sess.frames:
+                cur_f = sess.first + sess.done
+                scene.frame_set(cur_f)
+                depsgraph = context.evaluated_depsgraph_get()
+                sess.step_frame(depsgraph, frame=cur_f)
+                msg = tr_iface("GPU XPBD Bake: Frame {cur}/{end} ({ms:.1f} ms)").format(
+                    cur=cur_f, end=sess.last, ms=sess._last_step_ms
+                )
+                scene.gpuxpbd.bake_progress_text = msg
+                scene.xpbd_world.bake_progress_text = msg
+                if getattr(context, "area", None) is not None:
+                    context.area.header_text_set(msg)
+                    context.area.tag_redraw()
+                return {"RUNNING_MODAL"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            self._finish(context, cancelled=True)
+            return {"CANCELLED"}
 
-        if event.type == "TIMER":
-            f_start = int(scene.frame_start)
-            total_frames = self._f_end - f_start + 1
-            slice_deadline = time.perf_counter() + 0.035
-
-            try:
-                while self._f_curr <= self._f_end:
-                    if not self._session.are_objects_valid(scene):
-                        raise RuntimeError(
-                            tr_rpt("Participating scene object was removed or invalidated during bake")
-                        )
-                    self._session.step_bake_frame(context, self._f_curr)
-                    self._f_curr += 1
-                    if time.perf_counter() >= slice_deadline:
-                        break
-            except Exception as exc:
-                self._abort_modal(context)
-                self.report({"ERROR"}, tr_rpt("GPU XPBD Bake failed: {err}").format(err=exc))
-                return {"CANCELLED"}
-
-            done = self._f_curr - f_start
-            context.window_manager.progress_update(done)
-            scene.gpuxpbd.bake_progress_text = tr_iface("Baking {done}/{total} (ESC to cancel)").format(
-                done=done,
-                total=total_frames,
-            )
-            if getattr(context, "screen", None) is not None:
-                for area in context.screen.areas:
-                    if area.type == "VIEW_3D":
-                        area.tag_redraw()
-
-            if self._f_curr > self._f_end:
-                self._finish_modal(context, baked_frames=total_frames, cancelled=False)
-                return {"FINISHED"}
-
-        return {"PASS_THROUGH"}
-
-    def _finish_modal(self, context, baked_frames: int, cancelled: bool) -> None:
-        wm = getattr(context, "window_manager", None)
-        if wm is not None and is_rna_alive(wm):
-            if self._timer is not None:
-                try:
-                    wm.event_timer_remove(self._timer)
-                except Exception:
-                    pass
-                self._timer = None
-            try:
-                wm.progress_end()
-            except Exception:
-                pass
-
-        scene = getattr(context, "scene", None)
-        scene_ok = is_rna_alive(scene)
-        if scene_ok:
-            scene.gpuxpbd.bake_running = False
-            scene.gpuxpbd.bake_progress_text = ""
-
-        if self._session is not None:
-            try:
-                if baked_frames > 0 and scene_ok and self._session.are_objects_valid(scene):
-                    summary = self._session.finalize_bake(baked_frames)
-                    scene.frame_set(self._orig_frame)
-                    _emit_bake_report(
-                        self,
-                        summary,
-                        time.perf_counter() - self._t0,
-                        list(self._missing_warnings),
-                        cancelled=cancelled,
-                    )
-                else:
-                    self._session.close()
-                    if scene_ok:
-                        scene.frame_set(self._orig_frame)
-                    self.report({"INFO"}, tr_rpt("GPU XPBD Bake cancelled before frame 1"))
-            finally:
-                self._session.close()
-                self._session = None
-
-    def _abort_modal(self, context) -> None:
-        wm = getattr(context, "window_manager", None)
-        if wm is not None and is_rna_alive(wm):
-            if self._timer is not None:
-                try:
-                    wm.event_timer_remove(self._timer)
-                except Exception:
-                    pass
-                self._timer = None
-            try:
-                wm.progress_end()
-            except Exception:
-                pass
-
-        if self._session is not None:
-            self._session.close()
-            self._session = None
-
-        scene = getattr(context, "scene", None)
-        if is_rna_alive(scene):
-            scene.gpuxpbd.bake_running = False
-            scene.gpuxpbd.bake_progress_text = ""
-            try:
-                scene.frame_set(self._orig_frame)
-            except Exception:
-                pass
-
-
-class GPUXPBD_OT_cancel_bake(bpy.types.Operator):
-    bl_idname = "gpuxpbd.cancel_bake"
-    bl_label = "Cancel GPU Bake"
-    bl_description = "Stop active GPU cloth cache bake and keep frames baked so far"
-
-    def execute(self, context):
-        context.scene.gpuxpbd.bake_running = False
+        self._finish(context, cancelled=False)
         return {"FINISHED"}
 
 
 class GPUXPBD_OT_free_bake(bpy.types.Operator):
     bl_idname = "gpuxpbd.free_bake"
     bl_label = "Free GPU Cache"
-    bl_description = "Remove baked GPU_XPBD_Cache modifier and delete its .pc2 cache file"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Remove GPU_XPBD_Cache Mesh Cache modifier and delete its .pc2 cache file"
 
     @classmethod
     def poll(cls, context) -> bool:
-        from .geonodes import find_gn_cloth_binding, find_hair_stage, has_active_sessions
-
         ob = context.active_object
-        if ob is None or ob.type not in ("MESH", "CURVES") or has_active_sessions():
-            return False
-        if ob.type == "CURVES":
-            b = find_hair_stage(ob, include_disabled=True)
-            return b is not None and b.has_baked_pc2_modifier()
-        elif CACHE_MODIFIER_NAME in ob.modifiers:
-            return True
-        gn_b = find_gn_cloth_binding(ob)
-        return gn_b is not None and gn_b.has_baked_pc2_modifier()
+        return ob is not None and ob.type in ("MESH", "CURVES") and not has_active_world_sessions()
 
     def execute(self, context):
-        from .geonodes import (
-            close_gn_timeline_session,
-            find_gn_cloth_binding,
-            find_hair_stage,
-            retire_hair_cache,
-        )
+        from .geonodes import find_gn_cloth_binding
 
-        obj = context.active_object
-        close_gn_timeline_session()
-        if obj.type == "CURVES":
-            retire_hair_cache(find_hair_stage(obj, include_disabled=True), delete_file=True)
+        ob = context.active_object
+        removed = False
+        b = find_gn_cloth_binding(ob)
+        if b is not None:
+            car = b.get_carrier_object()
+            if car is not None and car.modifiers.get(CACHE_MODIFIER_NAME) is not None:
+                remove_mesh_cache_modifier(car, delete_file=True)
+                removed = True
+            b.ensure_cache_active(False)
+        if ob.type == "MESH" and ob.modifiers.get(CACHE_MODIFIER_NAME) is not None:
+            remove_mesh_cache_modifier(ob, delete_file=True)
+            removed = True
+        if removed:
+            self.report({"INFO"}, tr_rpt("Freed GPU XPBD cache on '{name}'").format(name=ob.name))
         else:
-            remove_mesh_cache_modifier(obj, delete_file=True)
-            gn_b = find_gn_cloth_binding(obj)
-            if gn_b is not None:
-                gn_b.ensure_cache_active(False)
-                car = gn_b.get_carrier_object()
-                if car is not None:
-                    remove_mesh_cache_modifier(car, delete_file=True)
-                obj.update_tag()
-        obj.gpuxpbd.stat_baked_frames = 0
-        context.view_layer.update()
-        self.report({"INFO"}, tr_rpt("Cleared GPU cloth cache on '{name}'").format(name=obj.name))
+            self.report({"INFO"}, tr_rpt("No GPU XPBD cache found on '{name}'").format(name=ob.name))
         return {"FINISHED"}
 
 
 class GPUXPBD_OT_live_simulate(bpy.types.Operator):
     bl_idname = "gpuxpbd.live_simulate"
-    bl_label = "Start Live GPU Drape"
-    bl_description = "Interactive real-time GPU XPBD simulation in 3D Viewport with Ctrl+LMB cloth grabbing, multi-garment & Armature support (ESC to stop)"
-    bl_options = {"REGISTER"}
+    bl_label = "Interactive Live Drape (Ctrl+LMB Grab)"
+    bl_description = "Start interactive real-time GPU XPBD drape with Ctrl+Left-Click 3D cloth grabbing (ESC to stop)"
 
-    _timer: Optional[bpy.types.Timer] = None
-    _session: Optional[SimulationSession] = None
-    _muted_mods: Sequence[Tuple[str, str, bool]] = ()
+    _timer = None
+    _session: Optional[XPBDWorldSession] = None
+    _adaptive: Optional[AdaptiveStepController] = None
     _grab: Optional[ClothGrabSession] = None
-    _grab_ray: Optional[Tuple[np.ndarray, np.ndarray]] = None
-    _last_sim_world: Optional[np.ndarray] = None
+    _grab_obj: Optional[bpy.types.Object] = None
+    _grab_plane_pt: Optional[np.ndarray] = None
+    _grab_plane_norm: Optional[np.ndarray] = None
 
     @classmethod
     def poll(cls, context) -> bool:
-        from .geonodes import has_active_gn_cloth
-
         ob = context.active_object
-        return (
-            ob is not None
-            and ob.type in ("MESH", "CURVES")
-            and getattr(ob, "gpuxpbd", None) is not None
-            and (ob.gpuxpbd.role in ("CLOTH", "HAIR") or has_active_gn_cloth(ob))
-            and not context.scene.gpuxpbd.bake_running
-        )
+        scene = context.scene
+        if ob is None or scene is None:
+            return False
+        if scene.gpuxpbd.bake_running or scene.xpbd_world.bake_running:
+            return False
+        return ob.type == "MESH" and ob.gpuxpbd.role == "CLOTH"
+
+    def _stop(self, context) -> None:
+        wm = context.window_manager
+        if self._timer is not None:
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+        if getattr(context, "area", None) is not None:
+            context.area.header_text_set(None)
+
+        scene = context.scene
+        scene.gpuxpbd.live_running = False
+        scene.gpuxpbd.live_object_name = ""
+
+        if self._session is not None:
+            sess = self._session
+            self._session = None
+            keep_drape = False
+            if self._grab_obj is not None and is_rna_alive(self._grab_obj):
+                keep_drape = bool(self._grab_obj.gpuxpbd.keep_live_drape_on_stop)
+                if keep_drape:
+                    wpos = sess.get_cloth_world_positions(self._grab_obj)
+                    if wpos is not None:
+                        local_pos = world_to_local_points(wpos, self._grab_obj.matrix_world)
+                        _sync_live_shapekey(self._grab_obj, local_pos)
+            sess.close(restore_live=True)
+        self._grab = None
+        self._grab_obj = None
+        self._adaptive = None
+        if getattr(context, "area", None) is not None:
+            context.area.tag_redraw()
 
     def invoke(self, context, _event):
-        from .geonodes import find_hair_stage, update_gn_carrier_frame
+        from .geonodes import close_gn_timeline_session
 
         scene = context.scene
         if scene.gpuxpbd.live_running:
-            scene.gpuxpbd.live_running = False
-            return {"FINISHED"}
-
-        obj = context.active_object
-        if context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-
-        self._muted_mods = []
-        self._grab = ClothGrabSession()
-        self._grab_ray = None
-        self._last_sim_world = None
-        try:
-            self._session = SimulationSession(context, obj, for_bake=False, f_start=scene.frame_current)
-            self._session.open(context)
-
-            assert self._session.solver is not None
-            st = self._session.solver.get_stats()
-            coll_rep = analyze_collider_topology(st)
-            if self._session.pin_buf is not None:
-                self._last_sim_world = self._session.pin_buf.copy()
-
-            for gi, (g, cd, (r0, r1)) in enumerate(
-                zip(self._session.garment_objs, self._session.cloth_datas, self._session.render_slices)
-            ):
-                car = self._session.gn_carriers[gi]
-                gn_b = self._session.gn_bindings[gi]
-                if car is not None and gn_b is not None:
-                    init_ratios = (
-                        np.ones(r1 - r0, dtype=np.float32) if gn_b.needs_residual_error() else None
-                    )
-                    update_gn_carrier_frame(car, cd.rest_world_pos, init_ratios)
-                    gn_b.ensure_cache_active(True)
-                elif car is not None and g.type == "CURVES":
-                    update_gn_carrier_frame(car, cd.rest_world_pos, None)
-                    find_hair_stage(g).ensure_cache_active(True)
-                else:
-                    for m in g.modifiers:
-                        if (m.name == CACHE_MODIFIER_NAME or m.type == "ARMATURE") and m.show_viewport:
-                            self._muted_mods.append((g.name, m.name, True))
-                            m.show_viewport = False
-
-                    sk = _ensure_live_shapekey(g)
-                    local_init = world_to_local_points(cd.rest_world_pos, g.matrix_world)
-                    sk.data.foreach_set("co", local_init.ravel())
-                    g.data.update()
-
-                gcfg = g.gpuxpbd
-                notes: List[str] = []
-                m_warn = self._session.format_missing_groups_warning(gi)
-                if m_warn:
-                    notes.append(m_warn)
-                if coll_rep.has_collider and coll_rep.summary:
-                    notes.append(coll_rep.summary)
-                if self._session.num_garments > 1:
-                    others = [o.name for o in self._session.garment_objs if o != g]
-                    notes.append(tr_iface("Co-simulated with {names}").format(names=", ".join(others)))
-
-                gcfg.stat_sim_verts = st.num_sim_verts if self._session.num_garments == 1 else (r1 - r0)
-                gcfg.stat_constraints = (
-                    st.num_stretch_constraints + st.num_bend_constraints + st.num_sew_constraints
-                )
-                gcfg.stat_colors = st.num_stretch_colors
-                gcfg.stat_collider_warning = bool(m_warn) or coll_rep.has_warning
-                gcfg.stat_collider_summary = " | ".join(notes)
-
-            all_missing = self._session.collect_all_missing_group_warnings()
-            if all_missing:
-                self.report({"WARNING"}, " ; ".join(all_missing))
-            elif coll_rep.has_warning:
-                self.report({"WARNING"}, coll_rep.summary)
-
-        except Exception as exc:
-            self._cleanup(context, restore_drape=True)
-            self.report({"ERROR"}, tr_rpt("Could not start Live GPU Sim: {err}").format(err=exc))
+            self.report({"WARNING"}, tr_rpt("Live drape is already running"))
             return {"CANCELLED"}
 
+        close_gn_timeline_session()
+        ob = context.active_object
+        try:
+            self._session = XPBDWorldSession(context, mode="LIVE", frame_start=scene.frame_current)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        self._adaptive = AdaptiveStepController()
+        self._grab = ClothGrabSession()
+        self._grab_obj = ob
         scene.gpuxpbd.live_running = True
-        label = (
-            f"{obj.name} +{self._session.num_garments - 1}"
-            if self._session.num_garments > 1
-            else obj.name
-        )
-        scene.gpuxpbd.live_object_name = label
+        scene.gpuxpbd.live_object_name = ob.name
 
         wm = context.window_manager
         self._timer = wm.event_timer_add(1.0 / 60.0, window=context.window)
@@ -535,230 +373,123 @@ class GPUXPBD_OT_live_simulate(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
-        scene = getattr(context, "scene", None)
-        if not is_rna_alive(scene) or self._session is None or not self._session.are_objects_valid(scene):
-            self._cleanup(context, restore_drape=False)
+        scene = context.scene
+        if event.type == "ESC" or not scene.gpuxpbd.live_running:
+            self._stop(context)
             return {"FINISHED"}
+        if self._session is None or not self._session.is_open:
+            self._stop(context)
+            return {"CANCELLED"}
 
-        if not scene.gpuxpbd.live_running or event.type == "ESC":
-            keep = True
-            if is_rna_alive(self._session.primary_obj):
-                keep = self._session.primary_obj.gpuxpbd.keep_live_drape_on_stop
-            self._cleanup(context, restore_drape=not keep)
-            return {"FINISHED"}
-
-        # Interactive Ctrl + LMB 3D cloth grabbing & fold sculpting
-        if self._grab is not None and self._session.solver is not None and self._session.comb_pin is not None:
-            if (
-                event.type == "LEFTMOUSE"
-                and event.value == "PRESS"
-                and event.ctrl
-                and scene.gpuxpbd.live_grab_enabled
-                and self._last_sim_world is not None
-            ):
-                ray = _ray_from_view3d_mouse(context, event)
-                if ray is not None:
-                    merged_pins = self._grab.begin_pick(
-                        self._last_sim_world,
-                        self._session.comb_pin,
-                        ray[0],
-                        ray[1],
-                        radius=scene.gpuxpbd.live_grab_radius,
-                    )
-                    if merged_pins is not None:
-                        self._session.solver.set_pin_weights(merged_pins)
-                        self._grab_ray = ray
-                        return {"RUNNING_MODAL"}
-
-            if self._grab.active:
-                if event.type in ("MOUSEMOVE", "INBETWEEN_MOUSEMOVE"):
-                    ray = _ray_from_view3d_mouse(context, event)
-                    if ray is not None:
-                        self._grab_ray = ray
-                    return {"RUNNING_MODAL"}
-                if event.type == "WHEELUPMOUSE" and event.value == "PRESS":
-                    scene.gpuxpbd.live_grab_radius = min(1.0, scene.gpuxpbd.live_grab_radius * 1.15)
-                    return {"RUNNING_MODAL"}
-                if event.type == "WHEELDOWNMOUSE" and event.value == "PRESS":
-                    scene.gpuxpbd.live_grab_radius = max(0.005, scene.gpuxpbd.live_grab_radius / 1.15)
-                    return {"RUNNING_MODAL"}
-                if event.type == "LEFTMOUSE" and event.value == "RELEASE":
-                    restored = self._grab.end_grab(self._session.comb_pin)
-                    self._session.solver.set_pin_weights(restored)
-                    self._grab_ray = None
-                    return {"RUNNING_MODAL"}
-
-        if event.type == "TIMER":
-            from .geonodes import update_gn_carrier_frame
-
-            t_live0 = time.perf_counter()
-            try:
-                grab_cb = None
-                if self._grab is not None and self._grab.active and self._grab_ray is not None:
-                    r_orig, r_dir = self._grab_ray
-                    grab_cb = lambda pbuf: self._grab.update_target(pbuf, r_orig, r_dir)
-
-                sim_out, step_ms = self._session.step_live_frame(context, grab_override_cb=grab_cb)
-                self._last_sim_world = sim_out
-                want_err = [
-                    bool(b is not None and b.needs_residual_error()) for b in self._session.gn_bindings
-                ]
-                gpu_vert_ratios = (
-                    self._session.solver.get_vertex_stretch_ratios()
-                    if (any(want_err) and self._session.solver is not None)
-                    else None
-                )
-
-                for gi, ((r0, r1), g, lbuf) in enumerate(
-                    zip(
-                        self._session.render_slices,
-                        self._session.garment_objs,
-                        self._session.local_out_bufs,
-                    )
-                ):
-                    car = self._session.gn_carriers[gi]
-                    if car is not None:
-                        g_world = sim_out[r0:r1]
-                        ratios = (
-                            gpu_vert_ratios[r0:r1]
-                            if (want_err[gi] and gpu_vert_ratios is not None)
-                            else None
+        # Interactive Ctrl+LMB 3D Cloth Grab
+        if (
+            scene.gpuxpbd.live_grab_enabled
+            and self._grab is not None
+            and self._grab_obj is not None
+            and is_rna_alive(self._grab_obj)
+        ):
+            rec = self._session.get_cloth_record(self._grab_obj)
+            if rec is not None:
+                if event.type == "LEFTMOUSE" and event.value == "PRESS" and event.ctrl:
+                    ro, rd = _ray_from_mouse(context, event)
+                    wpos = self._session.get_cloth_world_positions(self._grab_obj)
+                    if ro is not None and rd is not None and wpos is not None:
+                        hit = self._grab.begin_grab(
+                            wpos,
+                            ro,
+                            rd,
+                            radius=float(scene.gpuxpbd.live_grab_radius),
                         )
-                        update_gn_carrier_frame(car, g_world, ratios)
-                    else:
-                        local_pos = world_to_local_points(sim_out[r0:r1], g.matrix_world, out=lbuf)
-                        sk = _ensure_live_shapekey(g)
-                        sk.data.foreach_set("co", local_pos.ravel())
-                        g.data.update()
-                    g.gpuxpbd.stat_last_ms = step_ms
+                        if hit is not None:
+                            self._grab_plane_pt = hit
+                            self._grab_plane_norm = _view_forward(context)
+                            return {"RUNNING_MODAL"}
+                elif event.type == "MOUSEMOVE" and self._grab.active:
+                    ro, rd = _ray_from_mouse(context, event)
+                    if ro is not None and rd is not None and self._grab_plane_pt is not None and self._grab_plane_norm is not None:
+                        pt = _ray_plane_hit(ro, rd, self._grab_plane_pt, self._grab_plane_norm)
+                        if pt is not None:
+                            wpos = self._session.get_cloth_world_positions(self._grab_obj)
+                            if wpos is not None:
+                                targets_xyz, mask = self._grab.compute_grab_targets(wpos, pt)
+                                if targets_xyz is not None and mask is not None:
+                                    xyzw = np.empty((wpos.shape[0], 4), dtype=np.float32)
+                                    xyzw[:, :3] = targets_xyz
+                                    xyzw[:, 3] = np.maximum(rec.mesh_data.pin_weights, mask)
+                                    self._session.set_cloth_pin_override(self._grab_obj, xyzw)
+                    return {"RUNNING_MODAL"}
+                elif event.type == "LEFTMOUSE" and event.value == "RELEASE" and self._grab.active:
+                    self._grab.end_grab()
+                    self._session.clear_cloth_pin_overrides()
+                    return {"RUNNING_MODAL"}
 
-                total_live_ms = (time.perf_counter() - t_live0) * 1000.0
-                adapt_on = bool(scene.gpuxpbd.adaptive_realtime) or any(
-                    bool(getattr(r, "realtime_adaptive", False))
-                    for r in self._session.gn_resolved
-                    if r is not None
-                )
-                self._session.adaptive_ctrl.record_frame_ms(
-                    total_live_ms, adapt_on, int(scene.gpuxpbd.realtime_target_fps)
-                )
-            except Exception as exc:
-                self._cleanup(context, restore_drape=False)
-                self.report({"ERROR"}, tr_rpt("Live GPU Drape stopped: {err}").format(err=exc))
-                return {"CANCELLED"}
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
 
-            if getattr(context, "screen", None) is not None:
-                for area in context.screen.areas:
-                    if area.type == "VIEW_3D":
-                        area.tag_redraw()
-
-        return {"PASS_THROUGH"}
-
-    def _cleanup(self, context, restore_drape: bool) -> None:
-        from .geonodes import (
-            find_gn_cloth_binding,
-            has_baked_curves_cache,
-            set_curves_cache_active,
+        t0 = time.perf_counter()
+        wcfg = scene.xpbd_world
+        scfg = scene.gpuxpbd
+        base_sub = int(wcfg.substeps)
+        base_it = int(wcfg.solver_iterations)
+        eff_sub, eff_it, _ = (
+            self._adaptive.resolve(base_sub, base_it, 1, bool(scfg.adaptive_realtime))
+            if self._adaptive is not None
+            else (base_sub, base_it, 1)
         )
-
-        wm = getattr(context, "window_manager", None)
-        if wm is not None and is_rna_alive(wm) and self._timer is not None:
-            try:
-                wm.event_timer_remove(self._timer)
-            except Exception:
-                pass
-            self._timer = None
-
-        garments = list(self._session.garment_objs) if self._session is not None else []
-        if self._session is not None:
-            self._session.close()
-            self._session = None
-        self._grab = None
-        self._grab_ray = None
-        self._last_sim_world = None
-
-        scene = getattr(context, "scene", None)
-        if is_rna_alive(scene):
-            scene.gpuxpbd.live_running = False
-            scene.gpuxpbd.live_object_name = ""
-
-            for g in garments:
-                if restore_drape and is_rna_alive(g) and scene.objects.get(g.name) == g:
-                    try:
-                        gn_b = find_gn_cloth_binding(g)
-                        if gn_b is not None and not gn_b.is_baked_pc2_active():
-                            gn_b.set_value("_Cache Active", False)
-                            g.update_tag()
-                        elif g.type == "CURVES" and not has_baked_curves_cache(g):
-                            set_curves_cache_active(g, False)
-                        elif g.type == "MESH" and g.data.shape_keys and LIVE_SHAPEKEY_NAME in g.data.shape_keys.key_blocks:
-                            g.shape_key_remove(g.data.shape_keys.key_blocks[LIVE_SHAPEKEY_NAME])
-                    except ReferenceError:
-                        pass
-
-            for obj_name, mod_name, was_vis in self._muted_mods:
-                ob = scene.objects.get(obj_name)
-                if ob is not None and is_rna_alive(ob):
-                    mod = ob.modifiers.get(mod_name)
-                    if mod is not None:
-                        mod.show_viewport = was_vis
-                    ob.data.update()
-        self._muted_mods = ()
-
-
-class GPUXPBD_OT_stop_live_simulate(bpy.types.Operator):
-    bl_idname = "gpuxpbd.stop_live_simulate"
-    bl_label = "Stop Live GPU Drape"
-    bl_description = "Stop active interactive GPU cloth simulation"
-
-    def execute(self, context):
-        context.scene.gpuxpbd.live_running = False
-        return {"FINISHED"}
+        try:
+            depsgraph = context.evaluated_depsgraph_get()
+            self._session.step_frame(
+                depsgraph,
+                frame=scene.frame_current,
+                substeps_override=eff_sub,
+                iters_override=eff_it,
+            )
+            frame_ms = (time.perf_counter() - t0) * 1000.0
+            if self._adaptive is not None:
+                self._adaptive.record_frame_ms(frame_ms, bool(scfg.adaptive_realtime), int(scfg.realtime_target_fps))
+            if getattr(context, "area", None) is not None:
+                context.area.header_text_set(
+                    tr_iface("GPU XPBD Live Drape | {ms:.1f} ms | Substeps {sub} | Ctrl+LMB Grab | ESC Stop").format(
+                        ms=self._session._last_step_ms, sub=eff_sub
+                    )
+                )
+                context.area.tag_redraw()
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            self._stop(context)
+            return {"CANCELLED"}
+        return {"RUNNING_MODAL"}
 
 
 class GPUXPBD_OT_clear_live_drape(bpy.types.Operator):
     bl_idname = "gpuxpbd.clear_live_drape"
     bl_label = "Reset Live Drape"
-    bl_description = "Remove the GPU_Live_Drape shape key or live Curves pose and restore rest groom/mesh"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_description = "Remove the temporary GPU_Live_Drape shape key and restore the base rest mesh"
 
     @classmethod
     def poll(cls, context) -> bool:
-        from .geonodes import _get_mod_socket_val, has_baked_curves_cache, is_hair_cache_bridge_tree
-
         ob = context.active_object
-        if ob is None:
-            return False
-        if ob.type == "CURVES" and not has_baked_curves_cache(ob):
-            cm = ob.modifiers.get(CACHE_MODIFIER_NAME)
-            if cm is not None and cm.type == "NODES" and is_hair_cache_bridge_tree(getattr(cm, "node_group", None)):
-                return bool(_get_mod_socket_val(cm, cm.node_group, "_Cache Active", False))
-            return False
         return (
-            ob.type == "MESH"
+            ob is not None
+            and ob.type == "MESH"
             and ob.data.shape_keys is not None
             and LIVE_SHAPEKEY_NAME in ob.data.shape_keys.key_blocks
         )
 
     def execute(self, context):
-        from .geonodes import set_curves_cache_active
-
         ob = context.active_object
-        if ob.type == "CURVES":
-            set_curves_cache_active(ob, False)
-            context.view_layer.update()
-            return {"FINISHED"}
-        kb = ob.data.shape_keys.key_blocks.get(LIVE_SHAPEKEY_NAME)
-        if kb is not None:
-            ob.shape_key_remove(kb)
+        sk = ob.data.shape_keys.key_blocks.get(LIVE_SHAPEKEY_NAME)
+        if sk is not None:
+            ob.shape_key_remove(sk)
             ob.data.update()
+        self.report({"INFO"}, tr_rpt("Cleared live drape shape key on '{name}'").format(name=ob.name))
         return {"FINISHED"}
 
 
 class GPUXPBD_OT_save_drape_shapekey(bpy.types.Operator):
     bl_idname = "gpuxpbd.save_drape_shapekey"
-    bl_label = "Save Current Pose as Shape Key"
-    bl_description = "Capture the current simulated cloth frame into a permanent Shape Key"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_label = "Save Drape to Shape Key"
+    bl_description = "Snapshot the current evaluated cloth deformation into a permanent Blender Shape Key"
 
     @classmethod
     def poll(cls, context) -> bool:
@@ -767,36 +498,23 @@ class GPUXPBD_OT_save_drape_shapekey(bpy.types.Operator):
 
     def execute(self, context):
         ob = context.active_object
-
-        saved = []
-        for m in ob.modifiers:
-            if m.type in POST_CLOTH_MODIFIER_TYPES and m.show_viewport:
-                saved.append(m)
-                m.show_viewport = False
-
+        dg = context.evaluated_depsgraph_get()
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        if me is None:
+            return {"CANCELLED"}
         try:
-            depsgraph = context.evaluated_depsgraph_get()
-            ev_ob = ob.evaluated_get(depsgraph)
-            ev = ev_ob.to_mesh()
-            try:
-                if len(ev.vertices) != len(ob.data.vertices):
-                    self.report({"ERROR"}, tr_rpt("Evaluated vertex count differs from base mesh"))
-                    return {"CANCELLED"}
-                coords = np.empty(len(ev.vertices) * 3, dtype=np.float32)
-                ev.vertices.foreach_get("co", coords)
-            finally:
-                ev_ob.to_mesh_clear()
+            nv = len(me.vertices)
+            if nv != len(ob.data.vertices):
+                self.report({"ERROR"}, tr_rpt("Evaluated vertex count differs from base mesh; apply modifiers first"))
+                return {"CANCELLED"}
+            coords = np.empty(nv * 3, dtype=np.float32)
+            me.vertices.foreach_get("co", coords)
         finally:
-            for m in saved:
-                m.show_viewport = True
+            ev.to_mesh_clear()
 
-        if ob.data.shape_keys is None or not ob.data.shape_keys.key_blocks:
+        if ob.data.shape_keys is None:
             ob.shape_key_add(name="Basis", from_mix=False)
-        else:
-            for kb in ob.data.shape_keys.key_blocks:
-                if kb.name == LIVE_SHAPEKEY_NAME or kb.name.startswith("GPU_Drape_F"):
-                    kb.value = 0.0
-
         sk = ob.shape_key_add(name=f"GPU_Drape_F{context.scene.frame_current}", from_mix=False)
         sk.data.foreach_set("co", coords)
         sk.value = 1.0
@@ -808,21 +526,11 @@ class GPUXPBD_OT_save_drape_shapekey(bpy.types.Operator):
 class GPUXPBD_OT_benchmark_gpu(bpy.types.Operator):
     bl_idname = "gpuxpbd.benchmark_gpu"
     bl_label = "Check GPU & Run 10k-Vert Benchmark"
-    bl_description = "Verify selected GPU backend (CUDA / Metal / Vulkan) and benchmark 10,201-vertex cloth (16 substeps x 3 GS iters + self-collision)"
+    bl_description = "Verify Unified XPBD v1.0 GPU backend (CUDA / Metal / Vulkan) and benchmark a 10,201-vertex cloth mesh"
 
     def execute(self, context):
-        backend_pref = context.scene.gpuxpbd.compute_backend
-        info = query_gpu_device(backend_pref)
-        if not info.available:
-            context.scene.gpuxpbd.gpu_summary = tr_iface("Unavailable: {err}").format(err=info.error)
-            self.report(
-                {"ERROR"},
-                tr_rpt("GPU backend ({backend}) unavailable: {err}").format(
-                    backend=backend_pref,
-                    err=info.error,
-                ),
-            )
-            return {"CANCELLED"}
+        wcfg = context.scene.xpbd_world
+        backend_pref = getattr(wcfg, "backend", "AUTO")
 
         n = 101
         xs, ys = np.meshgrid(np.linspace(-0.5, 0.5, n), np.linspace(-0.5, 0.5, n))
@@ -837,71 +545,64 @@ class GPUXPBD_OT_benchmark_gpu(bpy.types.Operator):
         i3 = i2 + 1
         t1 = np.stack([i0, i1, i3], axis=-1).reshape((-1, 3))
         t2 = np.stack([i0, i3, i2], axis=-1).reshape((-1, 3))
-        tri_arr = np.ascontiguousarray(np.vstack([t1, t2]), dtype=np.int32)
+        tri_arr = np.ascontiguousarray(np.vstack([t1, t2]), dtype=np.uint32)
 
         pins = np.zeros(n * n, dtype=np.float32)
         pins[0] = 1.0
         pins[n - 1] = 1.0
 
-        params = GpuXpbdParams()
-        params.substeps = 16
-        params.constraint_iters = 3
-        params.frame_dt = 1.0 / 60.0
-        params.stretch_compliance = 1e-6
-        params.bend_compliance = 0.02
-        params.sew_compliance = 1e-5
-        params.pin_compliance = 1e-5
-        params.shrink_factor = 1.0
-        params.sew_rest_scale = 0.0
-        params.sor_omega = 1.05
-        params.hard_pin_mode = 1
-        params.enable_tether = 1
-        params.tether_max_scale = 1.06
-        params.tether_stiffness = 0.85
-        params.gravity[:] = (0.0, 0.0, -9.81)
-        params.damping = 1.2
-        params.max_speed = 25.0
-        params.enable_wind = 1
-        params.wind_vel[:] = (2.0, 0.5, 0.0)
-        params.air_drag = 0.45
-        params.air_lift = 0.10
-        params.enable_self_collision = 1
-        params.self_collision_interval = 1
-        params.cloth_thickness = 0.0025
-        params.self_friction = 0.25
-        params.enable_body_collision = 0
-        params.enable_ground = 1
-        params.ground_z = 0.0
-        params.ground_friction = 0.5
-
-        with GpuClothSolver(
-            verts, tri_arr, pin_weights=pins, fabric_density=0.20, weld_tolerance=0.0, backend=backend_pref
-        ) as solver:
-            solver.set_params(params)
-            for _ in range(3):
-                solver.step_frame(verts, None)
-            step_ms = []
-            for _ in range(15):
-                solver.step_frame(verts, None)
-                step_ms.append(solver.get_stats().last_step_ms)
-            st = solver.get_stats()
+        flags = (
+            XPBD_CLOTH_FLAG_HARD_PINS
+            | XPBD_CLOTH_FLAG_ENABLE_TETHER
+            | XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION
+            | XPBD_CLOTH_FLAG_ENABLE_GROUND
+        )
+        try:
+            with XpbdWorldClient(
+                backend=backend_pref,
+                gravity=(0.0, 0.0, -9.81),
+                fixed_dt=1.0 / 60.0,
+                initial_particle_capacity=n * n,
+                initial_rigid_capacity=4,
+                initial_constraint_capacity=n * n * 8,
+            ) as client:
+                info = client.get_info()
+                client.add_cloth(
+                    positions_xyz=verts,
+                    triangles=tri_arr,
+                    pin_weights=pins,
+                    flags=flags,
+                    stretch_compliance=1e-6,
+                    bend_compliance=0.02,
+                    thickness=0.0025,
+                    friction=0.25,
+                )
+                for _ in range(3):
+                    client.step(dt=1.0 / 60.0, substeps=8, solver_iterations=3)
+                step_ms = []
+                for _ in range(12):
+                    t0 = time.perf_counter()
+                    client.step(dt=1.0 / 60.0, substeps=8, solver_iterations=3)
+                    step_ms.append((time.perf_counter() - t0) * 1000.0)
+        except Exception as exc:
+            err_msg = tr_iface("Unavailable: {err}").format(err=str(exc))
+            context.scene.gpuxpbd.gpu_summary = err_msg
+            wcfg.stat_backend_summary = err_msg
+            self.report({"ERROR"}, err_msg)
+            return {"CANCELLED"}
 
         avg_ms = float(np.mean(step_ms))
         fps_eq = 1000.0 / max(0.01, avg_ms)
-        if info.backend == "VULKAN":
-            arch_tag = f"Vulkan {info.major}.{info.minor} SPIR-V"
-        elif info.backend == "METAL":
-            arch_tag = f"Metal {info.major}.{info.minor} MSL"
-        else:
-            cubin_tag = "SASS" if st.using_native_cubin == 1 else "PTX-JIT"
-            arch_tag = f"SM {info.major}.{info.minor} {cubin_tag}"
+        bname = BACKEND_ENUM_TO_NAME.get(int(info.backend), str(info.backend))
+        dev_name = info.device_name.decode("utf-8", errors="replace")
         summary = tr_iface("{name} ({arch}) | 10k cloth: {ms:.2f} ms/frame ({fps:.0f} FPS)").format(
-            name=info.name,
-            arch=arch_tag,
+            name=dev_name,
+            arch=f"{bname} v10000",
             ms=avg_ms,
             fps=fps_eq,
         )
         context.scene.gpuxpbd.gpu_summary = summary
+        wcfg.stat_backend_summary = summary
         self.report({"INFO"}, summary)
         return {"FINISHED"}
 
@@ -909,7 +610,7 @@ class GPUXPBD_OT_benchmark_gpu(bpy.types.Operator):
 class GPUXPBD_OT_set_language(bpy.types.Operator):
     bl_idname = "gpuxpbd.set_language"
     bl_label = "Select UI Language"
-    bl_description = "Switch GPU XPBD Cloth interface language"
+    bl_description = "Switch GPU XPBD interface language"
 
     language: StringProperty(
         name="Language",

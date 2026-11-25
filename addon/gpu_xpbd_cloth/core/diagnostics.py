@@ -11,8 +11,6 @@ from typing import Optional
 
 import numpy as np
 
-from .binding import GpuXpbdStats
-
 try:
     from ..i18n import tr_iface
 except Exception:  # pragma: no cover
@@ -47,26 +45,57 @@ class BakeStabilityReport:
     max_local_jitter_mm: float = 0.0
 
 
-def analyze_collider_topology(stats: GpuXpbdStats) -> ColliderTopologyReport:
-    """Inspect collider mesh quality (open holes, non-manifold edges, coarse triangles)."""
-    if stats.num_collider_tris <= 0 or stats.num_collider_verts <= 0:
+def analyze_collider_topology(
+    collider_verts: Optional[np.ndarray],
+    collider_tris: Optional[np.ndarray],
+    cloth_avg_edge: float = 0.015,
+) -> ColliderTopologyReport:
+    """Inspect collider triangle mesh quality (open holes, non-manifold edges, coarse triangles)."""
+    if (
+        collider_verts is None
+        or collider_tris is None
+        or collider_verts.size == 0
+        or collider_tris.size == 0
+    ):
         return ColliderTopologyReport(
             has_collider=False,
             has_warning=False,
             open_edges=0,
             nonmanifold_edges=0,
             max_edge_mm=0.0,
-            cloth_avg_edge_mm=stats.cloth_avg_edge * 1000.0,
+            cloth_avg_edge_mm=float(cloth_avg_edge) * 1000.0,
             welded_verts=0,
             raw_verts=0,
             num_tris=0,
             summary=tr_iface("No active body collider"),
         )
 
-    open_e = int(stats.collider_open_edges)
-    nonman_e = int(stats.collider_nonmanifold_edges)
-    max_e = float(stats.collider_max_edge)
-    cloth_e = max(1e-5, float(stats.cloth_avg_edge))
+    verts = np.asarray(collider_verts, dtype=np.float32).reshape((-1, 3))
+    tris = np.asarray(collider_tris, dtype=np.int64).reshape((-1, 3))
+    num_verts = int(verts.shape[0])
+    num_tris = int(tris.shape[0])
+
+    e01 = np.sort(tris[:, [0, 1]], axis=1)
+    e12 = np.sort(tris[:, [1, 2]], axis=1)
+    e20 = np.sort(tris[:, [2, 0]], axis=1)
+    all_edges = np.vstack([e01, e12, e20])
+    valid_e = all_edges[:, 0] != all_edges[:, 1]
+    all_edges = all_edges[valid_e]
+
+    if all_edges.shape[0] == 0:
+        open_e = 0
+        nonman_e = 0
+        max_e = 0.0
+    else:
+        edge_keys = all_edges[:, 0] * (num_verts + 1) + all_edges[:, 1]
+        _, first_idx, counts = np.unique(edge_keys, return_index=True, return_counts=True)
+        open_e = int(np.count_nonzero(counts == 1))
+        nonman_e = int(np.count_nonzero(counts > 2))
+        uniq_edges = all_edges[first_idx]
+        elens = np.linalg.norm(verts[uniq_edges[:, 0]] - verts[uniq_edges[:, 1]], axis=1)
+        max_e = float(np.max(elens)) if elens.size > 0 else 0.0
+
+    cloth_e = max(1e-5, float(cloth_avg_edge))
     coarse_ratio = max_e / cloth_e
     is_coarse = coarse_ratio > 8.0
 
@@ -88,8 +117,8 @@ def analyze_collider_topology(stats: GpuXpbdStats) -> ColliderTopologyReport:
         summary = tr_iface("Collider Warning: {notes}").format(notes="; ".join(notes))
     else:
         summary = tr_iface("Collider OK: Watertight manifold ({verts:,} verts, {tris:,} tris)").format(
-            verts=stats.collider_welded_verts,
-            tris=stats.num_collider_tris,
+            verts=num_verts,
+            tris=num_tris,
         )
 
     return ColliderTopologyReport(
@@ -99,9 +128,9 @@ def analyze_collider_topology(stats: GpuXpbdStats) -> ColliderTopologyReport:
         nonmanifold_edges=nonman_e,
         max_edge_mm=max_e * 1000.0,
         cloth_avg_edge_mm=cloth_e * 1000.0,
-        welded_verts=int(stats.collider_welded_verts),
-        raw_verts=int(stats.num_collider_verts),
-        num_tris=int(stats.num_collider_tris),
+        welded_verts=num_verts,
+        raw_verts=num_verts,
+        num_tris=num_tris,
         summary=summary,
     )
 

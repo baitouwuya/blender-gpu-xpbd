@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Headless Blender 5.3 E2E verification for Phase 2B Unified XPBD Multi-Physics World.
+"""Comprehensive 6-Stage Headless Blender 5.3 E2E Verification for Unified GPU XPBD World v1.0.
 
 Run via:
   /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup \
@@ -8,6 +8,7 @@ Run via:
 
 from __future__ import annotations
 
+import importlib
 import math
 from pathlib import Path
 import sys
@@ -31,9 +32,16 @@ from gpu_xpbd_cloth.core.world_binding import (  # noqa: E402
     query_world_device,
 )
 from gpu_xpbd_cloth.core.world_session import (  # noqa: E402
+    RESIDUAL_ATTR_NAME,
     WETNESS_ATTR_NAME,
     WORLD_LIQUID_OBJ_NAME,
     active_world_session_count,
+    get_live_world_session,
+)
+from gpu_xpbd_cloth.geonodes import (  # noqa: E402
+    ATTR_STRETCH_RATIO,
+    close_gn_timeline_session,
+    find_gn_cloth_binding,
 )
 from gpu_xpbd_cloth.i18n import tr_iface  # noqa: E402
 from gpu_xpbd_cloth.locales.zh_hans import TRANSLATIONS as ZH_TRANSLATIONS  # noqa: E402
@@ -45,7 +53,14 @@ def assert_true(cond: bool, msg: str) -> None:
 
 
 def clear_scene() -> None:
+    close_gn_timeline_session()
     bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def set_active(obj: bpy.types.Object) -> None:
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
 
 
 def make_hanging_cloth(scene: bpy.types.Scene, name: str = "HangingDrape", nx: int = 11, ny: int = 11) -> bpy.types.Object:
@@ -99,12 +114,60 @@ def make_box_mesh(scene: bpy.types.Scene, name: str, center, half_size) -> bpy.t
     return obj
 
 
+def make_sphere_mesh(scene: bpy.types.Scene, name: str, center, radius: float) -> bpy.types.Object:
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=20, v_segments=12, radius=radius)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    obj = bpy.data.objects.new(name, me)
+    obj.location = center
+    scene.collection.objects.link(obj)
+    return obj
+
+
 def make_domain_empty(scene: bpy.types.Scene, name: str, center, half_size) -> bpy.types.Object:
     obj = bpy.data.objects.new(name, None)
     obj.empty_display_type = "CUBE"
     obj.empty_display_size = 1.0
     obj.location = center
     obj.scale = half_size
+    scene.collection.objects.link(obj)
+    return obj
+
+
+def make_hair_curves(
+    scene: bpy.types.Scene,
+    name: str = "TestGroom",
+    num_strands: int = 24,
+    pts_per_strand: int = 8,
+    head_center=(0.0, 0.0, 0.50),
+    head_radius: float = 0.18,
+    strand_len: float = 0.32,
+) -> bpy.types.Object:
+    curves_data = bpy.data.hair_curves.new(name=name)
+    # Blender 5.3 Hair Curves ID API: add_curves([n_pts, ...])
+    lengths = [pts_per_strand] * num_strands
+    curves_data.add_curves(lengths)
+    total_pts = num_strands * pts_per_strand
+    pos = np.empty((total_pts, 3), dtype=np.float32)
+    cx, cy, cz = head_center
+    for s in range(num_strands):
+        az = 2.0 * math.pi * (s / num_strands)
+        el = 0.35 + 0.35 * ((s % 3) / 2.0)  # upper hemisphere
+        nx = math.cos(el) * math.cos(az)
+        ny = math.cos(el) * math.sin(az)
+        nz = math.sin(el)
+        # Outward tangent direction so gravity makes tips visibly bend down
+        for k in range(pts_per_strand):
+            t = k / (pts_per_strand - 1)
+            r = head_radius + 0.01 + t * strand_len
+            idx = s * pts_per_strand + k
+            pos[idx, 0] = cx + nx * r
+            pos[idx, 1] = cy + ny * r
+            pos[idx, 2] = cz + nz * (head_radius + 0.01) + t * 0.05
+    curves_data.points.foreach_set("position", pos.ravel())
+    obj = bpy.data.objects.new(name, curves_data)
     scene.collection.objects.link(obj)
     return obj
 
@@ -119,18 +182,15 @@ def build_coupled_scene(scene: bpy.types.Scene, frame_end: int = 18):
     domain = make_domain_empty(scene, "WorldDomain", (0.0, 0.0, 0.70), (0.90, 0.90, 0.70))
     cloth = make_hanging_cloth(scene, "WaterfallCloth", nx=11, ny=11)
 
-    # Waterfall fluid source aimed in +y toward the hanging cloth at y=0
     fluid_src = make_box_mesh(scene, "WaterfallSource", (0.0, -0.14, 0.66), (0.22, 0.14, 0.18))
     fluid_src.gpuxpbd.role = "FLUID_SOURCE"
     fluid_src["gpuxpbd_initial_velocity"] = (0.0, 2.2, -0.3)
 
-    # Dynamic 6-DOF rigid body mesh falling and interacting near the scene
     rigid = make_box_mesh(scene, "DynamicRigidBox", (0.45, 0.15, 0.75), (0.10, 0.10, 0.10))
     rigid.gpuxpbd.role = "RIGID_DYNAMIC"
     rigid.gpuxpbd.rigid_density_ratio = 0.6
     rigid.gpuxpbd.rigid_friction = 0.25
 
-    # Animated obstacle collider below cloth/fluid (moving up slightly over frames)
     collider = make_box_mesh(scene, "AnimatedFloorCollider", (0.0, 0.0, 0.04), (0.85, 0.85, 0.03))
     collider.gpuxpbd.role = "COLLIDER"
     collider.gpuxpbd.collider_enabled = True
@@ -139,7 +199,6 @@ def build_coupled_scene(scene: bpy.types.Scene, frame_end: int = 18):
     collider.location = (0.0, 0.0, 0.10)
     collider.keyframe_insert(data_path="location", frame=frame_end)
 
-    # Blender native Wind force field blowing in +Y (rotate local +Z -> +Y via -90 deg around X)
     bpy.ops.object.effector_add(
         type="WIND",
         location=(0.0, -0.60, 0.55),
@@ -178,51 +237,302 @@ def build_coupled_scene(scene: bpy.types.Scene, frame_end: int = 18):
     }
 
 
-def test_1_registration_i18n_and_abi() -> None:
-    print("\n=== [1/3] Registration, English & zh_hans i18n, and Unified World ABI v10000 ===")
+def stage_1_registration_i18n_abi_and_zero_legacy() -> None:
+    print("\n=== [1/6] Registration, EN & zh_hans i18n, Zero Legacy Imports, ABI v10000 & Benchmark ===")
+    # Verify ALL legacy modules are permanently deleted
+    for forbidden in (
+        "gpu_xpbd_cloth.core.binding",
+        "gpu_xpbd_cloth.core.fluid_binding",
+        "gpu_xpbd_cloth.core.session",
+        "gpu_xpbd_cloth.fluid",
+    ):
+        try:
+            importlib.import_module(forbidden)
+            raise AssertionError(f"Legacy module still importable: {forbidden}")
+        except ModuleNotFoundError:
+            pass
+
     gpu_xpbd_cloth.register()
-    try:
-        lib = load_world_library()
-        assert_true(int(lib.xpbd_world_abi_version()) == XPBD_WORLD_ABI_VERSION, "ABI mismatch")
-        dinfo = query_world_device("AUTO")
-        assert_true(dinfo.available, f"World device unavailable: {dinfo.error}")
-        assert_true(hasattr(bpy.context.scene, "xpbd_world"), "Scene.xpbd_world missing")
-        assert_true(hasattr(bpy.ops.gpuxpbd, "bake_unified_world"), "bake_unified_world operator missing")
-        assert_true(hasattr(bpy.ops.gpuxpbd, "toggle_unified_live"), "toggle_unified_live operator missing")
+    lib = load_world_library()
+    assert_true(int(lib.xpbd_world_abi_version()) == XPBD_WORLD_ABI_VERSION, "ABI mismatch")
+    dinfo = query_world_device("AUTO")
+    assert_true(dinfo.available, f"World device unavailable: {dinfo.error}")
+    assert_true(hasattr(bpy.context.scene, "xpbd_world"), "Scene.xpbd_world missing")
+    assert_true(not hasattr(bpy.context.scene, "gpuxpbd_liquid"), "Legacy Scene.gpuxpbd_liquid should not exist")
+    assert_true(hasattr(bpy.ops.gpuxpbd, "bake_unified_world"), "bake_unified_world operator missing")
+    assert_true(hasattr(bpy.ops.gpuxpbd, "toggle_unified_live"), "toggle_unified_live operator missing")
+    assert_true(hasattr(bpy.ops.gpuxpbd, "quick_setup_world_entity"), "quick_setup_world_entity missing")
 
-        # Verify bilingual English & Simplified Chinese translations
-        bpy.context.preferences.view.language = "zh_HANS"
-        for key in (
-            "Unified XPBD World",
-            "Bake Unified World",
-            "Live Unified Playback",
-            "Fluid <-> Cloth",
-            "Cloth <-> 6-DOF Rigid",
-            "Wetness Mass Scale",
-            "6-DOF Rigid Body",
-        ):
-            assert_true(key in ZH_TRANSLATIONS, f"Missing zh_hans translation key: {key}")
-            zh = tr_iface(key)
-            assert_true(zh == ZH_TRANSLATIONS[key] and zh != key, f"zh_hans lookup failed for {key}: got {zh!r}")
+    # Verify bilingual English & Simplified Chinese translations
+    bpy.context.preferences.view.language = "zh_HANS"
+    for key in (
+        "Unified GPU XPBD World",
+        "Bake Unified World",
+        "Live Unified Playback",
+        "Fluid <-> Cloth",
+        "Cloth <-> 6-DOF Rigid",
+        "Wetness Mass Scale",
+        "6-DOF Rigid Body",
+        "Quick Setup Helpers",
+    ):
+        assert_true(key in ZH_TRANSLATIONS, f"Missing zh_hans translation key: {key}")
+        zh = tr_iface(key)
+        assert_true(zh == ZH_TRANSLATIONS[key] and zh != key, f"zh_hans lookup failed for {key}: got {zh!r}")
 
-        bpy.context.preferences.view.language = "en_US"
-        assert_true(tr_iface("Unified XPBD World") == "Unified XPBD World", "en_US fallback failed")
+    bpy.context.preferences.view.language = "en_US"
+    assert_true(tr_iface("Unified GPU XPBD World") == "Unified GPU XPBD World", "en_US fallback failed")
 
-        # Verify clean unregister + re-register cycle
-        gpu_xpbd_cloth.unregister()
-        assert_true(not hasattr(bpy.types.Scene, "xpbd_world"), "Scene.xpbd_world not cleaned on unregister")
-        gpu_xpbd_cloth.register()
-        assert_true(hasattr(bpy.types.Scene, "xpbd_world"), "Scene.xpbd_world missing after re-register")
+    # Verify v1.0 GPU Benchmark operator runs cleanly on libgpu_xpbd_world
+    res_bench = bpy.ops.gpuxpbd.benchmark_gpu()
+    assert_true(res_bench == {"FINISHED"}, f"benchmark_gpu failed: {res_bench}")
+    assert_true("v10000" in bpy.context.scene.xpbd_world.stat_backend_summary, "Benchmark summary missing v10000")
+
+    # Verify clean unregister + re-register cycle
+    gpu_xpbd_cloth.unregister()
+    assert_true(not hasattr(bpy.types.Scene, "xpbd_world"), "Scene.xpbd_world not cleaned on unregister")
+    gpu_xpbd_cloth.register()
+    assert_true(hasattr(bpy.types.Scene, "xpbd_world"), "Scene.xpbd_world missing after re-register")
+    print(
+        f"  [PASS] Stage 1: Zero legacy modules, EN+zh_HANS OK, "
+        f"ABI v{dinfo.abi_version} | {dinfo.device_name} | {dinfo.backend} (UMA={dinfo.uma_zero_copy})"
+    )
+
+
+def stage_2_cloth_presets_geonodes_and_stability() -> None:
+    print("\n=== [2/6] Cloth + Fabric Presets + GeoNodes (GPU Cloth Dynamics / Collider) + Stability Monitor ===")
+    clear_scene()
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 12
+    scene.render.fps = 60
+
+    # Horizontal cloth pinned at two opposite corners, draping over a sphere collider
+    bm = bmesh.new()
+    nx, ny = 12, 12
+    grid = []
+    for j in range(ny):
+        row = []
+        y = -0.35 + 0.70 * j / (ny - 1)
+        for i in range(nx):
+            x = -0.35 + 0.70 * i / (nx - 1)
+            row.append(bm.verts.new((x, y, 0.75)))
+        grid.append(row)
+    for j in range(ny - 1):
+        for i in range(nx - 1):
+            bm.faces.new((grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i]))
+    bm.verts.ensure_lookup_table()
+    bm.verts.index_update()
+    pin_idx = [grid[0][0].index, grid[0][nx - 1].index]
+    me = bpy.data.meshes.new("GNClothSheet")
+    bm.to_mesh(me)
+    bm.free()
+
+    cloth = bpy.data.objects.new("GNClothSheet", me)
+    scene.collection.objects.link(cloth)
+    vg = cloth.vertex_groups.new(name="Pin")
+    vg.add(pin_idx, 1.0, "REPLACE")
+    cloth.gpuxpbd.pin_group = "Pin"
+    cloth.gpuxpbd.fabric_preset = "SILK"
+    assert_true(cloth.gpuxpbd.fabric_preset == "SILK", "Fabric preset assignment failed")
+
+    sphere = make_sphere_mesh(scene, "GNSphereCollider", (0.0, 0.0, 0.45), radius=0.18)
+    set_active(sphere)
+    assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER") == {"FINISHED"}, "Add GPU Collider failed")
+    assert_true(sphere.gpuxpbd.role == "COLLIDER", "GPU Collider role not set")
+
+    set_active(cloth)
+    assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="CLOTH") == {"FINISHED"}, "Add GPU Cloth Dynamics failed")
+    gn_bind = find_gn_cloth_binding(cloth)
+    assert_true(gn_bind is not None, "GPU Cloth Dynamics binding missing")
+    gn_bind.set_value("Body Collider", sphere)
+    gn_bind.set_value("Substeps", 6)
+
+    # 1. Step Live GN Timeline frames 1 -> 9
+    scene.frame_set(1)
+    init_z = 0.75
+    min_z_seen = init_z
+    for f in range(2, 10):
+        scene.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = cloth.evaluated_get(dg)
+        em = ev.to_mesh()
+        try:
+            co = np.empty(len(em.vertices) * 3, dtype=np.float32)
+            em.vertices.foreach_get("co", co)
+            pts = co.reshape((-1, 3))
+            assert_true(bool(np.all(np.isfinite(pts))), f"Non-finite GN cloth at frame {f}")
+            min_z_seen = min(min_z_seen, float(pts[:, 2].min()))
+        finally:
+            ev.to_mesh_clear()
+
+    gn_drop = init_z - min_z_seen
+    assert_true(gn_drop > 0.03, f"GN live cloth barely drooped: drop={gn_drop:.4f}m")
+    car = gn_bind.get_carrier_object()
+    assert_true(car is not None, "GN carrier object missing after live step")
+    close_gn_timeline_session()
+
+    # 2. Run .pc2 bake + StabilityMonitor + Residual Error verification
+    with tempfile.TemporaryDirectory(prefix="xpbd_gn_cloth_") as tmpdir:
+        bpy.ops.wm.save_as_mainfile(filepath=str(Path(tmpdir) / "gn_cloth.blend"))
+        set_active(cloth)
+        res = bpy.ops.gpuxpbd.bake_cache()
+        assert_true(res == {"FINISHED"}, f"bake_cache failed: {res}")
+
+        cmod = car.modifiers.get(CACHE_MODIFIER_NAME) or cloth.modifiers.get(CACHE_MODIFIER_NAME)
+        assert_true(cmod is not None and cmod.type == "MESH_CACHE", "Baked MESH_CACHE missing")
+        pc2_file = Path(bpy.path.abspath(cmod.filepath))
+        assert_true(pc2_file.is_file() and pc2_file.stat().st_size > 32, f".pc2 file missing: {pc2_file}")
+        assert_true(bool(cloth.gpuxpbd.stat_stability_summary), "StabilityMonitor summary missing")
+        assert_true(bool(cloth.gpuxpbd.stat_collider_summary), "Collider topology summary missing")
+        res_attr = cloth.data.attributes.get(RESIDUAL_ATTR_NAME) or car.data.attributes.get(ATTR_STRETCH_RATIO)
+        assert_true(res_attr is not None, "Residual error attribute missing on baked cloth/carrier")
+
         print(
-            f"  [PASS] Registered/unregistered cleanly (EN + zh_HANS); "
-            f"ABI v{dinfo.abi_version} | {dinfo.device_name} | {dinfo.backend} (UMA={dinfo.uma_zero_copy})"
+            f"  [PASS] Stage 2: GN live_drop={gn_drop:.4f}m, .pc2={pc2_file.stat().st_size}B, "
+            f"stability='{cloth.gpuxpbd.stat_stability_summary}'"
         )
-    except Exception:
-        raise
 
 
-def test_2_coupled_bake_e2e() -> None:
-    print("\n=== [2/3] Full Multi-Physics Coupled Bake E2E (Waterfall + Cloth + 6-DOF Rigid + Collider + Wind) ===")
+def stage_3_hair_curves_guide_proxy_and_gn() -> None:
+    print("\n=== [3/6] Hair Curves + Groom Guide-Proxy + GPU Hair Dynamics E2E ===")
+    clear_scene()
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 12
+    scene.render.fps = 60
+
+    head = make_sphere_mesh(scene, "ScalpHeadCollider", (0.0, 0.0, 0.50), radius=0.18)
+    set_active(head)
+    assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="COLLIDER") == {"FINISHED"}, "Head collider add failed")
+
+    groom = make_hair_curves(scene, "ProxyGroom", num_strands=24, pts_per_strand=8)
+    groom.gpuxpbd.hair_preset = "WAVY_LOCKS"
+    groom.gpuxpbd.hair_use_guide_proxy = True
+    groom.gpuxpbd.hair_max_guide_curves = 8
+    groom.gpuxpbd.hair_guide_points = 8
+    groom.gpuxpbd.collider_object = head
+
+    set_active(groom)
+    assert_true(bpy.ops.gpuxpbd.add_gn_modifier(modifier_kind="HAIR") == {"FINISHED"}, "Add GPU Hair Dynamics failed")
+    hbind = find_gn_cloth_binding(groom)
+    assert_true(hbind is not None and hbind.is_hair, "GPU Hair Dynamics binding missing")
+    hbind.set_value("Substeps", 6)
+    hbind.set_value("Guide Proxy", True)
+    hbind.set_value("Max Guide Curves", 8)
+    hbind.set_value("Guide Points", 8)
+
+    scene.frame_set(1)
+    dg0 = bpy.context.evaluated_depsgraph_get()
+    c0 = groom.evaluated_get(dg0).data
+    p0 = np.empty(len(c0.points) * 3, dtype=np.float32)
+    c0.points.foreach_get("position", p0)
+    p0 = p0.reshape((-1, 3))
+
+    max_tip_disp = 0.0
+    max_root_drift = 0.0
+    for f in range(2, 11):
+        scene.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get()
+        cf = groom.evaluated_get(dg).data
+        pf = np.empty(len(cf.points) * 3, dtype=np.float32)
+        cf.points.foreach_get("position", pf)
+        pf = pf.reshape((-1, 3))
+        assert_true(bool(np.all(np.isfinite(pf))), f"Non-finite hair points at frame {f}")
+        roots_f = pf[0::8]
+        roots_0 = p0[0::8]
+        tips_f = pf[7::8]
+        tips_0 = p0[7::8]
+        max_root_drift = max(max_root_drift, float(np.linalg.norm(roots_f - roots_0, axis=1).max()))
+        max_tip_disp = max(max_tip_disp, float(np.linalg.norm(tips_f - tips_0, axis=1).max()))
+
+    close_gn_timeline_session()
+    assert_true(max_root_drift < 0.01, f"Hair roots drifted excessively: {max_root_drift:.4f}m")
+    assert_true(max_tip_disp > 0.015, f"Hair tips barely moved under gravity: {max_tip_disp:.4f}m")
+    print(
+        f"  [PASS] Stage 3: Hair Groom Guide-Proxy (24 strands -> 8 guides) | "
+        f"tip_disp={max_tip_disp:.4f}m, root_drift={max_root_drift:.5f}m, 0 NaN/Inf"
+    )
+
+
+def stage_4_liquid_dynamic_obstacle_force_rigid_openvdb() -> None:
+    print("\n=== [4/6] Liquid + Rotating Dynamic Obstacle + Force Fields + 6-DOF Rigid + OpenVDB E2E ===")
+    clear_scene()
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 16
+    scene.render.fps = 60
+
+    domain = make_domain_empty(scene, "LiquidDomain", (0.0, 0.0, 0.55), (0.85, 0.85, 0.55))
+    src = make_box_mesh(scene, "TankWater", (0.0, 0.0, 0.32), (0.35, 0.35, 0.22))
+    src.gpuxpbd.role = "FLUID_SOURCE"
+
+    # Animated rotating paddle obstacle sweeping through the tank
+    paddle = make_box_mesh(scene, "RotatingPaddle", (0.0, 0.0, 0.30), (0.28, 0.04, 0.20))
+    paddle.gpuxpbd.role = "COLLIDER"
+    paddle.gpuxpbd.collider_enabled = True
+    paddle.rotation_euler = (0.0, 0.0, 0.0)
+    paddle.keyframe_insert(data_path="rotation_euler", frame=1)
+    paddle.rotation_euler = (0.0, 0.0, math.radians(75.0))
+    paddle.keyframe_insert(data_path="rotation_euler", frame=16)
+
+    # 6-DOF dynamic rigid body floating/falling in the water
+    buoy = make_box_mesh(scene, "FloatingCube", (0.24, 0.24, 0.62), (0.09, 0.09, 0.09))
+    buoy.gpuxpbd.role = "RIGID_DYNAMIC"
+    buoy.gpuxpbd.rigid_density_ratio = 0.55
+    buoy_start_z = float(buoy.location.z)
+
+    # Blender Vortex Force Field
+    bpy.ops.object.effector_add(type="VORTEX", location=(0.0, 0.0, 0.30))
+    vortex = bpy.context.active_object
+    vortex.field.strength = 3.0
+
+    w = scene.xpbd_world
+    w.backend = "AUTO"
+    w.substeps = 4
+    w.solver_iterations = 4
+    w.fluid_domain = domain
+    w.fluid_spacing = 0.05
+
+    with tempfile.TemporaryDirectory(prefix="xpbd_liquid_paddle_") as tmpdir:
+        bpy.ops.wm.save_as_mainfile(filepath=str(Path(tmpdir) / "liquid_paddle.blend"))
+        res = bpy.ops.gpuxpbd.bake_unified_world()
+        assert_true(res == {"FINISHED"}, f"Stage 4 bake_unified_world failed: {res}")
+
+        assert_true(buoy.animation_data is not None and buoy.animation_data.action is not None, "Buoy action missing")
+        scene.frame_set(16)
+        buoy_dz = abs(float(buoy.location.z) - buoy_start_z)
+        assert_true(buoy_dz > 0.04, f"6-DOF rigid body barely moved: dz={buoy_dz:.4f}m")
+
+        liq_obj = bpy.data.objects.get(WORLD_LIQUID_OBJ_NAME)
+        assert_true(liq_obj is not None, "OpenVDB liquid object missing")
+        centroids = []
+        last_v, last_f = 0, 0
+        for f in (1, 14):
+            scene.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            ev = liq_obj.evaluated_get(dg)
+            me = ev.to_mesh()
+            try:
+                last_v, last_f = len(me.vertices), len(me.polygons)
+                assert_true(last_v > 0 and last_f > 0, f"Empty OpenVDB surface at frame {f}")
+                co = np.empty(last_v * 3, dtype=np.float32)
+                me.vertices.foreach_get("co", co)
+                pts = co.reshape((-1, 3))
+                assert_true(bool(np.all(np.isfinite(pts))), f"Non-finite liquid mesh at frame {f}")
+                centroids.append(pts.mean(axis=0))
+            finally:
+                ev.to_mesh_clear()
+
+        liq_shift = float(np.linalg.norm(centroids[1] - centroids[0]))
+        assert_true(liq_shift > 0.015, f"Liquid barely moved under rotating obstacle/vortex: shift={liq_shift:.4f}m")
+        print(
+            f"  [PASS] Stage 4: Rotating paddle + Vortex + 6-DOF Rigid (dz={buoy_dz:.4f}m) + "
+            f"OpenVDB (V={last_v}, F={last_f}, shift={liq_shift:.4f}m), 0 NaN/Inf"
+        )
+
+
+def stage_5_full_multiphysics_coupled_bake() -> None:
+    print("\n=== [5/6] Full Multi-Physics Coupled Bake E2E (Waterfall + Cloth + 6-DOF Rigid + Collider + Wind) ===")
     clear_scene()
     scene = bpy.context.scene
     objs = build_coupled_scene(scene, frame_end=18)
@@ -237,7 +547,6 @@ def test_2_coupled_bake_e2e() -> None:
         res = bpy.ops.gpuxpbd.bake_unified_world()
         assert_true(res == {"FINISHED"}, f"bake_unified_world failed: {res}")
 
-        # 1. Verify Cloth .pc2 cache & visible deflection
         cmod = cloth.modifiers.get(CACHE_MODIFIER_NAME)
         assert_true(cmod is not None and cmod.type == "MESH_CACHE", "Cloth MESH_CACHE modifier missing")
         pc2_abs = Path(bpy.path.abspath(cmod.filepath))
@@ -259,7 +568,6 @@ def test_2_coupled_bake_e2e() -> None:
                 ev_cloth.to_mesh_clear()
         assert_true(peak_y > 0.03, f"Cloth was not visibly deflected by waterfall/wind: peak_y={peak_y:.4f}m")
 
-        # 2. Verify xpbd_wetness float attribute populated (> 0)
         wet_attr = cloth.data.attributes.get(WETNESS_ATTR_NAME)
         assert_true(wet_attr is not None and wet_attr.data_type == "FLOAT", "xpbd_wetness attribute missing on cloth")
         wet_vals = np.empty(len(wet_attr.data), dtype=np.float32)
@@ -268,7 +576,6 @@ def test_2_coupled_bake_e2e() -> None:
         max_wet = float(wet_vals.max())
         assert_true(max_wet > 0.05, f"Expected xpbd_wetness > 0.05 on soaked cloth, got {max_wet:.4f}")
 
-        # 3. Verify 6-DOF Rigid Body keyframed & moved smoothly
         assert_true(
             rigid.animation_data is not None and rigid.animation_data.action is not None,
             "6-DOF rigid body action/keyframes missing after bake",
@@ -280,7 +587,6 @@ def test_2_coupled_bake_e2e() -> None:
         rigid_dz = abs(float(rigid_end_loc.z) - rigid_start_z)
         assert_true(rigid_dz > 0.05, f"6-DOF rigid body barely moved during bake: dz={rigid_dz:.4f}m")
 
-        # 4. Verify OpenVDB Liquid Display object + .pc2 cache + non-empty evaluated mesh
         liq_obj = bpy.data.objects.get(WORLD_LIQUID_OBJ_NAME)
         assert_true(liq_obj is not None, f"Missing '{WORLD_LIQUID_OBJ_NAME}' baked liquid object")
         l_cache = liq_obj.modifiers.get(CACHE_MODIFIER_NAME)
@@ -304,13 +610,13 @@ def test_2_coupled_bake_e2e() -> None:
             ev_liq.to_mesh_clear()
 
         print(
-            f"  [PASS] Unified Bake E2E: cloth_peak_y={peak_y:.4f}m, max_wetness={max_wet:.3f}, "
-            f"rigid_dz={rigid_dz:.4f}m, OpenVDB_liquid=(V={liq_verts}, F={liq_polys}), 0 NaN/Inf"
+            f"  [PASS] Stage 5: cloth_peak_y={peak_y:.4f}m, max_wetness={max_wet:.3f}, "
+            f"rigid_dz={rigid_dz:.4f}m, OpenVDB=(V={liq_verts}, F={liq_polys}), 0 NaN/Inf"
         )
 
 
-def test_3_realtime_timeline_playback_and_cleanup() -> None:
-    print("\n=== [3/3] Realtime Timeline Playback (Frames 1 -> 12) & load_pre Session Teardown ===")
+def stage_6_realtime_playback_live_drape_and_load_pre() -> None:
+    print("\n=== [6/6] Realtime Unified Timeline Playback (1->12), Live Grab/ShapeKey & load_pre Teardown ===")
     clear_scene()
     scene = bpy.context.scene
     objs = build_coupled_scene(scene, frame_end=14)
@@ -332,6 +638,7 @@ def test_3_realtime_timeline_playback_and_cleanup() -> None:
 
     liq_centroids = []
     cloth_max_disp = 0.0
+    cur_cloth = init_cloth
     for f in range(2, 13):
         scene.frame_set(f)
         cur_cloth = np.empty(len(cloth.data.vertices) * 3, dtype=np.float32)
@@ -363,14 +670,29 @@ def test_3_realtime_timeline_playback_and_cleanup() -> None:
     wet_attr.data.foreach_get("value", wvals)
     live_max_wet = float(wvals.max())
 
-    assert_true(cloth_max_disp > 0.03 and cloth_max_disp < 1.2, f"Live cloth deformation out of physical bounds: disp={cloth_max_disp:.4f}m")
-    # Verify pinned top row stayed locked to initial positions
+    assert_true(cloth_max_disp > 0.03 and cloth_max_disp < 1.2, f"Live cloth disp out of bounds: {cloth_max_disp:.4f}m")
     top_mask = init_cloth[:, 2] > 0.89
     pin_drift = float(np.linalg.norm(cur_cloth[top_mask] - init_cloth[top_mask], axis=1).max())
-    assert_true(pin_drift < 1e-3, f"Pinned cloth top edge drifted during live playback: drift={pin_drift:.5f}m")
+    assert_true(pin_drift < 1e-3, f"Pinned cloth top edge drifted: {pin_drift:.5f}m")
     assert_true(rigid_disp > 0.05, f"Live rigid body did not move: disp={rigid_disp:.4f}m")
     assert_true(liq_shift > 0.02, f"Live OpenVDB liquid did not move: shift={liq_shift:.4f}m")
     assert_true(live_max_wet > 0.05, f"Live wetness did not accumulate: max_wet={live_max_wet:.4f}")
+
+    # Verify Ctrl+LMB grab pin-override hook & Save Drape to Shape Key operator
+    live_sess = get_live_world_session(scene)
+    assert_true(live_sess is not None, "Live world session lookup failed")
+    grab_targets = np.empty((cur_cloth.shape[0], 4), dtype=np.float32)
+    grab_targets[:, :3] = cur_cloth
+    grab_targets[:, 3] = 0.0
+    grab_targets[0, 1] += 0.15
+    grab_targets[0, 3] = 1.0
+    live_sess.set_cloth_pin_override(cloth, grab_targets)
+    live_sess.step_frame(bpy.context.evaluated_depsgraph_get(), frame=13)
+    live_sess.clear_cloth_pin_overrides()
+
+    set_active(cloth)
+    assert_true(bpy.ops.gpuxpbd.save_drape_shapekey() == {"FINISHED"}, "save_drape_shapekey failed")
+    assert_true(cloth.data.shape_keys is not None and len(cloth.data.shape_keys.key_blocks) >= 2, "Shape key not created")
 
     # Verify load_pre handler tears down active session cleanly with 0 leaks
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -379,18 +701,21 @@ def test_3_realtime_timeline_playback_and_cleanup() -> None:
         f"Expected 0 active world sessions after read_factory_settings, got {active_world_session_count()}",
     )
     print(
-        f"  [PASS] Realtime Live Playback (1->12): cloth_disp={cloth_max_disp:.4f}m, "
+        f"  [PASS] Stage 6: Live Playback (1->12): cloth_disp={cloth_max_disp:.4f}m, "
         f"rigid_disp={rigid_disp:.4f}m, liq_shift={liq_shift:.4f}m, live_wet={live_max_wet:.3f}, "
-        f"load_pre_leaks=0"
+        f"grab_hook+shapekey=OK, load_pre_leaks=0"
     )
 
 
 def main() -> int:
     try:
-        test_1_registration_i18n_and_abi()
-        test_2_coupled_bake_e2e()
-        test_3_realtime_timeline_playback_and_cleanup()
-        print("\n=== ALL BLENDER 5.3 UNIFIED XPBD WORLD E2E GATES PASSED ===")
+        stage_1_registration_i18n_abi_and_zero_legacy()
+        stage_2_cloth_presets_geonodes_and_stability()
+        stage_3_hair_curves_guide_proxy_and_gn()
+        stage_4_liquid_dynamic_obstacle_force_rigid_openvdb()
+        stage_5_full_multiphysics_coupled_bake()
+        stage_6_realtime_playback_live_drape_and_load_pre()
+        print("\n=== ALL 6 BLENDER 5.3 UNIFIED XPBD WORLD v1.0 E2E STAGES PASSED ===")
         return 0
     finally:
         try:

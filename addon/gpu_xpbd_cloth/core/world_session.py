@@ -15,6 +15,12 @@ from bpy_extras.anim_utils import action_ensure_channelbag_for_slot
 from mathutils import Matrix, Quaternion, Vector
 import numpy as np
 
+from .diagnostics import (
+    BakeStabilityReport,
+    ColliderTopologyReport,
+    StabilityMonitor,
+    analyze_collider_topology,
+)
 from .extractor import (
     ClothMeshData,
     extract_cloth_topology,
@@ -25,9 +31,9 @@ from .extractor import (
     transform_points,
     world_to_local_points,
 )
-from .fluid_binding import FLUID_INACTIVE_Z
 from .fluid_scene import (
     DISPLAY_MODIFIER,
+    FLUID_INACTIVE_Z,
     _display_group,
     domain_bounds,
     extract_outflow_box,
@@ -88,6 +94,10 @@ def active_world_session_count() -> int:
     return len(_ACTIVE_WORLD_SESSIONS)
 
 
+def has_active_world_sessions() -> bool:
+    return len(_ACTIVE_WORLD_SESSIONS) > 0
+
+
 def get_live_world_session(scene: Optional[bpy.types.Scene]) -> Optional["XPBDWorldSession"]:
     if scene is None or not is_rna_alive(scene):
         return None
@@ -120,13 +130,7 @@ def close_all_world_sessions(restore_live: bool = False) -> int:
 
 
 def _is_world_generated_object(obj: Optional[bpy.types.Object]) -> bool:
-    return bool(
-        obj is None
-        or obj.get("gpuxpbd_world_liquid_result", False)
-        or obj.get("gpuxpbd_liquid_result", False)
-        or obj.get("gpuxpbd_liquid_sphere_result", False)
-        or obj.get("gpuxpbd_liquid_body_result", False)
-    )
+    return bool(obj is None or obj.get("gpuxpbd_world_liquid_result", False))
 
 
 def _set_point_float_attribute(data_block, attr_name: str, values: np.ndarray) -> None:
@@ -148,6 +152,8 @@ def _scene_fps(scene: bpy.types.Scene) -> float:
 
 
 def discover_world_entities(scene: bpy.types.Scene) -> dict[str, list[bpy.types.Object]]:
+    from ..geonodes import is_internal_carrier
+
     roster: dict[str, list[bpy.types.Object]] = {
         "CLOTH": [],
         "HAIR": [],
@@ -159,7 +165,7 @@ def discover_world_entities(scene: bpy.types.Scene) -> dict[str, list[bpy.types.
         "FORCE_FIELD": [],
     }
     for obj in scene.objects:
-        if not is_rna_alive(obj) or obj.hide_get() or _is_world_generated_object(obj):
+        if not is_rna_alive(obj) or obj.hide_get() or _is_world_generated_object(obj) or is_internal_carrier(obj):
             continue
         field_cfg = getattr(obj, "field", None)
         if field_cfg is not None and getattr(field_cfg, "type", "NONE") in (
@@ -331,6 +337,11 @@ class _ClothRecord:
     pc2_path: Optional[Path] = None
     peak_wetness: Optional[np.ndarray] = None
     last_residual: Optional[np.ndarray] = None
+    last_world_pos: Optional[np.ndarray] = None
+    stability: Optional[StabilityMonitor] = None
+    stability_report: Optional[BakeStabilityReport] = None
+    gn_binding: Optional[object] = None
+    gn_carrier: Optional[bpy.types.Object] = None
 
 
 @dataclass
@@ -339,6 +350,15 @@ class _HairRecord:
     entity_id: int
     rest_local_pos: np.ndarray
     peak_wetness: Optional[np.ndarray] = None
+    last_world_pos: Optional[np.ndarray] = None
+    stability: Optional[StabilityMonitor] = None
+    stability_report: Optional[BakeStabilityReport] = None
+    gn_binding: Optional[object] = None
+    gn_carrier: Optional[bpy.types.Object] = None
+    writer: Optional[Pc2StreamWriter] = None
+    pc2_path: Optional[Path] = None
+    guide_binding: Optional[object] = None
+    hair_stage: Optional[object] = None
 
 
 @dataclass
@@ -410,6 +430,9 @@ class XPBDWorldSession:
         self.colliders: list[_ColliderRecord] = []
         self.fluid: Optional[_FluidRecord] = None
         self._rigid_by_obj_ptr: Dict[int, _RigidRecord] = {}
+        self._cloth_by_obj_ptr: Dict[int, _ClothRecord] = {}
+        self._pin_overrides: Dict[int, np.ndarray] = {}
+        self.collider_report: Optional[ColliderTopologyReport] = None
         self._max_wetness_seen: float = 0.0
         self._last_step_ms: float = 0.0
 
@@ -419,6 +442,31 @@ class XPBDWorldSession:
     @property
     def is_open(self) -> bool:
         return self.client is not None and self.client.is_open
+
+    def get_cloth_record(self, obj: bpy.types.Object) -> Optional[_ClothRecord]:
+        if obj is None or not is_rna_alive(obj):
+            return None
+        return self._cloth_by_obj_ptr.get(obj.as_pointer())
+
+    def get_cloth_world_positions(self, obj: bpy.types.Object) -> Optional[np.ndarray]:
+        rec = self.get_cloth_record(obj)
+        if rec is None:
+            return None
+        if rec.last_world_pos is not None:
+            return rec.last_world_pos
+        return rec.mesh_data.rest_world_pos
+
+    def set_cloth_pin_override(self, obj: bpy.types.Object, pin_targets_xyzw: Optional[np.ndarray]) -> None:
+        rec = self.get_cloth_record(obj)
+        if rec is None:
+            return
+        if pin_targets_xyzw is None:
+            self._pin_overrides.pop(rec.entity_id, None)
+        else:
+            self._pin_overrides[rec.entity_id] = np.ascontiguousarray(pin_targets_xyzw, dtype=np.float32)
+
+    def clear_cloth_pin_overrides(self) -> None:
+        self._pin_overrides.clear()
 
     def _build_coupling_config(self) -> XpbdCouplingConfig:
         w = self.wcfg
@@ -776,19 +824,44 @@ class XPBDWorldSession:
                             compliance=float(getattr(cfg, "rigid_attach_compliance", 1e-6)),
                         )
 
+            from ..geonodes import ensure_gn_carrier_object, find_gn_cloth_binding, update_gn_carrier_frame
+
+            gn_bind = find_gn_cloth_binding(obj)
+            gn_car = None
+            if gn_bind is not None:
+                gn_car = ensure_gn_carrier_object(
+                    self.scene, obj, mdata.rest_world_pos, mdata.triangles, binding=gn_bind
+                )
+                update_gn_carrier_frame(gn_car, mdata.rest_world_pos, np.ones(mdata.rest_world_pos.shape[0], dtype=np.float32))
+                gn_bind.ensure_cache_active(True)
+
+            stab_mon = StabilityMonitor(
+                mdata.rest_world_pos,
+                mdata.triangles,
+                start_frame=self.first,
+                pin_weights=mdata.pin_weights,
+            )
+            stab_mon.update(self.first, mdata.rest_world_pos)
+            cfg.stat_sim_verts = int(mdata.rest_world_pos.shape[0])
+
             rec = _ClothRecord(
                 obj=obj,
                 entity_id=eid,
                 mesh_data=mdata,
                 rest_local_pos=mdata.base_local_pos.copy(),
                 peak_wetness=np.zeros(mdata.rest_world_pos.shape[0], dtype=np.float32),
+                last_world_pos=mdata.rest_world_pos.copy(),
+                stability=stab_mon,
+                gn_binding=gn_bind,
+                gn_carrier=gn_car,
             )
             if self.mode == "BAKE":
                 pc2_path = Path(bpy.path.abspath(cfg.custom_cache_path)) if cfg.custom_cache_path.strip() else default_cache_path_for_object(obj)
                 rec.pc2_path = pc2_path
                 rec.writer = Pc2StreamWriter(pc2_path, mdata.rest_world_pos.shape[0], self.first)
-                rec.writer.append_frame(mdata.base_local_pos)
+                rec.writer.append_frame(mdata.rest_world_pos if gn_car is not None else mdata.base_local_pos)
             self.cloths.append(rec)
+            self._cloth_by_obj_ptr[obj.as_pointer()] = rec
 
         # 3. Register Hair Curves
         for h_idx, obj in enumerate(roster["HAIR"]):
@@ -880,7 +953,10 @@ class XPBDWorldSession:
                 frec.live_obj = self._ensure_liquid_display_object(frec, frame0_local)
             self.fluid = frec
 
-        # 5. Register Colliders
+        # 5. Register Colliders & Run Collider Topology Diagnostics
+        diag_verts_chunks: list[np.ndarray] = []
+        diag_tris_chunks: list[np.ndarray] = []
+        diag_v_off = 0
         for obj in roster["COLLIDER"]:
             wverts, tris, _ = _extract_collider_mesh_world(obj, depsgraph)
             if wverts.shape[0] == 0 or tris.shape[0] == 0:
@@ -904,6 +980,21 @@ class XPBDWorldSession:
                     last_mw=np.asarray(ev.matrix_world, dtype=np.float32).copy(),
                 )
             )
+            diag_verts_chunks.append(wverts)
+            diag_tris_chunks.append(tris.astype(np.int64) + diag_v_off)
+            diag_v_off += int(wverts.shape[0])
+
+        comb_cv = np.vstack(diag_verts_chunks) if diag_verts_chunks else None
+        comb_ct = np.vstack(diag_tris_chunks) if diag_tris_chunks else None
+        self.collider_report = analyze_collider_topology(comb_cv, comb_ct)
+        for rec in self.cloths:
+            if is_rna_alive(rec.obj):
+                rec.obj.gpuxpbd.stat_collider_warning = bool(self.collider_report.has_warning)
+                rec.obj.gpuxpbd.stat_collider_summary = self.collider_report.summary
+        for hrec in self.hairs:
+            if is_rna_alive(hrec.obj):
+                hrec.obj.gpuxpbd.stat_collider_warning = bool(self.collider_report.has_warning)
+                hrec.obj.gpuxpbd.stat_collider_summary = self.collider_report.summary
 
         # 6. Upload Force Fields & Coupling Matrix
         fields = _extract_force_fields(self.scene, depsgraph)
@@ -927,9 +1018,13 @@ class XPBDWorldSession:
                 self.client.update_collider_mesh(crec.entity_id, wverts)
                 crec.last_mw = cur_mw.copy()
 
-        # Update animated cloth pins when pre-deformers exist
+        # Update animated cloth pins (and any active live Ctrl+LMB grab overrides)
         for rec in self.cloths:
             if not is_rna_alive(rec.obj):
+                continue
+            override = self._pin_overrides.get(rec.entity_id)
+            if override is not None:
+                self.client.update_pins(rec.entity_id, override)
                 continue
             if rec.mesh_data.has_pre_deformers and float(rec.mesh_data.pin_weights.max(initial=0.0)) > 0.0:
                 skinned = sample_cloth_skinned_world_positions(
@@ -944,7 +1039,14 @@ class XPBDWorldSession:
         self.client.set_force_fields(_extract_force_fields(self.scene, depsgraph))
         self.client.set_coupling_matrix(self._build_coupling_config())
 
-    def step_frame(self, depsgraph: bpy.types.Depsgraph, frame: Optional[int] = None) -> None:
+    def step_frame(
+        self,
+        depsgraph: bpy.types.Depsgraph,
+        frame: Optional[int] = None,
+        *,
+        substeps_override: Optional[int] = None,
+        iters_override: Optional[int] = None,
+    ) -> None:
         if self.client is None or not self.client.is_open:
             return
         self._sync_inputs_for_frame(depsgraph)
@@ -952,22 +1054,30 @@ class XPBDWorldSession:
         t0 = time.perf_counter()
         stats = self.client.step(
             dt=self.dt,
-            substeps=int(self.wcfg.substeps),
-            solver_iterations=int(self.wcfg.solver_iterations),
+            substeps=int(substeps_override if substeps_override is not None else self.wcfg.substeps),
+            solver_iterations=int(iters_override if iters_override is not None else self.wcfg.solver_iterations),
             self_collision_interval=1,
         )
         self._last_step_ms = (time.perf_counter() - t0) * 1000.0
 
         max_wet = self._max_wetness_seen
+        cur_frame = int(frame if frame is not None else (self.first + self.done))
 
         # 1. Sync Cloth outputs
+        from ..geonodes import update_gn_carrier_frame
+
         for rec in self.cloths:
             if not is_rna_alive(rec.obj):
                 continue
             world_pos = self.client.read_render_positions(rec.entity_id)
+            rec.last_world_pos = world_pos.copy()
             local_pos = world_to_local_points(world_pos, rec.obj.matrix_world)
             wet = self.client.read_wetness(rec.entity_id)
             res = self.client.read_residual_error(rec.entity_id)
+
+            if rec.stability is not None:
+                rec.stability.update(cur_frame, world_pos)
+            rec.obj.gpuxpbd.stat_last_ms = float(self._last_step_ms)
 
             if wet is not None and wet.size == rec.rest_local_pos.shape[0]:
                 if rec.peak_wetness is None:
@@ -981,7 +1091,11 @@ class XPBDWorldSession:
                 _set_point_float_attribute(rec.obj.data, RESIDUAL_ATTR_NAME, res)
 
             if self.mode == "BAKE" and rec.writer is not None:
-                rec.writer.append_frame(local_pos)
+                rec.writer.append_frame(world_pos if rec.gn_carrier is not None else local_pos)
+            elif rec.gn_carrier is not None and is_rna_alive(rec.gn_carrier):
+                update_gn_carrier_frame(rec.gn_carrier, world_pos, res)
+                if rec.gn_binding is not None:
+                    rec.gn_binding.ensure_cache_active(True)
             else:
                 me = rec.obj.data
                 if len(me.vertices) == local_pos.shape[0]:
@@ -1071,18 +1185,32 @@ class XPBDWorldSession:
         if self.mode != "BAKE" or self.published:
             return
 
-        # 1. Finalize Cloth .pc2 caches + peak wetness attributes
+        # 1. Finalize Cloth .pc2 caches + peak wetness attributes + stability report
         for rec in self.cloths:
             if rec.writer is not None:
                 rec.writer.close()
                 rec.writer = None
+            if rec.stability is not None:
+                rec.stability_report = rec.stability.finalize()
+                if is_rna_alive(rec.obj):
+                    cfg = rec.obj.gpuxpbd
+                    cfg.stat_baked_frames = int(self.done)
+                    cfg.stat_max_stretch = float(rec.stability_report.max_edge_ratio)
+                    cfg.stat_max_stretch_frame = int(rec.stability_report.max_edge_frame)
+                    cfg.stat_jitter_verts = int(rec.stability_report.jitter_verts)
+                    cfg.stat_max_jitter_mm = float(rec.stability_report.max_jitter_mm)
+                    cfg.stat_stability_passed = bool(rec.stability_report.passed)
+                    cfg.stat_stability_summary = rec.stability_report.summary
             if is_rna_alive(rec.obj) and rec.pc2_path is not None:
-                mod = ensure_mesh_cache_modifier(rec.obj, rec.pc2_path, self.first)
+                target_obj = rec.gn_carrier if (rec.gn_carrier is not None and is_rna_alive(rec.gn_carrier)) else rec.obj
+                mod = ensure_mesh_cache_modifier(target_obj, rec.pc2_path, self.first)
                 if bpy.data.is_saved and bpy.data.filepath:
                     try:
                         mod.filepath = bpy.path.relpath(str(rec.pc2_path))
                     except ValueError:
                         mod.filepath = str(rec.pc2_path)
+                if rec.gn_binding is not None:
+                    rec.gn_binding.ensure_cache_active(True)
                 if rec.peak_wetness is not None:
                     _set_point_float_attribute(rec.obj.data, WETNESS_ATTR_NAME, rec.peak_wetness)
 
