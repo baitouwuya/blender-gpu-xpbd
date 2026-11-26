@@ -15,6 +15,12 @@ from .mac_adapter import configure_macos_compute_env, world_library_filename
 
 XPBD_WORLD_ABI_VERSION = 10000
 
+XPBD_CAP_SOFT_BODY = 1 << 0
+XPBD_CAP_RIGID_JOINTS = 1 << 1
+XPBD_CAP_CLOTH_PLASTICITY = 1 << 2
+XPBD_CAP_CLOTH_TEARING = 1 << 3
+XPBD_CAP_COSSERAT_HAIR = 1 << 4
+
 XPBD_STATUS_OK = 0
 XPBD_STATUS_INVALID_ARGUMENT = -1
 XPBD_STATUS_INVALID_HANDLE = -2
@@ -27,6 +33,15 @@ XPBD_BACKEND_AUTO = 0
 XPBD_BACKEND_METAL = 1
 XPBD_BACKEND_CUDA = 2
 XPBD_BACKEND_VULKAN = 3
+
+XPBD_ENTITY_CLOTH = 1
+XPBD_ENTITY_HAIR = 2
+XPBD_ENTITY_FLUID_DOMAIN = 3
+XPBD_ENTITY_RIGID_BODY = 4
+XPBD_ENTITY_COLLIDER = 5
+XPBD_ENTITY_SOFT_BODY = 100
+XPBD_ENTITY_RIGID_JOINT = 101
+XPBD_ENTITY_GRANULAR = 102
 
 BACKEND_NAME_TO_ENUM = {
     "AUTO": XPBD_BACKEND_AUTO,
@@ -49,6 +64,12 @@ XPBD_BUFFER_RENDER_POS = 10
 XPBD_BUFFER_RESIDUAL_ERROR = 11
 XPBD_BUFFER_ACTIVE = 12
 XPBD_BUFFER_WETNESS = 13
+XPBD_BUFFER_BROKEN_CONSTRAINTS = 14
+XPBD_BUFFER_RENDER_TRIANGLES = 15
+XPBD_BUFFER_RENDER_TO_SIM = 16
+XPBD_BUFFER_ROD_ORIENTATIONS = 17
+XPBD_BUFFER_TOPOLOGY_EVENTS = 18
+XPBD_BUFFER_JOINT_STATE = 19
 
 XPBD_FORCE_GRAVITY = 1
 XPBD_FORCE_DIRECTIONAL = 2
@@ -68,6 +89,10 @@ XPBD_RIGID_SHAPE_MESH = 1
 XPBD_PHASE_CLOTH = 1 << 0
 XPBD_PHASE_HAIR = 1 << 1
 XPBD_PHASE_FLUID = 1 << 2
+XPBD_PHASE_SOFT_BODY = 1 << 3
+XPBD_PHASE_GRANULAR = 1 << 4
+XPBD_PARTICLE_ACTIVE = 1 << 8
+XPBD_PARTICLE_PINNED = 1 << 9
 XPBD_FORCE_MASK_CLOTH = XPBD_PHASE_CLOTH
 XPBD_FORCE_MASK_HAIR = XPBD_PHASE_HAIR
 XPBD_FORCE_MASK_FLUID = XPBD_PHASE_FLUID
@@ -97,6 +122,40 @@ XPBD_COUPLING_ENABLE_FLUID_CLOTH = 1 << 0
 XPBD_COUPLING_ENABLE_FLUID_HAIR = 1 << 1
 XPBD_COUPLING_ENABLE_CLOTH_RIGID = 1 << 2
 XPBD_COUPLING_ENABLE_HAIR_RIGID = 1 << 3
+XPBD_COUPLING_ENABLE_FLUID_SOFT_BODY = 1 << 4
+XPBD_COUPLING_ENABLE_SOFT_BODY_RIGID = 1 << 5
+
+XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION = 1 << 0
+XPBD_SOFT_BODY_FLAG_ENABLE_GROUND = 1 << 1
+XPBD_SOFT_BODY_FLAG_ENABLE_PINS = 1 << 2
+XPBD_SOFT_BODY_FLAG_ENABLE_FLUID_COUPLING = 1 << 3
+XPBD_SOFT_BODY_FLAG_ENABLE_RIGID_COUPLING = 1 << 4
+XPBD_SOFT_BODY_FLAG_USE_LAME = 1 << 5
+
+XPBD_CLOTH_PHASE3_FLAG_ENABLE_PLASTICITY = 1 << 0
+XPBD_CLOTH_PHASE3_FLAG_ENABLE_TEARING = 1 << 1
+XPBD_CLOTH_PHASE3_FLAG_ENABLE_TOPOLOGY_SPLIT = 1 << 2
+
+XPBD_HAIR_COSSERAT_FLAG_ENABLE = 1 << 0
+XPBD_HAIR_COSSERAT_FLAG_USE_INITIAL_ORIENTATIONS = 1 << 1
+XPBD_HAIR_COSSERAT_FLAG_USE_REST_DARBOUX = 1 << 2
+
+XPBD_RIGID_JOINT_FIXED = 0
+XPBD_RIGID_JOINT_BALL = 1
+XPBD_RIGID_JOINT_HINGE = 2
+XPBD_RIGID_JOINT_SLIDER = 3
+XPBD_RIGID_JOINT_DISTANCE = 4
+XPBD_RIGID_JOINT_GENERIC_6DOF = 5
+
+XPBD_JOINT_LIMIT_FREE = 0
+XPBD_JOINT_LIMIT_LIMITED = 1
+XPBD_JOINT_LIMIT_LOCKED = 2
+XPBD_RIGID_JOINT_FLAG_ENABLE_MOTOR = 1 << 0
+XPBD_RIGID_JOINT_FLAG_BREAKABLE = 1 << 1
+
+XPBD_TOPOLOGY_EVENT_NONE = 0
+XPBD_TOPOLOGY_EVENT_CONSTRAINT_BROKEN = 1
+XPBD_TOPOLOGY_EVENT_VERTEX_SPLIT = 2
 
 XPBD_STEP_FLAG_NONE = 0
 XPBD_STEP_FLAG_PROBE_OVERRIDE = 1 << 0
@@ -280,7 +339,7 @@ class XpbdRigidBodyGpuState(C.Structure):
 class XpbdColliderDesc(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint32),
-        ("type", C.c_int32),
+        ("type", C.c_uint32),
         ("flags", C.c_uint32),
         ("vertex_count", C.c_uint32),
         ("vertices_xyz", C.POINTER(C.c_float)),
@@ -296,7 +355,7 @@ class XpbdColliderDesc(C.Structure):
 class XpbdForceField(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint32),
-        ("type", C.c_int32),
+        ("type", C.c_uint32),
         ("flags", C.c_uint32),
         ("position", C.c_float * 3),
         ("direction", C.c_float * 3),
@@ -383,6 +442,147 @@ class XpbdWorldInfo(C.Structure):
     ]
 
 
+class XpbdSoftBodyDesc(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_uint32),
+        ("vertex_count", C.c_uint32),
+        ("tet_count", C.c_uint32),
+        ("positions_xyz", C.POINTER(C.c_float)),
+        ("velocities_xyz", C.POINTER(C.c_float)),
+        ("inverse_masses", C.POINTER(C.c_float)),
+        ("tet_indices", C.POINTER(C.c_uint32)),
+        ("surface_triangle_count", C.c_uint32),
+        ("surface_triangles", C.POINTER(C.c_uint32)),
+        ("pin_weights", C.POINTER(C.c_float)),
+        ("material_id", C.c_uint32),
+        ("reserved0", C.c_uint32),
+        ("young_modulus", C.c_float),
+        ("poisson_ratio", C.c_float),
+        ("lame_lambda", C.c_float),
+        ("lame_mu", C.c_float),
+        ("hydrostatic_compliance", C.c_float),
+        ("deviatoric_compliance", C.c_float),
+        ("volume_scale", C.c_float),
+        ("damping", C.c_float),
+        ("friction", C.c_float),
+        ("thickness", C.c_float),
+        ("reserved1", C.c_uint32 * 2),
+    ]
+
+
+class XpbdRigidJointDesc(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_uint32),
+        ("type", C.c_uint32),
+        ("reserved0", C.c_uint32),
+        ("body_a", C.c_uint32),
+        ("body_b", C.c_uint32),
+        ("local_anchor_a", C.c_float * 3),
+        ("local_anchor_b", C.c_float * 3),
+        ("local_frame_a_xyzw", C.c_float * 4),
+        ("local_frame_b_xyzw", C.c_float * 4),
+        ("linear_limit_mode", C.c_uint32 * 3),
+        ("angular_limit_mode", C.c_uint32 * 3),
+        ("linear_lower", C.c_float * 3),
+        ("linear_upper", C.c_float * 3),
+        ("angular_lower", C.c_float * 3),
+        ("angular_upper", C.c_float * 3),
+        ("compliance", C.c_float * 6),
+        ("damping", C.c_float * 6),
+        ("drive_target", C.c_float * 6),
+        ("drive_velocity", C.c_float * 6),
+        ("drive_stiffness", C.c_float * 6),
+        ("break_force", C.c_float),
+        ("break_torque", C.c_float),
+        ("reserved1", C.c_uint32 * 2),
+    ]
+
+
+class XpbdRigidJointState(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_uint32),
+        ("type", C.c_int32),
+        ("broken", C.c_uint32),
+        ("body_a", C.c_uint32),
+        ("body_b", C.c_uint32),
+        ("reserved0", C.c_uint32 * 2),
+        ("applied_impulse", C.c_float * 6),
+        ("stretch", C.c_float * 6),
+        ("linear_error", C.c_float * 3),
+        ("angular_error", C.c_float * 3),
+        ("reserved1", C.c_float * 2),
+    ]
+
+
+class XpbdClothPhase3Config(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_uint32),
+        ("stretch_yield_strain", C.c_float),
+        ("stretch_plastic_rate", C.c_float),
+        ("stretch_plastic_max", C.c_float),
+        ("bend_yield_angle", C.c_float),
+        ("bend_plastic_rate", C.c_float),
+        ("bend_plastic_max", C.c_float),
+        ("tear_stretch_threshold", C.c_float),
+        ("tear_bend_threshold", C.c_float),
+        ("max_tears_per_frame", C.c_uint32),
+        ("enable_topology_split", C.c_uint32),
+        ("reserved", C.c_uint32 * 2),
+    ]
+
+
+class XpbdHairCosseratConfig(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_uint32),
+        ("segment_count", C.c_uint32),
+        ("reserved0", C.c_uint32),
+        ("stretch_shear_compliance", C.c_float),
+        ("bend_compliance", C.c_float),
+        ("twist_compliance", C.c_float),
+        ("angular_damping", C.c_float),
+        ("frame_inertia_scale", C.c_float),
+        ("rest_twist_rate", C.c_float),
+        ("initial_orientations_xyzw", C.POINTER(C.c_float)),
+        ("rest_darboux_xyz", C.POINTER(C.c_float)),
+        ("reserved1", C.c_uint32 * 2),
+    ]
+
+
+class XpbdTopologyEvent(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("type", C.c_int32),
+        ("entity_id", C.c_uint32),
+        ("constraint_index", C.c_uint32),
+        ("topology_epoch", C.c_uint64),
+        ("flags", C.c_uint32),
+        ("vertex_a", C.c_uint32),
+        ("vertex_b", C.c_uint32),
+        ("reserved", C.c_uint32 * 2),
+    ]
+
+
+class XpbdTopologyInfo(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_uint32),
+        ("flags", C.c_uint32),
+        ("entity_id", C.c_uint32),
+        ("reserved_epoch", C.c_uint32),
+        ("topology_epoch", C.c_uint64),
+        ("pending_event_count", C.c_uint32),
+        ("broken_constraint_count", C.c_uint32),
+        ("render_vertex_count", C.c_uint32),
+        ("triangle_count", C.c_uint32),
+        ("split_vertex_count", C.c_uint32),
+        ("reserved", C.c_uint32 * 3),
+    ]
+
+
 assert C.sizeof(XpbdWorldDesc) == 48
 assert C.sizeof(XpbdClothDesc) == 192
 assert C.sizeof(XpbdHairDesc) == 136
@@ -398,6 +598,19 @@ assert C.sizeof(XpbdStepParams) == 24
 assert C.sizeof(XpbdStepStats) == 56
 assert C.sizeof(XpbdMappedView) == 32
 assert C.sizeof(XpbdWorldInfo) == 440
+assert C.sizeof(XpbdSoftBodyDesc) == 128
+assert C.sizeof(XpbdRigidJointDesc) == 288
+assert C.sizeof(XpbdRigidJointState) == 112
+assert C.sizeof(XpbdClothPhase3Config) == 56
+assert C.sizeof(XpbdHairCosseratConfig) == 64
+assert C.sizeof(XpbdTopologyEvent) == 48
+assert C.sizeof(XpbdTopologyInfo) == 56
+assert XpbdRigidJointDesc.type.offset == 8
+assert XpbdRigidJointDesc.body_a.offset == 16
+assert XpbdRigidJointState.type.offset == 8
+assert XpbdTopologyEvent.type.offset == 4
+assert XpbdTopologyInfo.reserved_epoch.offset == 12
+assert XpbdTopologyInfo.topology_epoch.offset == 16
 
 REQUIRED_WORLD_EXPORTS = (
     "xpbd_world_abi_version",
@@ -419,6 +632,19 @@ REQUIRED_WORLD_EXPORTS = (
     "xpbd_world_step",
     "xpbd_map_entity_buffer",
     "xpbd_unmap_entity_buffer",
+)
+
+PHASE3_WORLD_EXPORTS = (
+    "xpbd_world_phase3_capabilities",
+    "xpbd_add_soft_body",
+    "xpbd_add_rigid_joint",
+    "xpbd_update_rigid_joint",
+    "xpbd_get_rigid_joint_state",
+    "xpbd_configure_cloth_phase3",
+    "xpbd_configure_hair_cosserat",
+    "xpbd_get_entity_topology_info",
+    "xpbd_copy_entity_topology",
+    "xpbd_copy_entity_topology_events",
 )
 
 _CACHED_WORLD_LIB: Optional[C.CDLL] = None
@@ -511,6 +737,45 @@ def load_world_library() -> C.CDLL:
     lib.xpbd_map_entity_buffer.restype = C.c_int32
     lib.xpbd_unmap_entity_buffer.argtypes = [C.c_uint64, C.POINTER(XpbdMappedView)]
     lib.xpbd_unmap_entity_buffer.restype = None
+
+    # Phase 3 exports are optional while loading a v1.0 binary. Batch 4
+    # wires these symbols into native/core/world.cpp.
+    if hasattr(lib, "xpbd_world_phase3_capabilities"):
+        lib.xpbd_world_phase3_capabilities.argtypes = []
+        lib.xpbd_world_phase3_capabilities.restype = C.c_uint32
+    if hasattr(lib, "xpbd_add_soft_body"):
+        lib.xpbd_add_soft_body.argtypes = [C.c_uint64, C.POINTER(XpbdSoftBodyDesc)]
+        lib.xpbd_add_soft_body.restype = C.c_uint32
+    if hasattr(lib, "xpbd_add_rigid_joint"):
+        lib.xpbd_add_rigid_joint.argtypes = [C.c_uint64, C.POINTER(XpbdRigidJointDesc)]
+        lib.xpbd_add_rigid_joint.restype = C.c_uint32
+    if hasattr(lib, "xpbd_update_rigid_joint"):
+        lib.xpbd_update_rigid_joint.argtypes = [C.c_uint64, C.c_uint32, C.POINTER(XpbdRigidJointDesc)]
+        lib.xpbd_update_rigid_joint.restype = C.c_int32
+    if hasattr(lib, "xpbd_get_rigid_joint_state"):
+        lib.xpbd_get_rigid_joint_state.argtypes = [C.c_uint64, C.c_uint32, C.POINTER(XpbdRigidJointState)]
+        lib.xpbd_get_rigid_joint_state.restype = C.c_int32
+    if hasattr(lib, "xpbd_configure_cloth_phase3"):
+        lib.xpbd_configure_cloth_phase3.argtypes = [C.c_uint64, C.c_uint32, C.POINTER(XpbdClothPhase3Config)]
+        lib.xpbd_configure_cloth_phase3.restype = C.c_int32
+    if hasattr(lib, "xpbd_configure_hair_cosserat"):
+        lib.xpbd_configure_hair_cosserat.argtypes = [C.c_uint64, C.c_uint32, C.POINTER(XpbdHairCosseratConfig)]
+        lib.xpbd_configure_hair_cosserat.restype = C.c_int32
+    if hasattr(lib, "xpbd_get_entity_topology_info"):
+        lib.xpbd_get_entity_topology_info.argtypes = [C.c_uint64, C.c_uint32, C.POINTER(XpbdTopologyInfo)]
+        lib.xpbd_get_entity_topology_info.restype = C.c_int32
+    if hasattr(lib, "xpbd_copy_entity_topology"):
+        lib.xpbd_copy_entity_topology.argtypes = [
+            C.c_uint64, C.c_uint32, C.POINTER(C.c_uint32), C.c_uint32,
+            C.POINTER(C.c_uint32), C.c_uint32,
+        ]
+        lib.xpbd_copy_entity_topology.restype = C.c_int32
+    if hasattr(lib, "xpbd_copy_entity_topology_events"):
+        lib.xpbd_copy_entity_topology_events.argtypes = [
+            C.c_uint64, C.c_uint32, C.POINTER(XpbdTopologyEvent), C.c_uint32,
+            C.POINTER(C.c_uint32),
+        ]
+        lib.xpbd_copy_entity_topology_events.restype = C.c_int32
 
     _CACHED_WORLD_LIB = lib
     return lib
@@ -614,6 +879,16 @@ class XpbdWorldClient:
     def _check_status(self, rc: int, op: str) -> None:
         if rc != XPBD_STATUS_OK:
             raise RuntimeError(f"{op} failed (status={rc}): {self.last_error()}")
+
+    def _phase3_function(self, name: str):
+        fn = getattr(self._lib, name, None)
+        if fn is None:
+            raise RuntimeError(f"{name} is unavailable: the loaded native library predates the Phase 3 ABI surface")
+        return fn
+
+    def phase3_capabilities(self) -> int:
+        fn = getattr(self._lib, "xpbd_world_phase3_capabilities", None)
+        return int(fn()) if fn is not None else 0
 
     def get_info(self) -> XpbdWorldInfo:
         h = self._require_open()
@@ -775,6 +1050,143 @@ class XpbdWorldClient:
         if eid == 0:
             raise RuntimeError(f"xpbd_add_hair failed: {self.last_error()}")
         return eid
+
+    def add_soft_body(
+        self,
+        positions_xyz: np.ndarray,
+        tet_indices: np.ndarray,
+        *,
+        velocities_xyz: Optional[np.ndarray] = None,
+        inverse_masses: Optional[np.ndarray] = None,
+        surface_triangles: Optional[np.ndarray] = None,
+        pin_weights: Optional[np.ndarray] = None,
+        flags: int = 0,
+        material_id: int = 0,
+        young_modulus: float = 0.0,
+        poisson_ratio: float = 0.45,
+        lame_lambda: float = 0.0,
+        lame_mu: float = 0.0,
+        hydrostatic_compliance: float = 1e-6,
+        deviatoric_compliance: float = 1e-6,
+        volume_scale: float = 1.0,
+        damping: float = 0.05,
+        friction: float = 0.25,
+        thickness: float = 0.0035,
+    ) -> int:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_add_soft_body")
+        pos = _as_f32(positions_xyz, 3)
+        vel = _as_f32(velocities_xyz, 3)
+        inv = _as_f32(inverse_masses)
+        tets = _as_u32(tet_indices)
+        tris = _as_u32(surface_triangles)
+        pins = _as_f32(pin_weights)
+        assert pos is not None and tets is not None and pos.ndim == 2
+        tets = np.ascontiguousarray(tets.reshape(-1), dtype=np.uint32)
+        if tris is not None:
+            tris = np.ascontiguousarray(tris.reshape(-1), dtype=np.uint32)
+        desc = XpbdSoftBodyDesc()
+        desc.struct_size = C.sizeof(XpbdSoftBodyDesc)
+        desc.flags = int(flags)
+        desc.vertex_count = int(pos.shape[0])
+        desc.tet_count = int(tets.size // 4)
+        desc.positions_xyz = _ptr_f32(pos)
+        desc.velocities_xyz = _ptr_f32(vel)
+        desc.inverse_masses = _ptr_f32(inv)
+        desc.tet_indices = _ptr_u32(tets)
+        desc.surface_triangle_count = int(tris.size // 3) if tris is not None else 0
+        desc.surface_triangles = _ptr_u32(tris)
+        desc.pin_weights = _ptr_f32(pins)
+        desc.material_id = int(material_id)
+        desc.young_modulus = float(young_modulus)
+        desc.poisson_ratio = float(poisson_ratio)
+        desc.lame_lambda = float(lame_lambda)
+        desc.lame_mu = float(lame_mu)
+        desc.hydrostatic_compliance = float(hydrostatic_compliance)
+        desc.deviatoric_compliance = float(deviatoric_compliance)
+        desc.volume_scale = float(volume_scale)
+        desc.damping = float(damping)
+        desc.friction = float(friction)
+        desc.thickness = float(thickness)
+        eid = int(fn(h, C.byref(desc)))
+        if eid == 0:
+            raise RuntimeError(f"xpbd_add_soft_body failed: {self.last_error()}")
+        return eid
+
+    def add_rigid_joint(self, desc: XpbdRigidJointDesc) -> int:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_add_rigid_joint")
+        desc.struct_size = C.sizeof(XpbdRigidJointDesc)
+        eid = int(fn(h, C.byref(desc)))
+        if eid == 0:
+            raise RuntimeError(f"xpbd_add_rigid_joint failed: {self.last_error()}")
+        return eid
+
+    def update_rigid_joint(self, joint_id: int, desc: XpbdRigidJointDesc) -> None:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_update_rigid_joint")
+        desc.struct_size = C.sizeof(XpbdRigidJointDesc)
+        self._check_status(int(fn(h, int(joint_id), C.byref(desc))), "xpbd_update_rigid_joint")
+
+    def read_rigid_joint_state(self, joint_id: int) -> XpbdRigidJointState:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_get_rigid_joint_state")
+        state = XpbdRigidJointState()
+        state.struct_size = C.sizeof(XpbdRigidJointState)
+        self._check_status(int(fn(h, int(joint_id), C.byref(state))), "xpbd_get_rigid_joint_state")
+        return state
+
+    def configure_cloth_phase3(self, entity_id: int, cfg: XpbdClothPhase3Config) -> None:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_configure_cloth_phase3")
+        cfg.struct_size = C.sizeof(XpbdClothPhase3Config)
+        self._check_status(int(fn(h, int(entity_id), C.byref(cfg))), "xpbd_configure_cloth_phase3")
+
+    def configure_hair_cosserat(self, entity_id: int, cfg: XpbdHairCosseratConfig) -> None:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_configure_hair_cosserat")
+        cfg.struct_size = C.sizeof(XpbdHairCosseratConfig)
+        self._check_status(int(fn(h, int(entity_id), C.byref(cfg))), "xpbd_configure_hair_cosserat")
+
+    def get_entity_topology_info(self, entity_id: int) -> XpbdTopologyInfo:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_get_entity_topology_info")
+        info = XpbdTopologyInfo()
+        info.struct_size = C.sizeof(XpbdTopologyInfo)
+        self._check_status(int(fn(h, int(entity_id), C.byref(info))), "xpbd_get_entity_topology_info")
+        return info
+
+    def copy_entity_topology(self, entity_id: int) -> tuple[np.ndarray, np.ndarray]:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_copy_entity_topology")
+        info = self.get_entity_topology_info(entity_id)
+        triangles = np.empty(int(info.triangle_count) * 3, dtype=np.uint32)
+        render_to_sim = np.empty(int(info.render_vertex_count), dtype=np.uint32)
+        self._check_status(
+            int(fn(
+                h,
+                int(entity_id),
+                _ptr_u32(triangles),
+                int(info.triangle_count),
+                _ptr_u32(render_to_sim),
+                int(info.render_vertex_count),
+            )),
+            "xpbd_copy_entity_topology",
+        )
+        return triangles.reshape((-1, 3)), render_to_sim
+
+    def copy_entity_topology_events(self, entity_id: int) -> list[XpbdTopologyEvent]:
+        h = self._require_open()
+        fn = self._phase3_function("xpbd_copy_entity_topology_events")
+        info = self.get_entity_topology_info(entity_id)
+        capacity = max(0, int(info.pending_event_count))
+        events = (XpbdTopologyEvent * max(1, capacity))()
+        out_count = C.c_uint32(0)
+        self._check_status(
+            int(fn(h, int(entity_id), events, capacity, C.byref(out_count))),
+            "xpbd_copy_entity_topology_events",
+        )
+        return [events[i] for i in range(int(out_count.value))]
 
     def add_fluid_domain(
         self,

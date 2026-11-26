@@ -87,6 +87,14 @@ public:
         const PreparedClothHair& prepared,
         std::string& err
     );
+    bool refresh_entity_surface(
+        XpbdEntityId id,
+        uint32_t particle_offset,
+        uint32_t particle_count,
+        const core::Uint4* triangles,
+        uint32_t triangle_count,
+        std::string& err
+    );
     bool remove_entity(XpbdEntityId id);
     bool attach_particles_to_rigid(
         XpbdEntityId owner_entity,

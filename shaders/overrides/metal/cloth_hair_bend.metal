@@ -55,10 +55,39 @@ kernel void cloth_hair_solve_bend_override(
     float4 p0 = predicted[ids.x];
     float4 p1 = predicted[ids.y];
     float4 p2 = predicted[ids.z];
-    float4 p3 = predicted[ids.w];
     float w0 = max(0.0f, p0.w);
     float w1 = max(0.0f, p1.w);
     float w2 = max(0.0f, p2.w);
+    if (ids.z == ids.w) {
+        if (w0 + w1 + w2 <= 0.0f) return;
+        float r0 = rest[c].x;
+        float r1 = rest[c].y;
+        float3 chord = p1.xyz - p0.xyz;
+        float3 q = (p2.xyz - p0.xyz) - chord * r0;
+        float qlen_sq = dot(q, q);
+        if (qlen_sq <= 1e-16f) {
+            lambdas[c] = 0.0f;
+            return;
+        }
+        float inv_qlen = rsqrt(qlen_sq);
+        float qlen = qlen_sq * inv_qlen;
+        float3 n = q * inv_qlen;
+        float C = qlen - r1;
+        float3 g0 = n * (r0 - 1.0f);
+        float3 g1 = n * (-r0);
+        float3 g2 = n;
+        float denom = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
+        float alpha = max(0.0f, props[c].x) * params->inv_dt * params->inv_dt;
+        if (denom + alpha <= 1e-12f) return;
+        float lambda = lambdas[c];
+        float d_lambda = (-C - alpha * lambda) / (denom + alpha);
+        lambdas[c] = lambda + d_lambda;
+        if (w0 > 0.0f) predicted[ids.x] = float4(p0.xyz + g0 * (w0 * d_lambda), p0.w);
+        if (w1 > 0.0f) predicted[ids.y] = float4(p1.xyz + g1 * (w1 * d_lambda), p1.w);
+        if (w2 > 0.0f) predicted[ids.z] = float4(p2.xyz + g2 * (w2 * d_lambda), p2.w);
+        return;
+    }
+    float4 p3 = predicted[ids.w];
     float w3 = max(0.0f, p3.w);
     if (w0 + w1 + w2 + w3 <= 0.0f) return;
     float3 edge = p1.xyz - p0.xyz;

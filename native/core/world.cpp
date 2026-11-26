@@ -5,6 +5,8 @@
 #include "../modules/cloth_hair_module.h"
 #include "../modules/coupling_module.h"
 #include "../modules/fluid_rigid_module.h"
+#include "../modules/rigid_joint_module.h"
+#include "../modules/soft_body_module.h"
 #include "sdf_inertia.h"
 
 #include <algorithm>
@@ -152,6 +154,9 @@ XpbdWorld::~XpbdWorld() {
         active_views_.clear();
         modules_.clear();
         device_->destroy_buffer(smoke_accumulator_);
+        tet_pool_.release(device_.get());
+        rigid_joint_pool_.release(device_.get());
+        cosserat_rod_pool_.release(device_.get());
         force_field_pool_.release(device_.get());
         particles_.release(device_.get());
         rigids_.release(device_.get());
@@ -218,13 +223,19 @@ bool XpbdWorld::init(const XpbdWorldDesc& desc, std::string& err) {
     auto cloth_hair = std::make_unique<modules::ClothHairModule>();
     cloth_hair_module_ = cloth_hair.get();
     if (!register_module(std::move(cloth_hair), err)) return false;
+    auto soft_body = std::make_unique<modules::SoftBodyModule>();
+    soft_body_module_ = soft_body.get();
+    if (!register_module(std::move(soft_body), err)) return false;
     auto fluid_rigid = std::make_unique<modules::FluidRigidModule>();
     fluid_rigid_module_ = fluid_rigid.get();
     if (!register_module(std::move(fluid_rigid), err)) return false;
     auto coupling = std::make_unique<modules::CouplingModule>();
     coupling_module_ = coupling.get();
     coupling_module_->set_fluid_module(fluid_rigid_module_);
-    return register_module(std::move(coupling), err);
+    if (!register_module(std::move(coupling), err)) return false;
+    auto rigid_joint = std::make_unique<modules::RigidJointModule>();
+    rigid_joint_module_ = rigid_joint.get();
+    return register_module(std::move(rigid_joint), err);
 }
 
 bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::string& err) {
@@ -238,6 +249,9 @@ bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::
     ctx.particles = &particles_;
     ctx.rigids = &rigids_;
     ctx.constraints = &constraints_;
+    ctx.tet_pool = &tet_pool_;
+    ctx.rigid_joint_pool = &rigid_joint_pool_;
+    ctx.cosserat_rods = &cosserat_rod_pool_;
     ctx.force_field_pool = &force_field_pool_;
     ctx.shared_bvh = &shared_bvh_;
     ctx.smoke_accumulator = smoke_accumulator_;
@@ -246,6 +260,8 @@ bool XpbdWorld::register_module(std::unique_ptr<modules::IXpbdModule> mod, std::
     ctx.gravity[0] = gravity_[0];
     ctx.gravity[1] = gravity_[1];
     ctx.gravity[2] = gravity_[2];
+    ctx.topology_epoch = topology_epoch_;
+    ctx.error = &err;
     if (!mod->on_register(ctx, err)) return false;
     modules_.push_back(std::move(mod));
     return true;
@@ -384,6 +400,67 @@ XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
     return id;
 }
 
+XpbdEntityId XpbdWorld::add_soft_body(const XpbdSoftBodyDesc& desc, std::string& err) {
+    if (desc.struct_size != sizeof(XpbdSoftBodyDesc)) {
+        err = "XpbdSoftBodyDesc struct_size mismatch";
+        return 0;
+    }
+    if (!soft_body_module_) {
+        err = "Soft-body module is not registered";
+        return 0;
+    }
+    const XpbdEntityId id = next_entity_id_++;
+    uint32_t particle_offset = 0;
+    if (!soft_body_module_->add_soft_body(id, desc, particle_offset, err)) return 0;
+    EntityRecord rec{};
+    rec.id = id;
+    rec.kind = XPBD_ENTITY_SOFT_BODY;
+    rec.alive = true;
+    rec.material_id = desc.material_id;
+    rec.particle_offset = particle_offset;
+    rec.particle_count = desc.vertex_count;
+    rec.topology_epoch = topology_epoch_;
+    entities_.emplace(id, std::move(rec));
+    return id;
+}
+
+XpbdEntityId XpbdWorld::add_rigid_joint(const XpbdRigidJointDesc& desc, std::string& err) {
+    if (desc.struct_size != sizeof(XpbdRigidJointDesc)) {
+        err = "XpbdRigidJointDesc struct_size mismatch";
+        return 0;
+    }
+    if (!rigid_joint_module_) {
+        err = "Rigid-joint module is not registered";
+        return 0;
+    }
+    auto find_rigid = [&](XpbdEntityId id, uint32_t& index, const char* label) {
+        auto it = entities_.find(id);
+        if (it == entities_.end() || !it->second.alive || it->second.kind != XPBD_ENTITY_RIGID_BODY) {
+            err = std::string(label) + " must reference a live rigid-body entity";
+            return false;
+        }
+        index = it->second.rigid_index;
+        return true;
+    };
+    modules::RigidJointModule::Endpoints endpoints{};
+    if (!find_rigid(desc.body_a, endpoints.a, "body_a")) return 0;
+    if (desc.body_b == 0) {
+        endpoints.b = UINT32_MAX;
+    } else if (!find_rigid(desc.body_b, endpoints.b, "body_b")) {
+        return 0;
+    }
+    const XpbdEntityId id = next_entity_id_++;
+    const XpbdStatus st = rigid_joint_module_->add_rigid_joint(id, desc, endpoints, err);
+    if (st != XPBD_STATUS_OK) return 0;
+    EntityRecord rec{};
+    rec.id = id;
+    rec.kind = XPBD_ENTITY_RIGID_JOINT;
+    rec.alive = true;
+    rec.topology_epoch = topology_epoch_;
+    entities_.emplace(id, std::move(rec));
+    return id;
+}
+
 XpbdEntityId XpbdWorld::add_fluid_domain(const XpbdFluidDesc& desc, std::string& err) {
     if (desc.struct_size != sizeof(XpbdFluidDesc)) {
         err = "XpbdFluidDesc struct_size mismatch";
@@ -486,11 +563,26 @@ XpbdStatus XpbdWorld::remove_entity(XpbdEntityId id, std::string& err) {
         err = "Invalid entity handle " + std::to_string(id);
         return XPBD_STATUS_INVALID_HANDLE;
     }
-    it->second.alive = false;
-    if (cloth_hair_module_) cloth_hair_module_->remove_entity(id);
+    const XpbdEntityKind kind = it->second.kind;
+    std::vector<XpbdEntityId> retired_joints;
+    if (rigid_joint_module_ && (kind == XPBD_ENTITY_RIGID_BODY || kind == XPBD_ENTITY_RIGID_JOINT)) {
+        const XpbdStatus st = rigid_joint_module_->remove_entity(id, retired_joints, err);
+        if (st != XPBD_STATUS_OK) return st;
+    }
+    if (kind == XPBD_ENTITY_SOFT_BODY && soft_body_module_ && !soft_body_module_->remove_entity(id, err)) {
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    if ((kind == XPBD_ENTITY_CLOTH || kind == XPBD_ENTITY_HAIR) && cloth_hair_module_) {
+        cloth_hair_module_->remove_entity(id);
+    }
     if (fluid_rigid_module_) fluid_rigid_module_->remove_entity(id);
     if (coupling_module_) coupling_module_->remove_entity(id);
-    if (it->second.kind == XPBD_ENTITY_COLLIDER && !rebuild_shared_bvh(err)) return XPBD_STATUS_BACKEND_FAILURE;
+    if (kind == XPBD_ENTITY_COLLIDER && !rebuild_shared_bvh(err)) return XPBD_STATUS_BACKEND_FAILURE;
+    it->second.alive = false;
+    for (XpbdEntityId retired : retired_joints) {
+        auto joint_it = entities_.find(retired);
+        if (joint_it != entities_.end()) joint_it->second.alive = false;
+    }
     return XPBD_STATUS_OK;
 }
 
@@ -521,7 +613,18 @@ XpbdStatus XpbdWorld::update_pins(XpbdEntityId id, const float* targets, uint32_
         err = "Invalid pin count or null target pointer";
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
+    if (device_->active_mapping_count() > 0) {
+        err = "Cannot update pins while entity buffers are mapped";
+        return XPBD_STATUS_BUFFER_MAPPED;
+    }
     if (count == 0) return XPBD_STATUS_OK;
+    if (it->second.kind == XPBD_ENTITY_SOFT_BODY && soft_body_module_) {
+        return soft_body_module_->update_pins(id, targets, count, err) ? XPBD_STATUS_OK : XPBD_STATUS_BACKEND_FAILURE;
+    }
+    if (it->second.kind == XPBD_ENTITY_HAIR && cloth_hair_module_ &&
+        !cloth_hair_module_->on_hair_pin_targets(id, targets, count, err)) {
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
     if (!particles_.enable_pin_storage(*device_, err)) {
         return XPBD_STATUS_CAPACITY_FAILURE;
     }
@@ -597,6 +700,182 @@ XpbdStatus XpbdWorld::attach_particles_to_rigid(
     return XPBD_STATUS_OK;
 }
 
+XpbdStatus XpbdWorld::update_rigid_joint(XpbdEntityId joint_id, const XpbdRigidJointDesc& desc, std::string& err) {
+    if (desc.struct_size != sizeof(XpbdRigidJointDesc)) {
+        err = "XpbdRigidJointDesc struct_size mismatch";
+        return XPBD_STATUS_INVALID_ARGUMENT;
+    }
+    auto joint_it = entities_.find(joint_id);
+    if (joint_it == entities_.end() || !joint_it->second.alive || joint_it->second.kind != XPBD_ENTITY_RIGID_JOINT) {
+        err = "Invalid rigid-joint handle " + std::to_string(joint_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    auto find_rigid = [&](XpbdEntityId id, uint32_t& index, const char* label) {
+        auto it = entities_.find(id);
+        if (it == entities_.end() || !it->second.alive || it->second.kind != XPBD_ENTITY_RIGID_BODY) {
+            err = std::string(label) + " must reference a live rigid-body entity";
+            return false;
+        }
+        index = it->second.rigid_index;
+        return true;
+    };
+    modules::RigidJointModule::Endpoints endpoints{};
+    if (!find_rigid(desc.body_a, endpoints.a, "body_a")) return XPBD_STATUS_INVALID_HANDLE;
+    if (desc.body_b == 0) {
+        endpoints.b = UINT32_MAX;
+    } else if (!find_rigid(desc.body_b, endpoints.b, "body_b")) {
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    return rigid_joint_module_->update_rigid_joint(joint_id, desc, endpoints, err);
+}
+
+XpbdStatus XpbdWorld::get_rigid_joint_state(
+    XpbdEntityId joint_id, XpbdRigidJointState& out_state, std::string& err
+) const {
+    auto it = entities_.find(joint_id);
+    if (it == entities_.end() || !it->second.alive || it->second.kind != XPBD_ENTITY_RIGID_JOINT) {
+        err = "Invalid rigid-joint handle " + std::to_string(joint_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (!rigid_joint_module_) {
+        err = "Rigid-joint module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    return rigid_joint_module_->get_rigid_joint_state(joint_id, out_state, err);
+}
+
+XpbdStatus XpbdWorld::configure_cloth_phase3(
+    XpbdEntityId entity_id, const XpbdClothPhase3Config& cfg, std::string& err
+) {
+    auto it = entities_.find(entity_id);
+    if (it == entities_.end() || !it->second.alive || it->second.kind != XPBD_ENTITY_CLOTH) {
+        err = "Invalid cloth entity handle " + std::to_string(entity_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    return cloth_hair_module_->configure_cloth_phase3(entity_id, cfg, err);
+}
+
+XpbdStatus XpbdWorld::configure_hair_cosserat(
+    XpbdEntityId entity_id, const XpbdHairCosseratConfig& cfg, std::string& err
+) {
+    auto it = entities_.find(entity_id);
+    if (it == entities_.end() || !it->second.alive || it->second.kind != XPBD_ENTITY_HAIR) {
+        err = "Invalid hair entity handle " + std::to_string(entity_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    return cloth_hair_module_->configure_hair_cosserat(entity_id, cfg, err);
+}
+
+XpbdStatus XpbdWorld::get_entity_topology_info(
+    XpbdEntityId entity_id, XpbdTopologyInfo& out_info, std::string& err
+) const {
+    auto it = entities_.find(entity_id);
+    if (it == entities_.end() || !it->second.alive) {
+        err = "Invalid entity handle " + std::to_string(entity_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (it->second.kind == XPBD_ENTITY_RIGID_JOINT) {
+        if (!rigid_joint_module_) {
+            err = "Rigid-joint module is not registered";
+            return XPBD_STATUS_BACKEND_FAILURE;
+        }
+        out_info = {};
+        out_info.struct_size = sizeof(XpbdTopologyInfo);
+        out_info.entity_id = entity_id;
+        out_info.topology_epoch = it->second.topology_epoch;
+        uint32_t event_count = 0u;
+        for (const auto& event : rigid_joint_module_->break_events()) {
+            if (event.entity_id == entity_id) ++event_count;
+        }
+        out_info.pending_event_count = event_count;
+        XpbdRigidJointState js{};
+        std::string ignored;
+        if (rigid_joint_module_->get_rigid_joint_state(entity_id, js, ignored) == XPBD_STATUS_OK && js.broken) {
+            out_info.broken_constraint_count = 1u;
+        }
+        return XPBD_STATUS_OK;
+    }
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    return cloth_hair_module_->get_entity_topology_info(entity_id, out_info, err);
+}
+
+XpbdStatus XpbdWorld::copy_entity_topology(
+    XpbdEntityId entity_id,
+    uint32_t* out_triangles,
+    uint32_t max_triangles,
+    uint32_t* out_render_to_sim_map,
+    uint32_t max_render_verts,
+    std::string& err
+) const {
+    auto it = entities_.find(entity_id);
+    if (it == entities_.end() || !it->second.alive) {
+        err = "Invalid entity handle " + std::to_string(entity_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    return cloth_hair_module_->copy_entity_topology(
+        entity_id, out_triangles, max_triangles, out_render_to_sim_map, max_render_verts, err);
+}
+
+XpbdStatus XpbdWorld::copy_entity_topology_events(
+    XpbdEntityId entity_id,
+    XpbdTopologyEvent* out_events,
+    uint32_t max_events,
+    uint32_t* out_event_count,
+    std::string& err
+) const {
+    auto it = entities_.find(entity_id);
+    if (it == entities_.end() || !it->second.alive) {
+        err = "Invalid entity handle " + std::to_string(entity_id);
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    if (it->second.kind == XPBD_ENTITY_RIGID_JOINT) {
+        if (!rigid_joint_module_) {
+            err = "Rigid-joint module is not registered";
+            return XPBD_STATUS_BACKEND_FAILURE;
+        }
+        std::vector<XpbdTopologyEvent> matching;
+        for (const auto& event : rigid_joint_module_->break_events()) {
+            if (event.entity_id != entity_id) continue;
+            matching.push_back(event);
+        }
+        if (!out_event_count || max_events < matching.size() || (!out_events && !matching.empty())) {
+            err = "Insufficient event output span";
+            return XPBD_STATUS_INVALID_ARGUMENT;
+        }
+        for (auto event : matching) {
+            event.topology_epoch = it->second.topology_epoch;
+            *out_events++ = event;
+        }
+        *out_event_count = static_cast<uint32_t>(matching.size());
+        return XPBD_STATUS_OK;
+    }
+    if (!cloth_hair_module_) {
+        err = "Cloth/Hair module is not registered";
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    return cloth_hair_module_->copy_entity_topology_events(entity_id, out_events, max_events, out_event_count, err);
+}
+
+uint32_t XpbdWorld::phase3_capabilities() const {
+    return XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY |
+           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR;
+}
+
 XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stats, std::string& err) {
     if (params.struct_size != sizeof(XpbdStepParams)) {
         err = "XpbdStepParams struct_size mismatch";
@@ -619,6 +898,9 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.particles = &particles_;
     ctx.rigids = &rigids_;
     ctx.constraints = &constraints_;
+    ctx.tet_pool = &tet_pool_;
+    ctx.rigid_joint_pool = &rigid_joint_pool_;
+    ctx.cosserat_rods = &cosserat_rod_pool_;
     ctx.force_field_pool = &force_field_pool_;
     ctx.shared_bvh = &shared_bvh_;
     ctx.smoke_accumulator = smoke_accumulator_;
@@ -634,7 +916,12 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     ctx.substep_count = substeps;
     ctx.self_collision_interval = std::max<uint32_t>(1u, params.self_collision_interval);
     ctx.frame_index = frame_index_;
+    ctx.topology_epoch = topology_epoch_;
+    ctx.error = &err;
 
+    if (rigid_joint_module_ && !rigid_joint_module_->prepare_frame(err)) {
+        return XPBD_STATUS_BACKEND_FAILURE;
+    }
     if (!batch_->begin(err)) return XPBD_STATUS_BACKEND_FAILURE;
 
     if (rhi_diagnostic) {
@@ -658,6 +945,9 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
                 }
             }
             for (auto& mod : modules_) {
+                if (!mod->on_substep_finish(ctx, *batch_)) return XPBD_STATUS_BACKEND_FAILURE;
+            }
+            for (auto& mod : modules_) {
                 if (!mod->on_post_vel(ctx, err)) return XPBD_STATUS_BACKEND_FAILURE;
             }
         }
@@ -668,6 +958,54 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
     }
 
     if (!batch_->submit_and_wait(err)) return XPBD_STATUS_BACKEND_FAILURE;
+
+    for (auto& mod : modules_) {
+        if (!mod->on_frame_post_submit(ctx)) return XPBD_STATUS_BACKEND_FAILURE;
+    }
+    topology_epoch_ = ctx.topology_epoch;
+
+    if (rigid_joint_module_) {
+        const auto& breaks = rigid_joint_module_->break_events();
+        if (!breaks.empty()) {
+            if (ctx.topology_epoch == UINT64_MAX) {
+                err = "Topology epoch overflow while publishing rigid-joint breaks";
+                return XPBD_STATUS_BACKEND_FAILURE;
+            }
+            topology_epoch_ = ++ctx.topology_epoch;
+            for (const auto& event : breaks) {
+                auto it = entities_.find(event.entity_id);
+                if (it != entities_.end()) it->second.topology_epoch = topology_epoch_;
+            }
+        }
+    }
+
+    if (cloth_hair_module_) {
+        for (auto& [id, rec] : entities_) {
+            if (!rec.alive || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
+                !cloth_hair_module_->has_entity(id)) {
+                continue;
+            }
+            const auto& state = cloth_hair_module_->entity_state(id);
+            const bool topology_changed = rec.particle_offset != state.particle_offset ||
+                                          rec.particle_count != state.particle_count ||
+                                          rec.topology_epoch != state.epoch;
+            rec.particle_offset = state.particle_offset;
+            rec.particle_count = state.particle_count;
+            rec.topology_epoch = state.epoch;
+            if (topology_changed && coupling_module_) {
+                const auto triangles = cloth_hair_module_->surface_triangles(id);
+                if (!coupling_module_->refresh_entity_surface(
+                        id,
+                        state.particle_offset,
+                        state.particle_count,
+                        triangles.data(),
+                        static_cast<uint32_t>(triangles.size()),
+                        err)) {
+                    return XPBD_STATUS_BACKEND_FAILURE;
+                }
+            }
+        }
+    }
 
     frame_index_++;
 
@@ -771,10 +1109,20 @@ XpbdStatus XpbdWorld::map_entity_buffer(
             if (err.empty()) err = "Requested wetness semantic requires an active Coupling entity";
             return XPBD_STATUS_INVALID_ARGUMENT;
         }
-    } else if (sem == XPBD_BUFFER_RENDER_POS || sem == XPBD_BUFFER_RESIDUAL_ERROR) {
+    } else if (sem == XPBD_BUFFER_RENDER_POS || sem == XPBD_BUFFER_RENDER_TO_SIM) {
+        if (rec.kind == XPBD_ENTITY_SOFT_BODY && soft_body_module_ &&
+            soft_body_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
+            // Soft-body render storage is owned by SoftBodyModule.
+        } else if (!cloth_hair_module_ || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
+            !cloth_hair_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
+            if (err.empty()) err = "Requested render semantic requires a Cloth/Hair or SoftBody entity";
+            return XPBD_STATUS_INVALID_ARGUMENT;
+        }
+    } else if (sem == XPBD_BUFFER_RESIDUAL_ERROR || sem == XPBD_BUFFER_ROD_ORIENTATIONS ||
+               sem == XPBD_BUFFER_BROKEN_CONSTRAINTS || sem == XPBD_BUFFER_RENDER_TRIANGLES) {
         if (!cloth_hair_module_ || (rec.kind != XPBD_ENTITY_CLOTH && rec.kind != XPBD_ENTITY_HAIR) ||
             !cloth_hair_module_->map_buffer(id, sem, buf, byte_off, byte_size, stride, err)) {
-            if (err.empty()) err = "Requested render semantic requires a Cloth/Hair entity";
+            if (err.empty()) err = "Requested Phase 3 semantic requires a Cloth/Hair entity";
             return XPBD_STATUS_INVALID_ARGUMENT;
         }
     } else if (sem == XPBD_BUFFER_RIGID_STATE) {
@@ -838,6 +1186,11 @@ extern "C" {
 
 XPBD_WORLD_API uint32_t xpbd_world_abi_version(void) {
     return XPBD_WORLD_ABI_VERSION;
+}
+
+XPBD_WORLD_API uint32_t xpbd_world_phase3_capabilities(void) {
+    return XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY |
+           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR;
 }
 
 XPBD_WORLD_API const char* xpbd_world_last_error(void) {
@@ -960,6 +1313,32 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_collider(XpbdWorldHandle handle, const Xpbd
     return id;
 }
 
+XPBD_WORLD_API XpbdEntityId xpbd_add_soft_body(XpbdWorldHandle handle, const XpbdSoftBodyDesc* desc) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !desc) {
+        set_last_error(!w ? "xpbd_add_soft_body: invalid world handle" : "xpbd_add_soft_body: null desc");
+        return 0;
+    }
+    std::string err;
+    const XpbdEntityId id = w->add_soft_body(*desc, err);
+    if (id == 0) set_last_error(err);
+    return id;
+}
+
+XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_joint(XpbdWorldHandle handle, const XpbdRigidJointDesc* desc) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !desc) {
+        set_last_error(!w ? "xpbd_add_rigid_joint: invalid world handle" : "xpbd_add_rigid_joint: null desc");
+        return 0;
+    }
+    std::string err;
+    const XpbdEntityId id = w->add_rigid_joint(*desc, err);
+    if (id == 0) set_last_error(err);
+    return id;
+}
+
 XPBD_WORLD_API XpbdStatus xpbd_remove_entity(XpbdWorldHandle handle, XpbdEntityId id) {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
@@ -995,6 +1374,122 @@ XPBD_WORLD_API XpbdStatus xpbd_update_pins(XpbdWorldHandle handle, XpbdEntityId 
     }
     std::string err;
     const XpbdStatus st = w->update_pins(id, targets, count, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_update_rigid_joint(
+    XpbdWorldHandle handle, XpbdEntityId joint_id, const XpbdRigidJointDesc* desc
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !desc) {
+        set_last_error(!w ? "xpbd_update_rigid_joint: invalid world handle" : "xpbd_update_rigid_joint: null desc");
+        return !w ? XPBD_STATUS_INVALID_HANDLE : XPBD_STATUS_INVALID_ARGUMENT;
+    }
+    std::string err;
+    const XpbdStatus st = w->update_rigid_joint(joint_id, *desc, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_get_rigid_joint_state(
+    XpbdWorldHandle handle, XpbdEntityId joint_id, XpbdRigidJointState* out_state
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !out_state) {
+        set_last_error(!w ? "xpbd_get_rigid_joint_state: invalid world handle" : "xpbd_get_rigid_joint_state: null out_state");
+        return !w ? XPBD_STATUS_INVALID_HANDLE : XPBD_STATUS_INVALID_ARGUMENT;
+    }
+    std::string err;
+    const XpbdStatus st = w->get_rigid_joint_state(joint_id, *out_state, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_configure_cloth_phase3(
+    XpbdWorldHandle handle, XpbdEntityId entity_id, const XpbdClothPhase3Config* cfg
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !cfg) {
+        set_last_error(!w ? "xpbd_configure_cloth_phase3: invalid world handle" : "xpbd_configure_cloth_phase3: null cfg");
+        return !w ? XPBD_STATUS_INVALID_HANDLE : XPBD_STATUS_INVALID_ARGUMENT;
+    }
+    std::string err;
+    const XpbdStatus st = w->configure_cloth_phase3(entity_id, *cfg, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_configure_hair_cosserat(
+    XpbdWorldHandle handle, XpbdEntityId entity_id, const XpbdHairCosseratConfig* cfg
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !cfg) {
+        set_last_error(!w ? "xpbd_configure_hair_cosserat: invalid world handle" : "xpbd_configure_hair_cosserat: null cfg");
+        return !w ? XPBD_STATUS_INVALID_HANDLE : XPBD_STATUS_INVALID_ARGUMENT;
+    }
+    std::string err;
+    const XpbdStatus st = w->configure_hair_cosserat(entity_id, *cfg, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_get_entity_topology_info(
+    XpbdWorldHandle handle, XpbdEntityId entity_id, XpbdTopologyInfo* out_info
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w || !out_info) {
+        set_last_error(!w ? "xpbd_get_entity_topology_info: invalid world handle" : "xpbd_get_entity_topology_info: null out_info");
+        return !w ? XPBD_STATUS_INVALID_HANDLE : XPBD_STATUS_INVALID_ARGUMENT;
+    }
+    std::string err;
+    const XpbdStatus st = w->get_entity_topology_info(entity_id, *out_info, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology(
+    XpbdWorldHandle handle,
+    XpbdEntityId entity_id,
+    uint32_t* out_triangles,
+    uint32_t max_triangles,
+    uint32_t* out_render_to_sim_map,
+    uint32_t max_render_verts
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w) {
+        set_last_error("xpbd_copy_entity_topology: invalid world handle");
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    std::string err;
+    const XpbdStatus st = w->copy_entity_topology(
+        entity_id, out_triangles, max_triangles, out_render_to_sim_map, max_render_verts, err);
+    if (st != XPBD_STATUS_OK) set_last_error(err);
+    return st;
+}
+
+XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology_events(
+    XpbdWorldHandle handle,
+    XpbdEntityId entity_id,
+    XpbdTopologyEvent* out_events,
+    uint32_t max_events,
+    uint32_t* out_event_count
+) {
+    clear_last_error();
+    XpbdWorld* w = lookup_world(handle);
+    if (!w) {
+        set_last_error("xpbd_copy_entity_topology_events: invalid world handle");
+        return XPBD_STATUS_INVALID_HANDLE;
+    }
+    std::string err;
+    const XpbdStatus st = w->copy_entity_topology_events(
+        entity_id, out_events, max_events, out_event_count, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
 }

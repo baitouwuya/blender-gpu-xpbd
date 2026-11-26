@@ -23,6 +23,16 @@ extern "C" {
 
 #define XPBD_WORLD_ABI_VERSION 10000u
 
+// Phase 3 is an additive capability surface.  The v1.0 ABI remains 10000 and
+// all Phase 3 descriptors use new entry points with their own struct_size.
+enum {
+    XPBD_CAP_SOFT_BODY = 1u << 0,
+    XPBD_CAP_RIGID_JOINTS = 1u << 1,
+    XPBD_CAP_CLOTH_PLASTICITY = 1u << 2,
+    XPBD_CAP_CLOTH_TEARING = 1u << 3,
+    XPBD_CAP_COSSERAT_HAIR = 1u << 4,
+};
+
 typedef uint64_t XpbdWorldHandle;
 typedef uint32_t XpbdEntityId;
 typedef uint32_t XpbdMappingToken;
@@ -70,6 +80,12 @@ typedef enum XpbdBufferSemantic {
     XPBD_BUFFER_RESIDUAL_ERROR = 11,
     XPBD_BUFFER_ACTIVE = 12,
     XPBD_BUFFER_WETNESS = 13,
+    XPBD_BUFFER_BROKEN_CONSTRAINTS = 14,
+    XPBD_BUFFER_RENDER_TRIANGLES = 15,
+    XPBD_BUFFER_RENDER_TO_SIM = 16,
+    XPBD_BUFFER_ROD_ORIENTATIONS = 17,
+    XPBD_BUFFER_TOPOLOGY_EVENTS = 18,
+    XPBD_BUFFER_JOINT_STATE = 19,
 } XpbdBufferSemantic;
 
 typedef enum XpbdForceFieldType {
@@ -148,6 +164,29 @@ enum {
     XPBD_COUPLING_ENABLE_FLUID_HAIR = 1u << 1,
     XPBD_COUPLING_ENABLE_CLOTH_RIGID = 1u << 2,
     XPBD_COUPLING_ENABLE_HAIR_RIGID = 1u << 3,
+    XPBD_COUPLING_ENABLE_FLUID_SOFT_BODY = 1u << 4,
+    XPBD_COUPLING_ENABLE_SOFT_BODY_RIGID = 1u << 5,
+};
+
+enum {
+    XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION = 1u << 0,
+    XPBD_SOFT_BODY_FLAG_ENABLE_GROUND = 1u << 1,
+    XPBD_SOFT_BODY_FLAG_ENABLE_PINS = 1u << 2,
+    XPBD_SOFT_BODY_FLAG_ENABLE_FLUID_COUPLING = 1u << 3,
+    XPBD_SOFT_BODY_FLAG_ENABLE_RIGID_COUPLING = 1u << 4,
+    XPBD_SOFT_BODY_FLAG_USE_LAME = 1u << 5,
+};
+
+enum {
+    XPBD_CLOTH_PHASE3_FLAG_ENABLE_PLASTICITY = 1u << 0,
+    XPBD_CLOTH_PHASE3_FLAG_ENABLE_TEARING = 1u << 1,
+    XPBD_CLOTH_PHASE3_FLAG_ENABLE_TOPOLOGY_SPLIT = 1u << 2,
+};
+
+enum {
+    XPBD_HAIR_COSSERAT_FLAG_ENABLE = 1u << 0,
+    XPBD_HAIR_COSSERAT_FLAG_USE_INITIAL_ORIENTATIONS = 1u << 1,
+    XPBD_HAIR_COSSERAT_FLAG_USE_REST_DARBOUX = 1u << 2,
 };
 
 // Step flags
@@ -385,10 +424,164 @@ typedef struct XpbdWorldInfo {
     char archive_path[256];
 } XpbdWorldInfo;
 
+typedef enum XpbdRigidJointType {
+    XPBD_RIGID_JOINT_FIXED = 0,
+    XPBD_RIGID_JOINT_BALL = 1,
+    XPBD_RIGID_JOINT_HINGE = 2,
+    XPBD_RIGID_JOINT_SLIDER = 3,
+    XPBD_RIGID_JOINT_DISTANCE = 4,
+    XPBD_RIGID_JOINT_GENERIC_6DOF = 5,
+} XpbdRigidJointType;
+
+typedef enum XpbdRigidJointLimitMode {
+    XPBD_JOINT_LIMIT_FREE = 0,
+    XPBD_JOINT_LIMIT_LIMITED = 1,
+    XPBD_JOINT_LIMIT_LOCKED = 2,
+} XpbdRigidJointLimitMode;
+
+enum {
+    XPBD_RIGID_JOINT_FLAG_ENABLE_MOTOR = 1u << 0,
+    XPBD_RIGID_JOINT_FLAG_BREAKABLE = 1u << 1,
+};
+
+typedef struct XpbdSoftBodyDesc {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t vertex_count;
+    uint32_t tet_count;
+    const float* positions_xyz;
+    const float* velocities_xyz;
+    const float* inverse_masses;
+    const uint32_t* tet_indices;
+    uint32_t surface_triangle_count;
+    const uint32_t* surface_triangles;
+    const float* pin_weights;
+    uint32_t material_id;
+    uint32_t reserved0;
+    float young_modulus;
+    float poisson_ratio;
+    float lame_lambda;
+    float lame_mu;
+    float hydrostatic_compliance;
+    float deviatoric_compliance;
+    float volume_scale;
+    float damping;
+    float friction;
+    float thickness;
+    uint32_t reserved1[2];
+} XpbdSoftBodyDesc;
+
+typedef struct XpbdRigidJointDesc {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t type; // XpbdRigidJointType wire value
+    uint32_t reserved0;
+    XpbdEntityId body_a;
+    XpbdEntityId body_b;
+    float local_anchor_a[3];
+    float local_anchor_b[3];
+    float local_frame_a_xyzw[4];
+    float local_frame_b_xyzw[4];
+    uint32_t linear_limit_mode[3];
+    uint32_t angular_limit_mode[3];
+    float linear_lower[3];
+    float linear_upper[3];
+    float angular_lower[3];
+    float angular_upper[3];
+    float compliance[6];
+    float damping[6];
+    float drive_target[6];
+    float drive_velocity[6];
+    float drive_stiffness[6];
+    float break_force;
+    float break_torque;
+    uint32_t reserved1[2];
+} XpbdRigidJointDesc;
+
+typedef struct XpbdRigidJointState {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t type; // XpbdRigidJointType wire value
+    uint32_t broken;
+    XpbdEntityId body_a;
+    XpbdEntityId body_b;
+    uint32_t reserved0[2];
+    float applied_impulse[6];
+    float stretch[6];
+    float linear_error[3];
+    float angular_error[3];
+    float reserved1[2];
+} XpbdRigidJointState;
+
+typedef struct XpbdClothPhase3Config {
+    uint32_t struct_size;
+    uint32_t flags;
+    float stretch_yield_strain;
+    float stretch_plastic_rate;
+    float stretch_plastic_max;
+    float bend_yield_angle;
+    float bend_plastic_rate;
+    float bend_plastic_max;
+    float tear_stretch_threshold;
+    float tear_bend_threshold;
+    uint32_t max_tears_per_frame;
+    uint32_t enable_topology_split;
+    uint32_t reserved[2];
+} XpbdClothPhase3Config;
+
+typedef struct XpbdHairCosseratConfig {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t segment_count;
+    uint32_t reserved0;
+    float stretch_shear_compliance;
+    float bend_compliance;
+    float twist_compliance;
+    float angular_damping;
+    float frame_inertia_scale;
+    float rest_twist_rate;
+    const float* initial_orientations_xyzw;
+    const float* rest_darboux_xyz;
+    uint32_t reserved1[2];
+} XpbdHairCosseratConfig;
+
+typedef enum XpbdTopologyEventType {
+    XPBD_TOPOLOGY_EVENT_NONE = 0,
+    XPBD_TOPOLOGY_EVENT_CONSTRAINT_BROKEN = 1,
+    XPBD_TOPOLOGY_EVENT_VERTEX_SPLIT = 2,
+} XpbdTopologyEventType;
+
+typedef struct XpbdTopologyEvent {
+    uint32_t struct_size;
+    uint32_t type; // XpbdTopologyEventType wire value
+    XpbdEntityId entity_id;
+    uint32_t constraint_index;
+    uint64_t topology_epoch;
+    uint32_t flags;
+    uint32_t vertex_a;
+    uint32_t vertex_b;
+    uint32_t reserved[2];
+} XpbdTopologyEvent;
+
+typedef struct XpbdTopologyInfo {
+    uint32_t struct_size;
+    uint32_t flags;
+    XpbdEntityId entity_id;
+    uint32_t reserved_epoch; // explicit pad before the 64-bit epoch
+    uint64_t topology_epoch;
+    uint32_t pending_event_count;
+    uint32_t broken_constraint_count;
+    uint32_t render_vertex_count;
+    uint32_t triangle_count;
+    uint32_t split_vertex_count;
+    uint32_t reserved[3];
+} XpbdTopologyInfo;
+
 // 1. World lifecycle & diagnostics
 XPBD_WORLD_API XpbdWorldHandle xpbd_world_create(const XpbdWorldDesc* desc);
 XPBD_WORLD_API void            xpbd_world_destroy(XpbdWorldHandle world);
 XPBD_WORLD_API uint32_t        xpbd_world_abi_version(void);
+XPBD_WORLD_API uint32_t        xpbd_world_phase3_capabilities(void);
 XPBD_WORLD_API const char*     xpbd_world_last_error(void);
 XPBD_WORLD_API XpbdStatus      xpbd_world_get_info(XpbdWorldHandle world, XpbdWorldInfo* out_info);
 
@@ -415,6 +608,30 @@ XPBD_WORLD_API XpbdStatus xpbd_attach_particles_to_rigid(
     float compliance
 );
 XPBD_WORLD_API XpbdStatus xpbd_world_step(XpbdWorldHandle world, const XpbdStepParams* step, XpbdStepStats* out_stats);
+
+// 5. Additive Phase 3 descriptors and topology inspection.
+XPBD_WORLD_API XpbdEntityId xpbd_add_soft_body(XpbdWorldHandle world, const XpbdSoftBodyDesc* desc);
+XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_joint(XpbdWorldHandle world, const XpbdRigidJointDesc* desc);
+XPBD_WORLD_API XpbdStatus xpbd_update_rigid_joint(XpbdWorldHandle world, XpbdEntityId joint_id, const XpbdRigidJointDesc* desc);
+XPBD_WORLD_API XpbdStatus xpbd_get_rigid_joint_state(XpbdWorldHandle world, XpbdEntityId joint_id, XpbdRigidJointState* out_state);
+XPBD_WORLD_API XpbdStatus xpbd_configure_cloth_phase3(XpbdWorldHandle world, XpbdEntityId entity_id, const XpbdClothPhase3Config* cfg);
+XPBD_WORLD_API XpbdStatus xpbd_configure_hair_cosserat(XpbdWorldHandle world, XpbdEntityId entity_id, const XpbdHairCosseratConfig* cfg);
+XPBD_WORLD_API XpbdStatus xpbd_get_entity_topology_info(XpbdWorldHandle world, XpbdEntityId entity_id, XpbdTopologyInfo* out_info);
+XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology(
+    XpbdWorldHandle world,
+    XpbdEntityId entity_id,
+    uint32_t* out_triangles,
+    uint32_t max_triangles,
+    uint32_t* out_render_to_sim_map,
+    uint32_t max_render_verts
+);
+XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology_events(
+    XpbdWorldHandle world,
+    XpbdEntityId entity_id,
+    XpbdTopologyEvent* out_events,
+    uint32_t max_events,
+    uint32_t* out_event_count
+);
 
 // 4. Zero-copy / staging mapped views (with lifetime guard)
 XPBD_WORLD_API XpbdStatus xpbd_map_entity_buffer(XpbdWorldHandle world, XpbdEntityId id, XpbdBufferSemantic semantic, XpbdMappedView* out_view);
@@ -443,6 +660,16 @@ static_assert(std::is_standard_layout_v<XpbdStepParams>);
 static_assert(std::is_standard_layout_v<XpbdStepStats>);
 static_assert(std::is_standard_layout_v<XpbdMappedView>);
 static_assert(std::is_standard_layout_v<XpbdWorldInfo>);
+static_assert(std::is_standard_layout_v<XpbdSoftBodyDesc>);
+static_assert(std::is_standard_layout_v<XpbdRigidJointDesc>);
+static_assert(std::is_standard_layout_v<XpbdRigidJointState>);
+static_assert(std::is_standard_layout_v<XpbdClothPhase3Config>);
+static_assert(std::is_standard_layout_v<XpbdHairCosseratConfig>);
+static_assert(std::is_standard_layout_v<XpbdTopologyEvent>);
+static_assert(std::is_standard_layout_v<XpbdTopologyInfo>);
+static_assert(sizeof(XpbdRigidJointType) == 4);
+static_assert(sizeof(XpbdRigidJointLimitMode) == 4);
+static_assert(sizeof(XpbdTopologyEventType) == 4);
 
 static_assert(offsetof(XpbdClothDesc, positions_xyz) == 16);
 static_assert(offsetof(XpbdHairDesc, positions_xyz) == 16);
@@ -465,4 +692,32 @@ static_assert(sizeof(XpbdStepParams) == 24);
 static_assert(sizeof(XpbdStepStats) == 56);
 static_assert(sizeof(XpbdMappedView) == 32);
 static_assert(sizeof(XpbdWorldInfo) == 440);
+static_assert(offsetof(XpbdSoftBodyDesc, positions_xyz) == 16);
+static_assert(offsetof(XpbdSoftBodyDesc, tet_indices) == 40);
+static_assert(offsetof(XpbdSoftBodyDesc, surface_triangles) == 56);
+static_assert(sizeof(XpbdSoftBodyDesc) == 128);
+static_assert(offsetof(XpbdRigidJointDesc, type) == 8);
+static_assert(offsetof(XpbdRigidJointDesc, body_a) == 16);
+static_assert(offsetof(XpbdRigidJointDesc, local_anchor_a) == 24);
+static_assert(offsetof(XpbdRigidJointDesc, local_frame_a_xyzw) == 48);
+static_assert(offsetof(XpbdRigidJointDesc, linear_limit_mode) == 80);
+static_assert(offsetof(XpbdRigidJointDesc, compliance) == 152);
+static_assert(offsetof(XpbdRigidJointDesc, break_force) == 272);
+static_assert(sizeof(XpbdRigidJointDesc) == 288);
+static_assert(offsetof(XpbdRigidJointState, type) == 8);
+static_assert(offsetof(XpbdRigidJointState, applied_impulse) == 32);
+static_assert(offsetof(XpbdRigidJointState, stretch) == 56);
+static_assert(sizeof(XpbdRigidJointState) == 112);
+static_assert(offsetof(XpbdClothPhase3Config, stretch_yield_strain) == 8);
+static_assert(sizeof(XpbdClothPhase3Config) == 56);
+static_assert(offsetof(XpbdHairCosseratConfig, initial_orientations_xyzw) == 40);
+static_assert(offsetof(XpbdHairCosseratConfig, rest_darboux_xyz) == 48);
+static_assert(sizeof(XpbdHairCosseratConfig) == 64);
+static_assert(offsetof(XpbdTopologyEvent, type) == 4);
+static_assert(offsetof(XpbdTopologyEvent, entity_id) == 8);
+static_assert(offsetof(XpbdTopologyEvent, topology_epoch) == 16);
+static_assert(sizeof(XpbdTopologyEvent) == 48);
+static_assert(offsetof(XpbdTopologyInfo, reserved_epoch) == 12);
+static_assert(offsetof(XpbdTopologyInfo, topology_epoch) == 16);
+static_assert(sizeof(XpbdTopologyInfo) == 56);
 #endif

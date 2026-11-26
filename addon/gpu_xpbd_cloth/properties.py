@@ -5,6 +5,8 @@ Blender 5.3 RNA PropertyGroups for Unified GPU XPBD World Solver (v1.0.0).
 
 from __future__ import annotations
 
+import math
+
 import bpy
 from bpy.props import (
     BoolProperty,
@@ -30,7 +32,24 @@ ROLE_ENUM_ITEMS = [
     ("FLUID_INFLOW", "Fluid Inflow", "Nozzle mesh continuously emitting fluid particles in Unified XPBD World"),
     ("FLUID_OUTFLOW", "Fluid Outflow", "Mesh or Empty drain region absorbing fluid particles in Unified XPBD World"),
     ("RIGID_DYNAMIC", "6-DOF Rigid Body", "Dynamic 6-DOF rigid body coupled with fluid, cloth, and hair in Unified XPBD World"),
+    ("SOFT_BODY", "Tet Soft Body", "Stable Neo-Hookean tetrahedral soft body in Unified XPBD World"),
+    ("RIGID_JOINT", "6-DOF Rigid Joint", "XPBD joint constraint between two rigid bodies or a rigid body and the world"),
 ]
+
+JOINT_TYPE_ITEMS = (
+    ("FIXED", "Fixed", "Lock all relative translation and rotation"),
+    ("BALL", "Ball / Spherical", "Constrain the two anchors while allowing relative rotation"),
+    ("HINGE", "Hinge / Revolute", "Allow one relative rotation axis"),
+    ("SLIDER", "Slider / Prismatic", "Allow one relative translation axis"),
+    ("DISTANCE", "Distance", "Preserve the anchor distance"),
+    ("GENERIC_6DOF", "Generic 6-DOF", "Use explicit per-axis limits and drives"),
+)
+
+JOINT_LIMIT_MODE_ITEMS = (
+    ("FREE", "Free", "No positional or angular limit"),
+    ("LIMITED", "Limited", "Clamp the axis between lower and upper bounds"),
+    ("LOCKED", "Locked", "Lock the axis at zero relative displacement"),
+)
 
 _ROLE_ITEMS_CB = make_translated_enum_callback("role", ROLE_ENUM_ITEMS)
 _PRESET_ITEMS_CB = make_translated_enum_callback("fabric_preset", PRESET_ENUM_ITEMS)
@@ -113,7 +132,7 @@ def _on_guide_curves_changed(self, _context):
 class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
     role: EnumProperty(
         name="Physics Role",
-        description="Assign this object as a GPU simulated cloth garment, hair/fur groom, or collision obstacle",
+        description="Assign this object as a GPU simulated cloth, hair, tetrahedral soft body, rigid body/joint, fluid entity, or collision obstacle",
         items=_ROLE_ITEMS_CB,
         default=0,
         update=_on_role_changed,
@@ -735,6 +754,69 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         max=1.0,
         precision=7,
     )
+
+    # Phase 3: tetrahedral stable Neo-Hookean soft body.
+    soft_young_modulus: FloatProperty(name="Young Modulus", description="Stable Neo-Hookean Young's modulus", default=5000.0, min=0.0, max=1e9)
+    soft_poisson_ratio: FloatProperty(name="Poisson Ratio", description="Stable Neo-Hookean Poisson ratio", default=0.45, min=0.0, max=0.4999, precision=5)
+    soft_hydro_compliance: FloatProperty(name="Hydrostatic Compliance", description="Optional volumetric XPBD compliance override (0 = derived from Young/Poisson)", default=0.0, min=0.0, max=1.0, precision=8)
+    soft_dev_compliance: FloatProperty(name="Deviatoric Compliance", description="Optional deviatoric XPBD compliance override (0 = derived from Young/Poisson)", default=0.0, min=0.0, max=1.0, precision=8)
+    soft_volume_scale: FloatProperty(name="Volume Scale", description="Rest-volume scale for the soft body", default=1.0, min=0.01, max=10.0)
+    soft_damping: FloatProperty(name="Soft Body Damping", description="Velocity damping for the soft body", default=0.05, min=0.0, max=10.0)
+    soft_friction: FloatProperty(name="Soft Body Friction", description="Contact friction for the soft body", default=0.25, min=0.0, max=2.0)
+    soft_thickness: FloatProperty(name="Soft Body Thickness", description="Collision thickness for the soft body", default=0.0035, min=0.0, max=0.2, subtype="DISTANCE")
+    soft_tet_resolution: IntProperty(name="Tet Resolution", description="Deterministic voxel/Kuhn tetrahedralizer resolution when no explicit tets are authored", default=8, min=2, max=64)
+    soft_pin_group: StringProperty(name="Soft Pin Group", description="Vertex group used as soft-body pin weights", default="")
+    soft_enable_ground: BoolProperty(name="Ground Collision", description="Enable soft-body ground contact", default=True)
+    soft_enable_collision: BoolProperty(name="Body Collision", description="Enable soft-body collision against the shared dynamic BVH", default=True)
+
+    # Phase 3: generic rigid-body joint.  Per-axis limit modes are separate
+    # RNA enum fields because Blender does not expose enum vectors.
+    joint_type: EnumProperty(name="Joint Type", description="XPBD rigid-body joint type", items=JOINT_TYPE_ITEMS, default="FIXED")
+    joint_body_a: PointerProperty(name="Body A", description="First rigid body; empty means the world anchor", type=bpy.types.Object)
+    joint_body_b: PointerProperty(name="Body B", description="Second rigid body; None means the world anchor", type=bpy.types.Object)
+    joint_linear_limit_mode_x: EnumProperty(name="Linear X Mode", items=JOINT_LIMIT_MODE_ITEMS, default="LOCKED")
+    joint_linear_limit_mode_y: EnumProperty(name="Linear Y Mode", items=JOINT_LIMIT_MODE_ITEMS, default="LOCKED")
+    joint_linear_limit_mode_z: EnumProperty(name="Linear Z Mode", items=JOINT_LIMIT_MODE_ITEMS, default="LOCKED")
+    joint_angular_limit_mode_x: EnumProperty(name="Angular X Mode", items=JOINT_LIMIT_MODE_ITEMS, default="LOCKED")
+    joint_angular_limit_mode_y: EnumProperty(name="Angular Y Mode", items=JOINT_LIMIT_MODE_ITEMS, default="LOCKED")
+    joint_angular_limit_mode_z: EnumProperty(name="Angular Z Mode", items=JOINT_LIMIT_MODE_ITEMS, default="LOCKED")
+    joint_linear_lower: FloatVectorProperty(name="Linear Lower", description="Lower linear limits in the joint frame", default=(-1.0, -1.0, -1.0), size=3, subtype="XYZ_LENGTH")
+    joint_linear_upper: FloatVectorProperty(name="Linear Upper", description="Upper linear limits in the joint frame", default=(1.0, 1.0, 1.0), size=3, subtype="XYZ_LENGTH")
+    joint_angular_lower: FloatVectorProperty(name="Angular Lower", description="Lower angular limits in radians", default=(-math.pi, -math.pi, -math.pi), size=3, subtype="EULER")
+    joint_angular_upper: FloatVectorProperty(name="Angular Upper", description="Upper angular limits in radians", default=(math.pi, math.pi, math.pi), size=3, subtype="EULER")
+    joint_linear_compliance: FloatVectorProperty(name="Linear Compliance", description="Per-axis linear XPBD compliance", default=(0.0, 0.0, 0.0), size=3, min=0.0, max=1.0, precision=8)
+    joint_angular_compliance: FloatVectorProperty(name="Angular Compliance", description="Per-axis angular XPBD compliance", default=(0.0, 0.0, 0.0), size=3, min=0.0, max=1.0, precision=8)
+    joint_damping: FloatVectorProperty(name="Joint Damping", description="Per-axis linear XYZ and angular XYZ damping", default=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), size=6, min=0.0, max=100.0)
+    joint_enable_motor: BoolProperty(name="Enable Motor / Drive", description="Enable per-axis XPBD drive targets", default=False)
+    joint_motor_target_position: FloatVectorProperty(name="Drive Position", description="Target linear XYZ and angular XYZ positions", default=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), size=6)
+    joint_motor_target_velocity: FloatVectorProperty(name="Drive Velocity", description="Target linear XYZ and angular XYZ velocities", default=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), size=6)
+    joint_motor_stiffness: FloatVectorProperty(name="Drive Stiffness", description="Per-axis motor/drive stiffness", default=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), size=6, min=0.0, max=1e9)
+    joint_breakable: BoolProperty(name="Breakable", description="Break this joint when force or torque exceeds its threshold", default=False)
+    joint_break_force: FloatProperty(name="Break Force", description="Joint break force threshold", default=0.0, min=0.0, max=1e9)
+    joint_break_torque: FloatProperty(name="Break Torque", description="Joint break torque threshold", default=0.0, min=0.0, max=1e9)
+
+    # Phase 3: opt-in cloth plasticity and topology tearing.
+    cloth_enable_plasticity: BoolProperty(name="Enable Cloth Plasticity", description="Persist stretch and bend deformation after yield", default=False)
+    cloth_stretch_yield: FloatProperty(name="Stretch Yield", description="Stretch strain at which plastic creep begins", default=0.10, min=0.0, max=10.0)
+    cloth_stretch_plastic_rate: FloatProperty(name="Stretch Plastic Rate", description="Stretch plastic creep rate", default=0.10, min=0.0, max=10.0)
+    cloth_stretch_plastic_max: FloatProperty(name="Stretch Plastic Max", description="Maximum persistent stretch strain", default=0.50, min=0.0, max=10.0)
+    cloth_bend_yield: FloatProperty(name="Bend Yield Angle", description="Bend angle at which plastic creep begins", default=0.35, min=0.0, max=math.pi)
+    cloth_bend_plastic_rate: FloatProperty(name="Bend Plastic Rate", description="Bend plastic creep rate", default=0.10, min=0.0, max=10.0)
+    cloth_bend_plastic_max: FloatProperty(name="Bend Plastic Max", description="Maximum persistent bend offset", default=1.0, min=0.0, max=math.pi * 2.0)
+    cloth_enable_tearing: BoolProperty(name="Enable Tearing", description="Break overstressed stretch and bend constraints", default=False)
+    cloth_tear_stretch_threshold: FloatProperty(name="Tear Stretch Threshold", description="Stretch ratio at which a constraint breaks", default=2.0, min=1.0, max=100.0)
+    cloth_tear_bend_threshold: FloatProperty(name="Tear Bend Threshold", description="Bend angle at which a constraint breaks", default=1.5, min=0.0, max=math.pi * 2.0)
+    cloth_max_tears_per_frame: IntProperty(name="Max Tears per Frame", description="Upper bound on deterministic topology edits per frame", default=64, min=1, max=100000)
+    cloth_enable_topology_split: BoolProperty(name="Split Torn Vertices", description="Apply render-topology vertex splits at frame boundaries", default=True)
+
+    # Phase 3: opt-in Cosserat rod frames for torsion-preserving hair.
+    hair_enable_cosserat: BoolProperty(name="Enable Cosserat Twist", description="Preserve per-segment bend and twist with material frames", default=False)
+    hair_cosserat_stretch_shear_compliance: FloatProperty(name="Stretch-Shear Compliance", default=1e-6, min=0.0, max=1.0, precision=8)
+    hair_cosserat_bend_compliance: FloatProperty(name="Cosserat Bend Compliance", default=1e-6, min=0.0, max=1.0, precision=8)
+    hair_cosserat_twist_compliance: FloatProperty(name="Cosserat Twist Compliance", default=1e-6, min=0.0, max=1.0, precision=8)
+    hair_cosserat_angular_damping: FloatProperty(name="Angular Damping", default=0.05, min=0.0, max=10.0)
+    hair_cosserat_frame_inertia_scale: FloatProperty(name="Frame Inertia Scale", default=1.0, min=0.0, max=100.0)
+    hair_cosserat_rest_twist_rate: FloatProperty(name="Rest Twist Rate", default=0.0, min=-100.0, max=100.0, subtype="ANGLE")
 
     # Read-only runtime telemetry & stability self-check stored for UI display
     stat_last_ms: FloatProperty(name="Last GPU Step (ms)", default=0.0)

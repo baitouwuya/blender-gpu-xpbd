@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ctypes as C
 import math
 from pathlib import Path
 import time
@@ -23,7 +24,11 @@ from .diagnostics import (
 )
 from .extractor import (
     ClothMeshData,
+    CosseratInitialState,
+    SoftBodyMeshData,
+    compute_cosserat_initial_state,
     extract_cloth_topology,
+    extract_soft_body_data,
     extract_vertex_group_weights,
     is_rna_alive,
     sample_cloth_skinned_world_positions,
@@ -50,6 +55,11 @@ from .pc2_io import (
 )
 from .world_binding import (
     BACKEND_ENUM_TO_NAME,
+    XPBD_CAP_CLOTH_PLASTICITY,
+    XPBD_CAP_CLOTH_TEARING,
+    XPBD_CAP_COSSERAT_HAIR,
+    XPBD_CAP_RIGID_JOINTS,
+    XPBD_CAP_SOFT_BODY,
     XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION,
     XPBD_CLOTH_FLAG_ENABLE_GROUND,
     XPBD_CLOTH_FLAG_ENABLE_PRESSURE,
@@ -72,6 +82,26 @@ from .world_binding import (
     XPBD_HAIR_FLAG_ENABLE_GROUND,
     XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION,
     XPBD_HAIR_FLAG_ENABLE_TETHER,
+    XPBD_HAIR_COSSERAT_FLAG_ENABLE,
+    XPBD_HAIR_COSSERAT_FLAG_USE_INITIAL_ORIENTATIONS,
+    XPBD_HAIR_COSSERAT_FLAG_USE_REST_DARBOUX,
+    XPBD_JOINT_LIMIT_FREE,
+    XPBD_JOINT_LIMIT_LIMITED,
+    XPBD_JOINT_LIMIT_LOCKED,
+    XPBD_RIGID_JOINT_FLAG_BREAKABLE,
+    XPBD_RIGID_JOINT_FLAG_ENABLE_MOTOR,
+    XPBD_RIGID_JOINT_BALL,
+    XPBD_RIGID_JOINT_DISTANCE,
+    XPBD_RIGID_JOINT_FIXED,
+    XPBD_RIGID_JOINT_GENERIC_6DOF,
+    XPBD_RIGID_JOINT_HINGE,
+    XPBD_RIGID_JOINT_SLIDER,
+    XPBD_CLOTH_PHASE3_FLAG_ENABLE_PLASTICITY,
+    XPBD_CLOTH_PHASE3_FLAG_ENABLE_TEARING,
+    XPBD_CLOTH_PHASE3_FLAG_ENABLE_TOPOLOGY_SPLIT,
+    XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION,
+    XPBD_SOFT_BODY_FLAG_ENABLE_GROUND,
+    XPBD_SOFT_BODY_FLAG_ENABLE_PINS,
     XPBD_RIGID_FLAG_DYNAMIC,
     XPBD_RIGID_SHAPE_MESH,
     XPBD_RIGID_SHAPE_SPHERE,
@@ -79,6 +109,9 @@ from .world_binding import (
     XpbdFluidEmitterSample,
     XpbdFluidOutflow,
     XpbdForceField,
+    XpbdClothPhase3Config,
+    XpbdHairCosseratConfig,
+    XpbdRigidJointDesc,
     XpbdWorldClient,
 )
 
@@ -161,6 +194,8 @@ def discover_world_entities(scene: bpy.types.Scene) -> dict[str, list[bpy.types.
         "FLUID_INFLOW": [],
         "FLUID_OUTFLOW": [],
         "RIGID_DYNAMIC": [],
+        "SOFT_BODY": [],
+        "RIGID_JOINT": [],
         "COLLIDER": [],
         "FORCE_FIELD": [],
     }
@@ -194,6 +229,10 @@ def discover_world_entities(scene: bpy.types.Scene) -> dict[str, list[bpy.types.
             obj.type == "MESH" or (obj.type == "EMPTY" and obj.empty_display_type == "SPHERE")
         ):
             roster["RIGID_DYNAMIC"].append(obj)
+        elif role == "SOFT_BODY" and obj.type == "MESH":
+            roster["SOFT_BODY"].append(obj)
+        elif role == "RIGID_JOINT" and obj.type in ("EMPTY", "MESH"):
+            roster["RIGID_JOINT"].append(obj)
         elif role == "COLLIDER" and obj.type == "MESH" and cfg.collider_enabled:
             roster["COLLIDER"].append(obj)
     return roster
@@ -327,6 +366,97 @@ def _extract_collider_mesh_world(obj: bpy.types.Object, depsgraph: bpy.types.Dep
         ev.to_mesh_clear()
 
 
+_JOINT_TYPE_IDS = {
+    "FIXED": XPBD_RIGID_JOINT_FIXED,
+    "BALL": XPBD_RIGID_JOINT_BALL,
+    "HINGE": XPBD_RIGID_JOINT_HINGE,
+    "SLIDER": XPBD_RIGID_JOINT_SLIDER,
+    "DISTANCE": XPBD_RIGID_JOINT_DISTANCE,
+    "GENERIC_6DOF": XPBD_RIGID_JOINT_GENERIC_6DOF,
+}
+_JOINT_LIMIT_IDS = {
+    "FREE": XPBD_JOINT_LIMIT_FREE,
+    "LIMITED": XPBD_JOINT_LIMIT_LIMITED,
+    "LOCKED": XPBD_JOINT_LIMIT_LOCKED,
+}
+
+
+def _write_ctypes_array(dst, values) -> None:
+    for index, value in enumerate(values):
+        dst[index] = value
+
+
+def _joint_limit_modes(cfg, angular: bool, joint_type: str) -> tuple[int, int, int]:
+    if joint_type == "FIXED":
+        return (XPBD_JOINT_LIMIT_LOCKED,) * 3
+    if joint_type == "BALL":
+        return (XPBD_JOINT_LIMIT_FREE,) * 3 if angular else (XPBD_JOINT_LIMIT_LOCKED,) * 3
+    if joint_type == "HINGE":
+        return (XPBD_JOINT_LIMIT_FREE, XPBD_JOINT_LIMIT_LOCKED, XPBD_JOINT_LIMIT_LOCKED) if angular else (XPBD_JOINT_LIMIT_LOCKED,) * 3
+    if joint_type == "SLIDER":
+        return (XPBD_JOINT_LIMIT_LOCKED,) * 3 if angular else (XPBD_JOINT_LIMIT_FREE, XPBD_JOINT_LIMIT_LOCKED, XPBD_JOINT_LIMIT_LOCKED)
+    if joint_type == "DISTANCE":
+        return (XPBD_JOINT_LIMIT_LOCKED,) * 3 if angular else (XPBD_JOINT_LIMIT_FREE,) * 3
+    names = (
+        ("joint_angular_limit_mode_x", "joint_angular_limit_mode_y", "joint_angular_limit_mode_z")
+        if angular else
+        ("joint_linear_limit_mode_x", "joint_linear_limit_mode_y", "joint_linear_limit_mode_z")
+    )
+    return tuple(_JOINT_LIMIT_IDS.get(getattr(cfg, name, "LOCKED"), XPBD_JOINT_LIMIT_LOCKED) for name in names)
+
+
+def _make_rigid_joint_desc(obj: bpy.types.Object, cfg, rigid_by_obj_ptr: Dict[int, "_RigidRecord"]) -> XpbdRigidJointDesc:
+    desc = XpbdRigidJointDesc()
+    joint_type = str(getattr(cfg, "joint_type", "FIXED"))
+    desc.type = int(_JOINT_TYPE_IDS.get(joint_type, XPBD_RIGID_JOINT_FIXED))
+    body_a_obj = getattr(cfg, "joint_body_a", None)
+    body_b_obj = getattr(cfg, "joint_body_b", None)
+    body_a = rigid_by_obj_ptr.get(body_a_obj.as_pointer()) if is_rna_alive(body_a_obj) else None
+    body_b = rigid_by_obj_ptr.get(body_b_obj.as_pointer()) if is_rna_alive(body_b_obj) else None
+    desc.body_a = int(body_a.entity_id if body_a is not None else 0)
+    desc.body_b = int(body_b.entity_id if body_b is not None else 0)
+
+    joint_mw = obj.matrix_world.copy()
+    joint_origin = joint_mw.translation.copy()
+    joint_q = joint_mw.to_quaternion()
+
+    def local_frame(body_obj):
+        if not is_rna_alive(body_obj):
+            return joint_origin, joint_q
+        body_mw = body_obj.matrix_world.copy()
+        body_origin = body_mw.inverted_safe() @ joint_origin
+        body_q = body_mw.to_quaternion()
+        return body_origin, body_q.inverted() @ joint_q
+
+    anchor_a, frame_a = local_frame(body_a_obj)
+    anchor_b, frame_b = local_frame(body_b_obj)
+    _write_ctypes_array(desc.local_anchor_a, (anchor_a.x, anchor_a.y, anchor_a.z))
+    _write_ctypes_array(desc.local_anchor_b, (anchor_b.x, anchor_b.y, anchor_b.z))
+    _write_ctypes_array(desc.local_frame_a_xyzw, (frame_a.x, frame_a.y, frame_a.z, frame_a.w))
+    _write_ctypes_array(desc.local_frame_b_xyzw, (frame_b.x, frame_b.y, frame_b.z, frame_b.w))
+    _write_ctypes_array(desc.linear_limit_mode, _joint_limit_modes(cfg, False, joint_type))
+    _write_ctypes_array(desc.angular_limit_mode, _joint_limit_modes(cfg, True, joint_type))
+    _write_ctypes_array(desc.linear_lower, getattr(cfg, "joint_linear_lower", (0.0, 0.0, 0.0)))
+    _write_ctypes_array(desc.linear_upper, getattr(cfg, "joint_linear_upper", (0.0, 0.0, 0.0)))
+    _write_ctypes_array(desc.angular_lower, getattr(cfg, "joint_angular_lower", (0.0, 0.0, 0.0)))
+    _write_ctypes_array(desc.angular_upper, getattr(cfg, "joint_angular_upper", (0.0, 0.0, 0.0)))
+    linear_compliance = getattr(cfg, "joint_linear_compliance", (0.0, 0.0, 0.0))
+    angular_compliance = getattr(cfg, "joint_angular_compliance", (0.0, 0.0, 0.0))
+    _write_ctypes_array(desc.compliance, tuple(linear_compliance) + tuple(angular_compliance))
+    _write_ctypes_array(desc.damping, getattr(cfg, "joint_damping", (0.0,) * 6))
+    _write_ctypes_array(desc.drive_target, getattr(cfg, "joint_motor_target_position", (0.0,) * 6))
+    _write_ctypes_array(desc.drive_velocity, getattr(cfg, "joint_motor_target_velocity", (0.0,) * 6))
+    _write_ctypes_array(desc.drive_stiffness, getattr(cfg, "joint_motor_stiffness", (0.0,) * 6))
+    desc.flags = 0
+    if bool(getattr(cfg, "joint_enable_motor", False)):
+        desc.flags |= XPBD_RIGID_JOINT_FLAG_ENABLE_MOTOR
+    if bool(getattr(cfg, "joint_breakable", False)):
+        desc.flags |= XPBD_RIGID_JOINT_FLAG_BREAKABLE
+    desc.break_force = float(getattr(cfg, "joint_break_force", 0.0))
+    desc.break_torque = float(getattr(cfg, "joint_break_torque", 0.0))
+    return desc
+
+
 @dataclass
 class _ClothRecord:
     obj: bpy.types.Object
@@ -342,6 +472,7 @@ class _ClothRecord:
     stability_report: Optional[BakeStabilityReport] = None
     gn_binding: Optional[object] = None
     gn_carrier: Optional[bpy.types.Object] = None
+    topology_epoch: int = 0
 
 
 @dataclass
@@ -399,6 +530,29 @@ class _FluidRecord:
     pc2_path: Optional[Path] = None
 
 
+@dataclass
+class _SoftBodyRecord:
+    obj: bpy.types.Object
+    entity_id: int
+    mesh_data: SoftBodyMeshData
+    rest_local_pos: np.ndarray
+    source_vertex_to_sim: np.ndarray
+    last_world_pos: Optional[np.ndarray] = None
+
+
+@dataclass
+class _RigidJointRecord:
+    obj: bpy.types.Object
+    entity_id: int
+    broken: bool = False
+
+
+@dataclass
+class _CosseratRecord:
+    entity_id: int
+    state: CosseratInitialState
+
+
 class XPBDWorldSession:
     """Drives all Unified XPBD World physics entities under one clock & substep orchestrator."""
 
@@ -427,6 +581,9 @@ class XPBDWorldSession:
         self.cloths: list[_ClothRecord] = []
         self.hairs: list[_HairRecord] = []
         self.rigids: list[_RigidRecord] = []
+        self.soft_bodies: list[_SoftBodyRecord] = []
+        self.rigid_joints: list[_RigidJointRecord] = []
+        self._cosserat: list[_CosseratRecord] = []
         self.colliders: list[_ColliderRecord] = []
         self.fluid: Optional[_FluidRecord] = None
         self._rigid_by_obj_ptr: Dict[int, _RigidRecord] = {}
@@ -435,6 +592,7 @@ class XPBDWorldSession:
         self.collider_report: Optional[ColliderTopologyReport] = None
         self._max_wetness_seen: float = 0.0
         self._last_step_ms: float = 0.0
+        self.phase3_caps: int = 0
 
         self._build_world(context)
         _ACTIVE_WORLD_SESSIONS.add(self)
@@ -543,10 +701,10 @@ class XPBDWorldSession:
 
     def _build_world(self, context: bpy.types.Context) -> None:
         roster = discover_world_entities(self.scene)
-        has_any = any(roster[k] for k in ("CLOTH", "HAIR", "FLUID_SOURCE", "FLUID_INFLOW", "RIGID_DYNAMIC"))
+        has_any = any(roster[k] for k in ("CLOTH", "HAIR", "FLUID_SOURCE", "FLUID_INFLOW", "RIGID_DYNAMIC", "SOFT_BODY", "RIGID_JOINT"))
         if not has_any:
             raise ValueError(
-                "No Unified XPBD World entities found. Assign Physics Role (Cloth, Hair, Fluid Source/Inflow, or 6-DOF Rigid Body) to at least one object."
+                "No Unified XPBD World entities found. Assign Physics Role (Cloth, Hair, Fluid Source/Inflow, Soft Body, Rigid Body, or Rigid Joint) to at least one object."
             )
 
         depsgraph = context.evaluated_depsgraph_get()
@@ -640,7 +798,10 @@ class XPBDWorldSession:
             else:
                 fluid_capacity = init_n
 
-        est_cloth_pts = sum(len(o.data.vertices) for o in roster["CLOTH"]) + sum(len(o.data.points) for o in roster["HAIR"])
+        est_cloth_pts = sum(len(o.data.vertices) for o in roster["CLOTH"])
+        est_hair_pts = sum(len(o.data.points) for o in roster["HAIR"])
+        est_soft_pts = sum(len(o.data.vertices) for o in roster["SOFT_BODY"])
+        est_cloth_pts += est_hair_pts + est_soft_pts
         init_cap = max(256, est_cloth_pts + fluid_capacity)
 
         self.client = XpbdWorldClient(
@@ -651,6 +812,7 @@ class XPBDWorldSession:
             initial_rigid_capacity=max(16, len(roster["RIGID_DYNAMIC"])),
             initial_constraint_capacity=max(1024, est_cloth_pts * 8),
         )
+        self.phase3_caps = int(self.client.phase3_capabilities())
         info = self.client.get_info()
         bname = BACKEND_ENUM_TO_NAME.get(int(info.backend), str(info.backend))
         dev_name = info.device_name.decode("utf-8", errors="replace")
@@ -743,7 +905,65 @@ class XPBDWorldSession:
             self.rigids.append(rec)
             self._rigid_by_obj_ptr[obj.as_pointer()] = rec
 
-        # 2. Register Cloth meshes
+        # 2. Register Phase 3 tetrahedral soft bodies.  Older DLLs simply
+        # omit this optional role while the v1.0 world remains usable.
+        if self.phase3_caps & XPBD_CAP_SOFT_BODY:
+            for obj in roster["SOFT_BODY"]:
+                cfg = obj.gpuxpbd
+                soft_data = extract_soft_body_data(
+                    obj,
+                    depsgraph,
+                    pin_group_name=str(getattr(cfg, "soft_pin_group", "")),
+                    tet_resolution=int(getattr(cfg, "soft_tet_resolution", 8)),
+                )
+                soft_flags = 0
+                if bool(getattr(cfg, "soft_enable_collision", True)):
+                    soft_flags |= XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION
+                if bool(getattr(cfg, "soft_enable_ground", True)):
+                    soft_flags |= XPBD_SOFT_BODY_FLAG_ENABLE_GROUND
+                if float(soft_data.pin_weights.max(initial=0.0)) > 0.0:
+                    soft_flags |= XPBD_SOFT_BODY_FLAG_ENABLE_PINS
+                eid = self.client.add_soft_body(
+                    positions_xyz=soft_data.positions_world,
+                    velocities_xyz=soft_data.velocities_world,
+                    inverse_masses=soft_data.inverse_masses,
+                    tet_indices=soft_data.tet_indices,
+                    surface_triangles=soft_data.surface_triangles,
+                    pin_weights=soft_data.pin_weights,
+                    flags=soft_flags,
+                    young_modulus=float(cfg.soft_young_modulus),
+                    poisson_ratio=float(cfg.soft_poisson_ratio),
+                    hydrostatic_compliance=float(cfg.soft_hydro_compliance),
+                    deviatoric_compliance=float(cfg.soft_dev_compliance),
+                    volume_scale=float(cfg.soft_volume_scale),
+                    damping=float(cfg.soft_damping),
+                    friction=float(cfg.soft_friction),
+                    thickness=float(cfg.soft_thickness),
+                )
+                local_rest = world_to_local_points(soft_data.source_vertex_positions_world, obj.matrix_world)
+                self.soft_bodies.append(
+                    _SoftBodyRecord(
+                        obj=obj,
+                        entity_id=eid,
+                        mesh_data=soft_data,
+                        rest_local_pos=local_rest,
+                        source_vertex_to_sim=soft_data.source_vertex_to_sim,
+                        last_world_pos=soft_data.positions_world.copy(),
+                    )
+                )
+
+        # 3. Register rigid joints only after every dynamic rigid body exists.
+        if self.phase3_caps & XPBD_CAP_RIGID_JOINTS:
+            for obj in roster["RIGID_JOINT"]:
+                cfg = obj.gpuxpbd
+                desc = _make_rigid_joint_desc(obj, cfg, self._rigid_by_obj_ptr)
+                if int(desc.body_a) == 0 and int(desc.body_b) == 0:
+                    continue
+                jid = self.client.add_rigid_joint(desc)
+                self.rigid_joints.append(_RigidJointRecord(obj=obj, entity_id=jid))
+                obj["gpuxpbd_joint_id"] = int(jid)
+
+        # 4. Register Cloth meshes
         for mat_idx, obj in enumerate(roster["CLOTH"]):
             cfg = obj.gpuxpbd
             with suspend_post_cloth_state(obj, mute_armature=False, auto_parent_armature=False):
@@ -797,6 +1017,28 @@ class XPBDWorldSession:
                 air_drag=float(cfg.air_drag) if cfg.enable_wind else 0.0,
                 air_lift=float(cfg.air_lift) if cfg.enable_wind else 0.0,
             )
+
+            phase3_flags = 0
+            if bool(getattr(cfg, "cloth_enable_plasticity", False)) and (self.phase3_caps & XPBD_CAP_CLOTH_PLASTICITY):
+                phase3_flags |= XPBD_CLOTH_PHASE3_FLAG_ENABLE_PLASTICITY
+            if bool(getattr(cfg, "cloth_enable_tearing", False)) and (self.phase3_caps & XPBD_CAP_CLOTH_TEARING):
+                phase3_flags |= XPBD_CLOTH_PHASE3_FLAG_ENABLE_TEARING
+            if bool(getattr(cfg, "cloth_enable_tearing", False)) and bool(getattr(cfg, "cloth_enable_topology_split", False)) and (self.phase3_caps & XPBD_CAP_CLOTH_TEARING):
+                phase3_flags |= XPBD_CLOTH_PHASE3_FLAG_ENABLE_TOPOLOGY_SPLIT
+            if phase3_flags and (self.phase3_caps & (XPBD_CAP_CLOTH_PLASTICITY | XPBD_CAP_CLOTH_TEARING)):
+                phase3_cfg = XpbdClothPhase3Config()
+                phase3_cfg.flags = int(phase3_flags)
+                phase3_cfg.stretch_yield_strain = float(cfg.cloth_stretch_yield)
+                phase3_cfg.stretch_plastic_rate = float(cfg.cloth_stretch_plastic_rate)
+                phase3_cfg.stretch_plastic_max = float(cfg.cloth_stretch_plastic_max)
+                phase3_cfg.bend_yield_angle = float(cfg.cloth_bend_yield)
+                phase3_cfg.bend_plastic_rate = float(cfg.cloth_bend_plastic_rate)
+                phase3_cfg.bend_plastic_max = float(cfg.cloth_bend_plastic_max)
+                phase3_cfg.tear_stretch_threshold = float(cfg.cloth_tear_stretch_threshold)
+                phase3_cfg.tear_bend_threshold = float(cfg.cloth_tear_bend_threshold)
+                phase3_cfg.max_tears_per_frame = int(cfg.cloth_max_tears_per_frame)
+                phase3_cfg.enable_topology_split = int(bool(cfg.cloth_enable_topology_split))
+                self.client.configure_cloth_phase3(eid, phase3_cfg)
 
             # Optional cloth -> 6-DOF rigid body vertex attachment
             target_rb = getattr(cfg, "rigid_attach_target", None)
@@ -892,6 +1134,29 @@ class XPBDWorldSession:
                 tether_max_scale=float(cfg.tether_max_scale),
                 tether_stiffness=float(cfg.tether_stiffness),
             )
+            if bool(getattr(cfg, "hair_enable_cosserat", False)) and (self.phase3_caps & XPBD_CAP_COSSERAT_HAIR):
+                cos_state = compute_cosserat_initial_state(world_pts, offsets)
+                cos_cfg = XpbdHairCosseratConfig()
+                cos_cfg.flags = (
+                    XPBD_HAIR_COSSERAT_FLAG_ENABLE
+                    | XPBD_HAIR_COSSERAT_FLAG_USE_INITIAL_ORIENTATIONS
+                    | XPBD_HAIR_COSSERAT_FLAG_USE_REST_DARBOUX
+                )
+                cos_cfg.segment_count = int(cos_state.segment_count)
+                cos_cfg.stretch_shear_compliance = float(cfg.hair_cosserat_stretch_shear_compliance)
+                cos_cfg.bend_compliance = float(cfg.hair_cosserat_bend_compliance)
+                cos_cfg.twist_compliance = float(cfg.hair_cosserat_twist_compliance)
+                cos_cfg.angular_damping = float(cfg.hair_cosserat_angular_damping)
+                cos_cfg.frame_inertia_scale = float(cfg.hair_cosserat_frame_inertia_scale)
+                cos_cfg.rest_twist_rate = float(cfg.hair_cosserat_rest_twist_rate)
+                orient_flat = np.ascontiguousarray(cos_state.orientations_xyzw.reshape(-1), dtype=np.float32)
+                rest_flat = np.ascontiguousarray(cos_state.rest_darboux_xyz.reshape(-1), dtype=np.float32)
+                cos_cfg.initial_orientations_xyzw = orient_flat.ctypes.data_as(C.POINTER(C.c_float))
+                cos_cfg.rest_darboux_xyz = rest_flat.ctypes.data_as(C.POINTER(C.c_float))
+                self.client.configure_hair_cosserat(eid, cos_cfg)
+                cos_state.orientations_xyzw = orient_flat.reshape((-1, 4))
+                cos_state.rest_darboux_xyz = rest_flat.reshape((-1, 3))
+                self._cosserat.append(_CosseratRecord(entity_id=eid, state=cos_state))
             self.hairs.append(
                 _HairRecord(
                     obj=obj,
@@ -1035,9 +1300,107 @@ class XPBDWorldSession:
                 targets[:, 3] = rec.mesh_data.pin_weights
                 self.client.update_pins(rec.entity_id, targets)
 
+        # Update soft-body pin targets from the evaluated mesh when a pin
+        # group is present.  Re-extraction is intentional: animated modifiers
+        # must not silently pin against stale object-space coordinates.
+        for srec in self.soft_bodies:
+            if not is_rna_alive(srec.obj) or float(srec.mesh_data.pin_weights.max(initial=0.0)) <= 0.0:
+                continue
+            cfg = srec.obj.gpuxpbd
+            current = extract_soft_body_data(
+                srec.obj,
+                depsgraph,
+                pin_group_name=str(getattr(cfg, "soft_pin_group", "")),
+                tet_resolution=int(getattr(cfg, "soft_tet_resolution", 8)),
+            )
+            if current.positions_world.shape[0] != srec.mesh_data.positions_world.shape[0]:
+                raise RuntimeError(f"Soft-body topology changed during a frame for '{srec.obj.name}'")
+            targets = np.empty((current.positions_world.shape[0], 4), dtype=np.float32)
+            targets[:, :3] = current.positions_world
+            targets[:, 3] = current.pin_weights
+            self.client.update_pins(srec.entity_id, targets)
+
+        # Joint frames are updated at the frame boundary, never during a
+        # solver iteration, so CUDA Graph capture and pool lifetimes remain
+        # deterministic.
+        for jrec in self.rigid_joints:
+            if is_rna_alive(jrec.obj):
+                self.client.update_rigid_joint(jrec.entity_id, _make_rigid_joint_desc(jrec.obj, jrec.obj.gpuxpbd, self._rigid_by_obj_ptr))
+
         # Update dynamic force fields & coupling settings live
         self.client.set_force_fields(_extract_force_fields(self.scene, depsgraph))
         self.client.set_coupling_matrix(self._build_coupling_config())
+
+    def _sync_soft_body_output(self, rec: _SoftBodyRecord) -> None:
+        if not is_rna_alive(rec.obj):
+            return
+        world_pos = np.asarray(self.client.read_positions(rec.entity_id), dtype=np.float32)
+        if world_pos.ndim != 2 or world_pos.shape[1] < 3:
+            raise RuntimeError(f"Soft body '{rec.obj.name}' returned an invalid position buffer")
+        world_pos = world_pos[:, :3]
+        source_count = len(rec.obj.data.vertices)
+        if world_pos.shape[0] == source_count:
+            source_world = world_pos
+        elif world_pos.shape[0] == rec.mesh_data.positions_world.shape[0]:
+            source_world = world_pos[rec.source_vertex_to_sim]
+        else:
+            raise RuntimeError(
+                f"Soft body '{rec.obj.name}' render buffer has {world_pos.shape[0]} vertices; "
+                f"expected source count {source_count} or simulation count {rec.mesh_data.positions_world.shape[0]}"
+            )
+        local = world_to_local_points(source_world, rec.obj.matrix_world)
+        if len(rec.obj.data.vertices) == local.shape[0]:
+            rec.obj.data.vertices.foreach_set("co", local.ravel())
+            rec.obj.data.update()
+            rec.obj.update_tag()
+        rec.last_world_pos = world_pos.copy()
+        rec.obj.gpuxpbd.stat_sim_verts = int(rec.mesh_data.positions_world.shape[0])
+
+    def _sync_cloth_topology(self, rec: _ClothRecord) -> None:
+        cfg = rec.obj.gpuxpbd
+        if not bool(getattr(cfg, "cloth_enable_tearing", False)) or not (self.phase3_caps & XPBD_CAP_CLOTH_TEARING):
+            return
+        info = self.client.get_entity_topology_info(rec.entity_id)
+        epoch = int(info.topology_epoch)
+        if epoch <= rec.topology_epoch:
+            return
+        triangles, render_to_sim = self.client.copy_entity_topology(rec.entity_id)
+        render_world = np.asarray(self.client.read_render_positions(rec.entity_id), dtype=np.float32)
+        if render_world.shape[0] == render_to_sim.shape[0]:
+            pass
+        elif render_world.shape[0] > int(render_to_sim.max(initial=0)):
+            render_world = render_world[render_to_sim]
+        else:
+            raise RuntimeError(f"Cloth '{rec.obj.name}' topology map exceeds render position buffer")
+        local = world_to_local_points(render_world[:, :3], rec.obj.matrix_world)
+        mesh = rec.obj.data
+        mesh.clear_geometry()
+        mesh.from_pydata(local.tolist(), [], triangles.astype(np.int32, copy=False).tolist())
+        mesh.update()
+        if rec.gn_binding is not None:
+            from ..geonodes import ensure_gn_carrier_object, update_gn_carrier_frame
+
+            rec.gn_carrier = ensure_gn_carrier_object(
+                self.scene, rec.obj, render_world[:, :3], triangles, binding=rec.gn_binding
+            )
+            update_gn_carrier_frame(rec.gn_carrier, render_world[:, :3], np.ones(render_world.shape[0], dtype=np.float32))
+        rec.rest_local_pos = local.copy()
+        rec.peak_wetness = np.zeros(render_world.shape[0], dtype=np.float32)
+        rec.last_residual = None
+        if rec.writer is not None:
+            rec.writer.close()
+            rec.writer = None
+            rec.pc2_path = None
+        rec.stability = StabilityMonitor(
+            render_world[:, :3],
+            triangles,
+            start_frame=self.first,
+            pin_weights=None,
+        )
+        rec.stability.update(self.last_frame, render_world[:, :3])
+        rec.topology_epoch = epoch
+        rec.obj["gpuxpbd_topology_epoch"] = epoch
+        rec.obj["gpuxpbd_split_vertices"] = int(info.split_vertex_count)
 
     def step_frame(
         self,
@@ -1102,6 +1465,14 @@ class XPBDWorldSession:
                     me.vertices.foreach_set("co", local_pos.ravel())
                     me.update()
                     rec.obj.update_tag()
+
+            self._sync_cloth_topology(rec)
+
+        # Phase 3 soft-body render positions may represent either the source
+        # surface or the internal tet vertices; the record owns the explicit
+        # source-to-simulation mapping for both cases.
+        for srec in self.soft_bodies:
+            self._sync_soft_body_output(srec)
 
         # 2. Sync Hair outputs
         for hrec in self.hairs:
@@ -1171,6 +1542,15 @@ class XPBDWorldSession:
                 rrec.obj.location = origin_loc
                 rrec.obj.rotation_quaternion = rot_q
                 rrec.obj.update_tag()
+
+        for jrec in self.rigid_joints:
+            if not is_rna_alive(jrec.obj):
+                continue
+            state = self.client.read_rigid_joint_state(jrec.entity_id)
+            jrec.broken = bool(state.broken)
+            jrec.obj["gpuxpbd_joint_broken"] = jrec.broken
+            jrec.obj["gpuxpbd_joint_force"] = float(max(abs(float(v)) for v in state.applied_impulse[:3]))
+            jrec.obj["gpuxpbd_joint_torque"] = float(max(abs(float(v)) for v in state.applied_impulse[3:]))
 
         self._max_wetness_seen = max_wet
         self.wcfg.stat_last_ms = float(self._last_step_ms)
@@ -1300,6 +1680,10 @@ class XPBDWorldSession:
                     curves = hrec.obj.data
                     if len(curves.points) == hrec.rest_local_pos.shape[0]:
                         curves.points.foreach_set("position", hrec.rest_local_pos.ravel())
+            for srec in self.soft_bodies:
+                if is_rna_alive(srec.obj) and len(srec.obj.data.vertices) == srec.rest_local_pos.shape[0]:
+                    srec.obj.data.vertices.foreach_set("co", srec.rest_local_pos.ravel())
+                    srec.obj.data.update()
             for rrec in self.rigids:
                 if is_rna_alive(rrec.obj):
                     rrec.obj.location = rrec.rest_location

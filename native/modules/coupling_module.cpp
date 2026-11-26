@@ -126,6 +126,38 @@ bool CouplingModule::add_entity(
     return rebuild_host_primitives(err);
 }
 
+bool CouplingModule::refresh_entity_surface(
+    XpbdEntityId id,
+    uint32_t particle_offset,
+    uint32_t particle_count,
+    const core::Uint4* triangles,
+    uint32_t triangle_count,
+    std::string& err
+) {
+    if (!core::assert_no_active_mappings(*device_, "Refresh coupling surface", err)) return false;
+    auto it = surface_entities_.find(id);
+    if (it == surface_entities_.end() || (triangle_count && !triangles)) {
+        err = "Invalid coupling surface refresh";
+        return false;
+    }
+    auto& state = it->second;
+    const uint32_t old_offset = state.particle_offset;
+    const uint32_t old_count = state.particle_count;
+    if (old_offset != particle_offset) {
+        for (auto& meta : host_attachment_meta_) {
+            if (meta.z != id || meta.x < old_offset || meta.x - old_offset >= old_count) continue;
+            meta.x = particle_offset + (meta.x - old_offset);
+        }
+        attachments_dirty_ = true;
+    }
+    state.particle_offset = particle_offset;
+    state.particle_count = particle_count;
+    state.primitives.clear();
+    if (triangle_count) state.primitives.assign(triangles, triangles + triangle_count);
+    primitives_dirty_ = true;
+    return rebuild_host_primitives(err);
+}
+
 bool CouplingModule::rebuild_host_primitives(std::string& /*err*/) {
     host_primitives_.clear();
     for (XpbdEntityId id : surface_order_) {

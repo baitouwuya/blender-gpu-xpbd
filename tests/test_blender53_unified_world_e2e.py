@@ -27,6 +27,11 @@ import gpu_xpbd_cloth  # noqa: E402
 from gpu_xpbd_cloth.core.fluid_scene import DISPLAY_MODIFIER  # noqa: E402
 from gpu_xpbd_cloth.core.pc2_io import CACHE_MODIFIER_NAME  # noqa: E402
 from gpu_xpbd_cloth.core.world_binding import (  # noqa: E402
+    XPBD_CAP_CLOTH_PLASTICITY,
+    XPBD_CAP_CLOTH_TEARING,
+    XPBD_CAP_COSSERAT_HAIR,
+    XPBD_CAP_RIGID_JOINTS,
+    XPBD_CAP_SOFT_BODY,
     XPBD_WORLD_ABI_VERSION,
     load_world_library,
     query_world_device,
@@ -35,6 +40,7 @@ from gpu_xpbd_cloth.core.world_session import (  # noqa: E402
     RESIDUAL_ATTR_NAME,
     WETNESS_ATTR_NAME,
     WORLD_LIQUID_OBJ_NAME,
+    XPBDWorldSession,
     active_world_session_count,
     get_live_world_session,
 )
@@ -707,6 +713,115 @@ def stage_6_realtime_playback_live_drape_and_load_pre() -> None:
     )
 
 
+def stage_7_phase3_unified_world() -> None:
+    print("\n=== [7/7] Phase 3 Soft Body, Joints, Cloth Tearing, Cosserat Hair & UI ===")
+    clear_scene()
+    scene = bpy.context.scene
+
+    soft = make_box_mesh(scene, "Phase3 Soft", (0.0, 0.0, 1.25), (0.28, 0.28, 0.28))
+    soft.gpuxpbd.role = "SOFT_BODY"
+    # Valid 5-tet decomposition of Blender's binary-XYZ cube (central tet 0-3-5-6 + 4 corners)
+    soft["xpbd_tet_indices"] = [0, 1, 3, 5, 0, 2, 3, 6, 0, 4, 5, 6, 3, 5, 6, 7, 0, 3, 5, 6]
+    soft.gpuxpbd.soft_tet_resolution = 6
+
+    body_a = make_box_mesh(scene, "Phase3 Body A", (-0.45, 0.0, 1.0), (0.16, 0.16, 0.16))
+    body_b = make_box_mesh(scene, "Phase3 Body B", (0.45, 0.0, 1.0), (0.16, 0.16, 0.16))
+    body_a.gpuxpbd.role = "RIGID_DYNAMIC"
+    body_b.gpuxpbd.role = "RIGID_DYNAMIC"
+    joint = bpy.data.objects.new("Phase3 Hinge", None)
+    joint.empty_display_type = "ARROWS"
+    joint.location = (-0.45, 0.0, 1.0)
+    scene.collection.objects.link(joint)
+    joint.gpuxpbd.role = "RIGID_JOINT"
+    joint.gpuxpbd.joint_type = "HINGE"
+    joint.gpuxpbd.joint_body_a = body_a
+    joint.gpuxpbd.joint_body_b = None
+    joint_ball = bpy.data.objects.new("Phase3 Ball Joint", None)
+    joint_ball.empty_display_type = "ARROWS"
+    joint_ball.location = (0.0, 0.0, 1.0)
+    scene.collection.objects.link(joint_ball)
+    joint_ball.gpuxpbd.role = "RIGID_JOINT"
+    joint_ball.gpuxpbd.joint_type = "BALL"
+    joint_ball.gpuxpbd.joint_body_a = body_a
+    joint_ball.gpuxpbd.joint_body_b = body_b
+    joint_ball.gpuxpbd.joint_breakable = True
+    joint_ball.gpuxpbd.joint_break_force = 1e6
+    joint_ball.gpuxpbd.joint_break_torque = 1e6
+
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=10, y_segments=8, size=0.9)
+    for vertex in bm.verts:
+        vertex.co = (vertex.co.x, 0.0, vertex.co.y)
+    me = bpy.data.meshes.new("Phase3 Tear Cloth")
+    bm.to_mesh(me)
+    bm.free()
+    cloth = bpy.data.objects.new("Phase3 Tear Cloth", me)
+    cloth.location = (0.0, 0.0, 1.65)
+    scene.collection.objects.link(cloth)
+    pin = cloth.vertex_groups.new(name="Pin")
+    pin.add([v.index for v in me.vertices if v.co.z > 0.44], 1.0, "REPLACE")
+    cloth.gpuxpbd.role = "CLOTH"
+    cloth.gpuxpbd.pin_group = "Pin"
+    cloth.gpuxpbd.cloth_enable_plasticity = True
+    cloth.gpuxpbd.cloth_enable_tearing = True
+    cloth.gpuxpbd.cloth_enable_topology_split = True
+    cloth.gpuxpbd.cloth_tear_stretch_threshold = 1.05
+    cloth.gpuxpbd.cloth_max_tears_per_frame = 128
+
+    hair = make_hair_curves(scene, "Phase3 Cosserat Hair", num_strands=8, pts_per_strand=6, head_center=(0.0, 0.0, 0.65))
+    hair.gpuxpbd.role = "HAIR"
+    hair.gpuxpbd.hair_enable_cosserat = True
+    hair.gpuxpbd.hair_cosserat_twist_compliance = 1e-6
+
+    session = None
+    try:
+        session = XPBDWorldSession(bpy.context, mode="LIVE", frame_start=1, frame_end=3)
+        required = XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY | XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR
+        assert_true((session.phase3_caps & required) == required, f"Phase 3 capability mask incomplete: 0x{session.phase3_caps:X}")
+        assert_true(len(session.soft_bodies) == 1, "Soft body was not registered")
+        assert_true(len(session.rigid_joints) == 2, "Hinge/ball rigid joints were not registered")
+        assert_true(len(session._cosserat) == 1, "Cosserat hair was not configured")
+        session.step_frame(bpy.context.evaluated_depsgraph_get(), frame=1, substeps_override=1, iters_override=2)
+        session.step_frame(bpy.context.evaluated_depsgraph_get(), frame=2, substeps_override=1, iters_override=2)
+
+        soft_pos = session.client.read_positions(session.soft_bodies[0].entity_id)
+        assert_true(np.isfinite(soft_pos).all(), "Soft body output contains non-finite positions")
+        assert_true(float(np.mean(soft_pos[:, 2])) < 1.35, "Soft body did not respond to gravity")
+        soft_data = session.soft_bodies[0].mesh_data
+        if soft_pos.shape[0] == soft_data.positions_world.shape[0]:
+            def tet_volume_sum(points):
+                t = points[soft_data.tet_indices]
+                return float(np.abs(np.linalg.det(t[:, 1:] - t[:, :1])).sum() / 6.0)
+            rest_volume = tet_volume_sum(soft_data.positions_world)
+            current_volume = tet_volume_sum(soft_pos[:, :3])
+            assert_true(0.35 < current_volume / max(rest_volume, 1e-8) < 1.8, "Soft body volume changed outside tolerance")
+
+        for joint_rec in session.rigid_joints:
+            joint_state = session.client.read_rigid_joint_state(joint_rec.entity_id)
+            assert_true(np.isfinite(np.asarray(joint_state.applied_impulse)).all(), "Rigid joint state contains non-finite impulse")
+            assert_true(int(joint_state.broken) == 0, "Unexpected rigid joint break under high threshold")
+
+        info_before = session.client.get_entity_topology_info(session.cloths[0].entity_id)
+        session.step_frame(bpy.context.evaluated_depsgraph_get(), frame=3, substeps_override=1, iters_override=2)
+        info_after = session.client.get_entity_topology_info(session.cloths[0].entity_id)
+        assert_true(int(info_after.topology_epoch) >= int(info_before.topology_epoch), "Cloth topology epoch regressed")
+        if int(info_after.topology_epoch) > int(info_before.topology_epoch):
+            assert_true(len(cloth.data.vertices) == int(info_after.render_vertex_count), "Torn cloth mesh vertex split was not applied")
+
+        for key in ("Tet Soft Body", "6-DOF Rigid Joint", "Cloth Plasticity & Tearing", "Cosserat Twist Hair", "Create Soft Body Drop"):
+            assert_true(key in ZH_TRANSLATIONS, f"Missing Phase 3 zh_hans translation: {key}")
+        assert_true(hasattr(bpy.types.Object, "gpuxpbd"), "Object Phase 3 property registration missing")
+        assert_true(hasattr(bpy.types.Scene, "xpbd_world"), "World property registration missing")
+        print(
+            f"  [PASS] Stage 7: caps=0x{session.phase3_caps:X}, soft={len(session.soft_bodies)}, "
+            f"joints={len(session.rigid_joints)}, cosserat={len(session._cosserat)}, "
+            f"topology_epoch={int(info_after.topology_epoch)}"
+        )
+    finally:
+        if session is not None:
+            session.close()
+
+
 def main() -> int:
     try:
         stage_1_registration_i18n_abi_and_zero_legacy()
@@ -715,7 +830,8 @@ def main() -> int:
         stage_4_liquid_dynamic_obstacle_force_rigid_openvdb()
         stage_5_full_multiphysics_coupled_bake()
         stage_6_realtime_playback_live_drape_and_load_pre()
-        print("\n=== ALL 6 BLENDER 5.3 UNIFIED XPBD WORLD v1.0 E2E STAGES PASSED ===")
+        stage_7_phase3_unified_world()
+        print("\n=== ALL 7 BLENDER 5.3 UNIFIED XPBD WORLD E2E STAGES PASSED ===")
         return 0
     finally:
         try:

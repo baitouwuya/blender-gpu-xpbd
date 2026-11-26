@@ -480,7 +480,7 @@ bool FluidRigidModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std:
 bool FluidRigidModule::on_post_vel(XpbdModuleContext& ctx, std::string& err) {
     FluidParamsHost params = make_params(ctx, ctx.substep_index);
     if (!has_fluid_entity()) {
-        if (ctx.coupling_rigid_active && params.rigid_count > 0u) {
+        if (params.rigid_count > 0u) {
             const rhi::RhiBuffer body_buffers[9] = {
                 particles_->active, particles_->pred_pos, particles_->meta, particles_->vel,
                 rigids_->states, rigids_->sdf_pool, rigids_->schur_A, rigids_->schur_g, rigids_->drag_impulse,

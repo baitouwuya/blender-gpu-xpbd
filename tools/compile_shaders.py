@@ -55,6 +55,13 @@ class KernelSpec:
     entry: str
     metal_override: OverrideSpec | None = None
     cuda_override: OverrideSpec | None = None
+    binding_slots: tuple[int, ...] | None = None
+    push_constant_bytes: int | None = None
+    defines: tuple[str, ...] = ()
+
+
+def _slots(count: int) -> tuple[int, ...]:
+    return tuple(range(count))
 
 
 WORLD_KERNELS: tuple[KernelSpec, ...] = (
@@ -632,6 +639,264 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
         source="shaders/modules/coupling_surface.slang",
         entry="coupling_rigid_drag_apply",
     ),
+    # Phase 3 kernel IDs are append-only.  Existing v1.0 IDs 0..62 are frozen.
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_PREDICT",
+        logical_name="soft_body_predict",
+        source="shaders/modules/soft_body_predict.slang",
+        entry="soft_body_predict",
+        binding_slots=_slots(9),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_predict_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=9,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SOLVE_TET_HYDRO",
+        logical_name="soft_body_solve_tet_hydro",
+        source="shaders/modules/soft_body_constraints.slang",
+        entry="soft_body_solve_tet_hydro",
+        binding_slots=_slots(9),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_solve_tet_hydro_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=9,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SOLVE_TET_DEVIATORIC",
+        logical_name="soft_body_solve_tet_deviatoric",
+        source="shaders/modules/soft_body_constraints.slang",
+        entry="soft_body_solve_tet_deviatoric",
+        binding_slots=_slots(9),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_solve_tet_deviatoric_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=9,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_COLLISION",
+        logical_name="soft_body_collision",
+        source="shaders/modules/soft_body_collision.slang",
+        entry="soft_body_collision",
+        binding_slots=_slots(14),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_collision_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=14,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_PLASTIC_UPDATE",
+        logical_name="soft_body_plastic_update",
+        source="shaders/modules/soft_body_post.slang",
+        entry="soft_body_plastic_update",
+        binding_slots=_slots(9),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_plastic_update_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=9,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_COMMIT",
+        logical_name="soft_body_commit",
+        source="shaders/modules/soft_body_post.slang",
+        entry="soft_body_commit",
+        binding_slots=_slots(4),
+        push_constant_bytes=128,
+        defines=("XPBD_SOFT_POST_SHORT=1",),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_commit_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=4,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SURFACE_SCATTER",
+        logical_name="soft_body_surface_scatter",
+        source="shaders/modules/soft_body_post.slang",
+        entry="soft_body_surface_scatter",
+        binding_slots=_slots(4),
+        push_constant_bytes=128,
+        defines=("XPBD_SOFT_POST_SHORT=1",),
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="soft_body_surface_scatter_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=4,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_RIGID_JOINT_CLEAR",
+        logical_name="rigid_joint_clear",
+        source="shaders/modules/rigid_joint_post.slang",
+        entry="rigid_joint_clear",
+        binding_slots=_slots(13),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="rigid_joint_clear_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_RIGID_JOINT_SOLVE",
+        logical_name="rigid_joint_solve",
+        source="shaders/modules/rigid_joint_constraints.slang",
+        entry="rigid_joint_solve",
+        binding_slots=_slots(13),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="rigid_joint_solve_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_RIGID_JOINT_BREAK",
+        logical_name="rigid_joint_break",
+        source="shaders/modules/rigid_joint_constraints.slang",
+        entry="rigid_joint_break",
+        binding_slots=_slots(13),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="rigid_joint_break_cuda",
+            threadgroup_size=64,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_RIGID_JOINT_VELOCITY",
+        logical_name="rigid_joint_velocity",
+        source="shaders/modules/rigid_joint_post.slang",
+        entry="rigid_joint_velocity",
+        binding_slots=_slots(13),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="rigid_joint_velocity_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=13,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_PLASTIC_UPDATE",
+        logical_name="cloth_hair_plastic_update",
+        source="shaders/modules/cloth_hair_phase3.slang",
+        entry="cloth_hair_plastic_update",
+        binding_slots=_slots(7),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="cloth_hair_plastic_update_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_CLOTH_HAIR_TEAR_MARK",
+        logical_name="cloth_hair_tear_mark",
+        source="shaders/modules/cloth_hair_phase3.slang",
+        entry="cloth_hair_tear_mark",
+        binding_slots=_slots(7),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="cloth_hair_tear_mark_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=7,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COSSERAT_PREDICT",
+        logical_name="cosserat_predict",
+        source="shaders/modules/cosserat_rods.slang",
+        entry="cosserat_predict",
+        binding_slots=_slots(11),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="cosserat_predict_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=11,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COSSERAT_SOLVE_STRETCH_SHEAR",
+        logical_name="cosserat_solve_stretch_shear",
+        source="shaders/modules/cosserat_rods.slang",
+        entry="cosserat_solve_stretch_shear",
+        binding_slots=_slots(11),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="cosserat_solve_stretch_shear_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=11,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COSSERAT_SOLVE_BEND_TWIST",
+        logical_name="cosserat_solve_bend_twist",
+        source="shaders/modules/cosserat_rods.slang",
+        entry="cosserat_solve_bend_twist",
+        binding_slots=_slots(11),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="cosserat_solve_bend_twist_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=11,
+            push_constant_bytes=128,
+        ),
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_COSSERAT_COMMIT",
+        logical_name="cosserat_commit",
+        source="shaders/modules/cosserat_rods.slang",
+        entry="cosserat_commit",
+        binding_slots=_slots(11),
+        push_constant_bytes=128,
+        cuda_override=OverrideSpec(
+            path="shaders/overrides/cuda/phase3_hot.cu",
+            entry="cosserat_commit_cuda",
+            threadgroup_size=256,
+            num_storage_buffers=11,
+            push_constant_bytes=128,
+        ),
+    ),
 )
 
 
@@ -841,6 +1106,12 @@ def compute_input_hash(slangc: Path) -> hashlib._Hash:
         h.update(b"\0")
         h.update(p.read_bytes())
         h.update(b"\0")
+    for spec in WORLD_KERNELS:
+        h.update(spec.logical_name.encode("utf-8"))
+        h.update(b"\0")
+        for define in spec.defines:
+            h.update(define.encode("utf-8"))
+            h.update(b"\0")
     return h
 
 
@@ -865,21 +1136,22 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
         for spec in WORLD_KERNELS:
             out_spv = tmp / f"{spec.logical_name}.spv"
             out_refl = tmp / f"{spec.logical_name}_vk.json"
-            run_slangc(
-                slangc,
-                [
-                    spec.source,
-                    "-target", "spirv",
-                    "-profile", "spirv_1_3",
-                    "-capability", "spvGroupNonUniform+spvGroupNonUniformArithmetic",
-                    "-emit-spirv-directly",
-                    "-fp-mode", "precise",
-                    "-DXPBD_TARGET_VULKAN=1",
-                    "-entry", spec.entry,
-                    "-reflection-json", str(out_refl),
-                    "-o", str(out_spv),
-                ],
-            )
+            args = [
+                spec.source,
+                "-target", "spirv",
+                "-profile", "spirv_1_3",
+                "-capability", "spvGroupNonUniform+spvGroupNonUniformArithmetic",
+                "-emit-spirv-directly",
+                "-fp-mode", "precise",
+                "-DXPBD_TARGET_VULKAN=1",
+            ]
+            args.extend(f"-D{define}" for define in spec.defines)
+            args.extend([
+                "-entry", spec.entry,
+                "-reflection-json", str(out_refl),
+                "-o", str(out_spv),
+            ])
+            run_slangc(slangc, args)
             spv_bytes = out_spv.read_bytes()
             exts = extract_spirv_extensions(spv_bytes)
             for ext in exts:
@@ -892,6 +1164,11 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
             if pc_size > MAX_PUSH_CONSTANT_BYTES:
                 raise RuntimeError(
                     f"Kernel {spec.logical_name} push constants ({pc_size} B) exceed {MAX_PUSH_CONSTANT_BYTES} B"
+                )
+            if spec.push_constant_bytes is not None and pc_size != spec.push_constant_bytes:
+                raise RuntimeError(
+                    f"Kernel {spec.logical_name} push constants ({pc_size} B) do not match "
+                    f"the frozen contract ({spec.push_constant_bytes} B)"
                 )
             if pc_fields:
                 push_layouts_by_target.setdefault("spirv", (pc_size, pc_fields))
@@ -912,6 +1189,12 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                     max_slot = max(max_slot, slot)
 
             num_ssbos = max_slot + 1 if max_slot >= 0 else 0
+            actual_slots = tuple(i for i in range(MAX_BUFFER_SLOTS) if binding_mask & (1 << i))
+            if spec.binding_slots is not None and actual_slots != spec.binding_slots:
+                raise RuntimeError(
+                    f"SPIR-V kernel {spec.logical_name} bindings {actual_slots} do not match "
+                    f"the frozen contract {spec.binding_slots}"
+                )
             spirv_blobs[spec.logical_name] = spv_bytes
             spirv_meta.append(
                 {
@@ -925,13 +1208,13 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
             content_hasher.update(spv_bytes)
 
         # 2. Metal (MSL 3.0 unified library + Metal hot-kernel overrides)
-        slang_msl_entries_by_src: dict[str, list[KernelSpec]] = {}
+        slang_msl_entries_by_group: dict[tuple[str, tuple[str, ...]], list[KernelSpec]] = {}
         for spec in WORLD_KERNELS:
             if spec.metal_override is None:
-                slang_msl_entries_by_src.setdefault(spec.source, []).append(spec)
+                slang_msl_entries_by_group.setdefault((spec.source, spec.defines), []).append(spec)
 
         msl_refl_by_entry: dict[str, dict[str, object]] = {}
-        for src_idx, (src_path, specs) in enumerate(slang_msl_entries_by_src.items()):
+        for src_idx, ((src_path, defines), specs) in enumerate(slang_msl_entries_by_group.items()):
             out_metal = tmp / f"mod_{src_idx}.metal"
             out_refl = tmp / f"mod_{src_idx}_mtl.json"
             args = [
@@ -944,6 +1227,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 "-reflection-json", str(out_refl),
                 "-o", str(out_metal),
             ]
+            args.extend(f"-D{define}" for define in defines)
             for s in specs:
                 args.extend(["-entry", s.entry])
             run_slangc(slangc, args)
@@ -962,6 +1246,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 push_layouts_by_target.setdefault("metal", (pc_size, pc_fields))
 
             for ep in refl.get("entryPoints", []):
+                entry_spec = next((s for s in specs if s.entry == ep["name"]), None)
                 tg_x = int(ep.get("threadGroupSize", [256, 1, 1])[0])
                 max_buf_slot = 0
                 for b in ep.get("bindings", []):
@@ -973,6 +1258,16 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                                 f"Metal kernel {ep['name']} buffer({idx}) exceeds {MAX_BUFFER_SLOTS}"
                             )
                         max_buf_slot = max(max_buf_slot, idx)
+                if entry_spec is not None and entry_spec.push_constant_bytes is not None and pc_size != entry_spec.push_constant_bytes:
+                    raise RuntimeError(
+                        f"Metal kernel {entry_spec.logical_name} push constants ({pc_size} B) do not match "
+                        f"the frozen contract ({entry_spec.push_constant_bytes} B)"
+                    )
+                if entry_spec is not None and entry_spec.binding_slots is not None and max_buf_slot != len(entry_spec.binding_slots):
+                    raise RuntimeError(
+                        f"Metal kernel {entry_spec.logical_name} uses {max_buf_slot} storage buffers; "
+                        f"the frozen contract requires {len(entry_spec.binding_slots)}"
+                    )
                 msl_refl_by_entry[ep["name"]] = {
                     "tg_x": tg_x,
                     "num_ssbos": max_buf_slot,  # buffer(0) is push constants, buffer(1..N) are storage buffers
@@ -1021,13 +1316,13 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
         content_hasher.update(unified_msl.encode("utf-8"))
 
         # 3. CUDA C++ (portable Slang output + optional CUDA hot-kernel overrides + SLANG_globalParams reflection)
-        slang_cuda_entries_by_src: dict[str, list[KernelSpec]] = {}
+        slang_cuda_entries_by_group: dict[tuple[str, tuple[str, ...]], list[KernelSpec]] = {}
         for spec in WORLD_KERNELS:
             if spec.cuda_override is None:
-                slang_cuda_entries_by_src.setdefault(spec.source, []).append(spec)
+                slang_cuda_entries_by_group.setdefault((spec.source, spec.defines), []).append(spec)
 
         cuda_refl_by_entry: dict[str, dict[str, object]] = {}
-        for src_idx, (src_path, specs) in enumerate(slang_cuda_entries_by_src.items()):
+        for src_idx, ((src_path, defines), specs) in enumerate(slang_cuda_entries_by_group.items()):
             out_cu = tmp / f"mod_{src_idx}.cu"
             out_refl = tmp / f"mod_{src_idx}_cuda.json"
             args = [
@@ -1040,6 +1335,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 "-reflection-json", str(out_refl),
                 "-o", str(out_cu),
             ]
+            args.extend(f"-D{define}" for define in defines)
             for s in specs:
                 args.extend(["-entry", s.entry])
             run_slangc(slangc, args)
@@ -1072,6 +1368,17 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 raise RuntimeError(f"CUDA module {src_path} uses {len(slot_offsets)} slots > {MAX_BUFFER_SLOTS}")
 
             for ep in refl.get("entryPoints", []):
+                entry_spec = next((s for s in specs if s.entry == ep["name"]), None)
+                if entry_spec is not None and entry_spec.push_constant_bytes is not None and pc_size != entry_spec.push_constant_bytes:
+                    raise RuntimeError(
+                        f"CUDA kernel {entry_spec.logical_name} push constants ({pc_size} B) do not match "
+                        f"the frozen contract ({entry_spec.push_constant_bytes} B)"
+                    )
+                if entry_spec is not None and entry_spec.binding_slots is not None and len(slot_offsets) != len(entry_spec.binding_slots):
+                    raise RuntimeError(
+                        f"CUDA kernel {entry_spec.logical_name} uses {len(slot_offsets)} storage buffers; "
+                        f"the frozen contract requires {len(entry_spec.binding_slots)}"
+                    )
                 tg_x = int(ep.get("threadGroupSize", [256, 1, 1])[0])
                 cuda_refl_by_entry[ep["name"]] = {
                     "tg_x": tg_x,

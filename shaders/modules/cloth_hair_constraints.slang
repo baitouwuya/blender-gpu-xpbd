@@ -58,7 +58,37 @@ void cloth_hair_solve_bend(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 p0 = particle_predicted[ids.x];
     float4 p1 = particle_predicted[ids.y];
     float4 p2 = particle_predicted[ids.z];
+    float w0 = max(0.0, p0.w), w1 = max(0.0, p1.w), w2 = max(0.0, p2.w);
+    if (ids.z == ids.w) {
+        if (w0 + w1 + w2 <= 0.0) return;
+        float r0 = constraint_rest[c].x;
+        float r1 = constraint_rest[c].y;
+        float3 chord = p1.xyz - p0.xyz;
+        float3 q = (p2.xyz - p0.xyz) - chord * r0;
+        float qlen = length(q);
+        if (qlen <= 1e-8) {
+            constraint_lambdas[c] = 0.0;
+            return;
+        }
+        float3 n = q / qlen;
+        float C = qlen - r1;
+        float3 g0 = n * (r0 - 1.0);
+        float3 g1 = n * (-r0);
+        float3 g2 = n;
+        float denom = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
+        float alpha = max(0.0, constraint_props[c].x) * cloth_hair_params.inv_dt * cloth_hair_params.inv_dt;
+        if (denom + alpha <= 1e-12) return;
+        float lambda = constraint_lambdas[c];
+        float d_lambda = (-C - alpha * lambda) / (denom + alpha);
+        constraint_lambdas[c] = lambda + d_lambda;
+        if (w0 > 0.0) particle_predicted[ids.x] = float4(p0.xyz + g0 * (w0 * d_lambda), p0.w);
+        if (w1 > 0.0) particle_predicted[ids.y] = float4(p1.xyz + g1 * (w1 * d_lambda), p1.w);
+        if (w2 > 0.0) particle_predicted[ids.z] = float4(p2.xyz + g2 * (w2 * d_lambda), p2.w);
+        return;
+    }
     float4 p3 = particle_predicted[ids.w];
+    float w3 = max(0.0, p3.w);
+    if (w0 + w1 + w2 + w3 <= 0.0) return;
     float3 edge = p1.xyz - p0.xyz;
     float edge_len_sq = dot(edge, edge);
     if (edge_len_sq < 1e-14) return;
@@ -92,7 +122,6 @@ void cloth_hair_solve_bend(uint3 dispatch_id : SV_DispatchThreadID) {
     float3 g3 = -n1 * k3;
     float3 g1 = -g2 * s2 - g3 * s3;
     float3 g0 = -g1 - g2 - g3;
-    float w0 = max(0.0, p0.w), w1 = max(0.0, p1.w), w2 = max(0.0, p2.w), w3 = max(0.0, p3.w);
     float denom = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2) + w3 * dot(g3, g3);
     float alpha = max(0.0, constraint_props[c].x) * cloth_hair_params.inv_dt * cloth_hair_params.inv_dt;
     if (denom + alpha <= 1e-12) return;

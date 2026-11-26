@@ -105,6 +105,22 @@ inline bool grow_gpu_buffer(
     return true;
 }
 
+// All pool growth, topology repacks and descriptor replacement must happen
+// outside mapped-view lifetimes.  Keep this check centralized so new Phase 3
+// pools cannot accidentally invent a weaker lifetime rule than v1 pools.
+inline bool assert_no_active_mappings(
+    rhi::RhiDevice& dev,
+    const char* operation,
+    std::string& err
+) {
+    if (dev.active_mapping_count() > 0) {
+        err = std::string(operation ? operation : "Pool mutation") +
+            " is forbidden while a buffer mapping is active";
+        return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Unified Dynamic ParticlePool (SoA on GPU, 2x growth, on-demand optional arrays)
 // ---------------------------------------------------------------------------
@@ -157,10 +173,7 @@ public:
 
     bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
         if (required <= capacity) return true;
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot grow ParticlePool while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "ParticlePool growth", err)) return false;
         const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
         const size_t valid_f4 = static_cast<size_t>(count) * sizeof(Float4);
         const size_t valid_u4 = static_cast<size_t>(count) * sizeof(Uint4);
@@ -218,10 +231,7 @@ public:
 
     bool enable_fluid_storage(rhi::RhiDevice& dev, std::string& err) {
         if (has_fluid_storage) return true;
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot allocate fluid storage while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "ParticlePool fluid-storage allocation", err)) return false;
         const uint32_t cap = std::max(capacity, 256u);
         if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
         const size_t bytes_f1 = static_cast<size_t>(capacity) * sizeof(float);
@@ -245,10 +255,7 @@ public:
 
     bool enable_pin_storage(rhi::RhiDevice& dev, std::string& err) {
         if (has_pin_storage) return true;
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot allocate pin storage while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "ParticlePool pin-storage allocation", err)) return false;
         const uint32_t cap = std::max(capacity, 256u);
         if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
         const size_t bytes_f4 = static_cast<size_t>(capacity) * sizeof(Float4);
@@ -264,10 +271,7 @@ public:
 
     bool enable_wetness_storage(rhi::RhiDevice& dev, std::string& err) {
         if (has_wetness_storage) return true;
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot allocate wetness storage while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "ParticlePool wetness-storage allocation", err)) return false;
         const uint32_t cap = std::max(capacity, 256u);
         if (capacity == 0 && !ensure_capacity(dev, cap, err)) return false;
         if (!grow_gpu_buffer(dev, wetness, 0, static_cast<size_t>(capacity) * sizeof(float), "ParticlePool.wetness", err)) {
@@ -311,10 +315,7 @@ public:
     }
 
     bool upload(rhi::RhiDevice& dev, const std::vector<XpbdForceField>& fields, std::string& err) {
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot update ForceFieldPool while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "ForceFieldPool upload", err)) return false;
         const uint32_t next_count = static_cast<uint32_t>(fields.size());
         const size_t data_bytes = std::max<size_t>(1u, static_cast<size_t>(next_count) * 4u) * sizeof(Float4);
         const size_t meta_bytes = std::max<size_t>(1u, static_cast<size_t>(next_count)) * sizeof(Uint4);
@@ -396,10 +397,7 @@ public:
 
     bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
         if (required <= capacity) return true;
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot grow RigidBodyPool while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "RigidBodyPool growth", err)) return false;
         const uint32_t new_cap = next_grown_capacity(capacity, required, 16u);
         if (!grow_gpu_buffer(dev, states,
                              static_cast<size_t>(count) * sizeof(RigidBodyGpuState),
@@ -425,6 +423,7 @@ public:
 
     bool ensure_sdf_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
         if (required <= sdf_capacity) return true;
+        if (!assert_no_active_mappings(dev, "RigidBodyPool SDF growth", err)) return false;
         const uint32_t new_cap = next_grown_capacity(sdf_capacity, required, 1024u);
         if (!grow_gpu_buffer(dev, sdf_pool,
                              static_cast<size_t>(sdf_count) * sizeof(float),
@@ -438,6 +437,7 @@ public:
 
     bool ensure_hull_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
         if (required <= hull_capacity) return true;
+        if (!assert_no_active_mappings(dev, "RigidBodyPool hull growth", err)) return false;
         const uint32_t new_cap = next_grown_capacity(hull_capacity, required, 256u);
         if (!grow_gpu_buffer(dev, hull_vertices,
                              static_cast<size_t>(hull_count) * sizeof(Float4),
@@ -479,10 +479,7 @@ public:
 
     bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
         if (required <= capacity) return true;
-        if (dev.active_mapping_count() > 0) {
-            err = "Cannot grow ConstraintBank while a buffer mapping is active";
-            return false;
-        }
+        if (!assert_no_active_mappings(dev, "ConstraintBank growth", err)) return false;
         const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
         if (!grow_gpu_buffer(dev, indices,
                              static_cast<size_t>(count) * sizeof(Uint4),
@@ -506,6 +503,226 @@ public:
                              "ConstraintBank.lambdas", err)) {
             return false;
         }
+        capacity = new_cap;
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 3 TetPool (stable Neo-Hookean tetrahedra, color-scheduled)
+// ---------------------------------------------------------------------------
+class TetPool {
+public:
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+    uint32_t surface_count = 0;
+    uint32_t surface_capacity = 0;
+
+    rhi::RhiBuffer tet_indices{};       // Uint4[capacity]
+    rhi::RhiBuffer dm_inv_col0{};       // Float4[capacity], xyz = Dm^-1 column 0
+    rhi::RhiBuffer dm_inv_col1{};       // Float4[capacity], xyz = Dm^-1 column 1
+    rhi::RhiBuffer dm_inv_col2{};       // Float4[capacity], xyz = Dm^-1 column 2
+    rhi::RhiBuffer rest_material{};     // Float4: rest_volume, lame_lambda, lame_mu, reserved
+    rhi::RhiBuffer tet_params{};        // Float4: hydro_c, deviatoric_c, gamma, damping
+    rhi::RhiBuffer tet_lambdas{};       // Float4: lambda_h, lambda_d, flags_bits, entity_id_bits
+    rhi::RhiBuffer tet_meta{};          // Uint4: entity_id, flags, color, reserved
+    rhi::RhiBuffer surface_triangles{}; // Uint4: p0, p1, p2, entity_id
+    std::vector<uint32_t> color_offsets;
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(tet_indices);
+        dev->destroy_buffer(dm_inv_col0);
+        dev->destroy_buffer(dm_inv_col1);
+        dev->destroy_buffer(dm_inv_col2);
+        dev->destroy_buffer(rest_material);
+        dev->destroy_buffer(tet_params);
+        dev->destroy_buffer(tet_lambdas);
+        dev->destroy_buffer(tet_meta);
+        dev->destroy_buffer(surface_triangles);
+        count = capacity = 0;
+        surface_count = surface_capacity = 0;
+        color_offsets.clear();
+    }
+
+    bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= capacity) return true;
+        if (!assert_no_active_mappings(dev, "TetPool growth", err)) return false;
+        const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
+        const size_t old_f4 = static_cast<size_t>(count) * sizeof(Float4);
+        const size_t new_f4 = static_cast<size_t>(new_cap) * sizeof(Float4);
+        const size_t old_u4 = static_cast<size_t>(count) * sizeof(Uint4);
+        const size_t new_u4 = static_cast<size_t>(new_cap) * sizeof(Uint4);
+        if (!grow_gpu_buffer(dev, tet_indices, old_u4, new_u4, "TetPool.tet_indices", err) ||
+            !grow_gpu_buffer(dev, dm_inv_col0, old_f4, new_f4, "TetPool.dm_inv_col0", err) ||
+            !grow_gpu_buffer(dev, dm_inv_col1, old_f4, new_f4, "TetPool.dm_inv_col1", err) ||
+            !grow_gpu_buffer(dev, dm_inv_col2, old_f4, new_f4, "TetPool.dm_inv_col2", err) ||
+            !grow_gpu_buffer(dev, rest_material, old_f4, new_f4, "TetPool.rest_material", err) ||
+            !grow_gpu_buffer(dev, tet_params, old_f4, new_f4, "TetPool.tet_params", err) ||
+            !grow_gpu_buffer(dev, tet_lambdas, old_f4, new_f4, "TetPool.tet_lambdas", err) ||
+            !grow_gpu_buffer(dev, tet_meta, old_u4, new_u4, "TetPool.tet_meta", err)) {
+            return false;
+        }
+        capacity = new_cap;
+        return true;
+    }
+
+    bool ensure_surface_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= surface_capacity) return true;
+        if (!assert_no_active_mappings(dev, "TetPool surface growth", err)) return false;
+        const uint32_t new_cap = next_grown_capacity(surface_capacity, required, 256u);
+        if (!grow_gpu_buffer(
+                dev, surface_triangles,
+                static_cast<size_t>(surface_count) * sizeof(Uint4),
+                static_cast<size_t>(new_cap) * sizeof(Uint4),
+                "TetPool.surface_triangles", err)) return false;
+        surface_capacity = new_cap;
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 3 RigidJointPool (stable body-indexed 6-DOF rows)
+// ---------------------------------------------------------------------------
+class RigidJointPool {
+public:
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+
+    // Packed fixed-stride records keep every joint kernel below the 20-slot
+    // storage-buffer limit.  Each indexed record is laid out as follows:
+    //   joint_frames       : Float4[4] = anchor A, anchor B, frame A, frame B
+    //   limit_modes        : Uint4[2]  = linear xyz, angular xyz
+    //   limit_bounds       : Float4[4] = linear lower/upper, angular lower/upper
+    //   compliance_damping : Float4[4] = linear/angular compliance, then damping
+    //   drive_targets      : Float4[2] = linear, angular
+    //   drive_velocities   : Float4[2] = linear, angular
+    //   drive_stiffness    : Float4[2] = linear, angular
+    //   row_lambdas        : Float4[2] = XPBD rows 0..3, then rows 4..5 + padding
+    rhi::RhiBuffer joint_bodies{};          // Uint4: body_a, body_b, type, reserved
+    rhi::RhiBuffer joint_frames{};          // Float4[4 * capacity]
+    rhi::RhiBuffer limit_modes{};           // Uint4[2 * capacity]
+    rhi::RhiBuffer limit_bounds{};          // Float4[4 * capacity]
+    rhi::RhiBuffer compliance_damping{};   // Float4[4 * capacity]
+    rhi::RhiBuffer drive_targets{};         // Float4[2 * capacity]
+    rhi::RhiBuffer drive_velocities{};      // Float4[2 * capacity]
+    rhi::RhiBuffer drive_stiffness{};       // Float4[2 * capacity]
+    rhi::RhiBuffer break_thresholds{};      // Float4: force, torque, reserved, reserved
+    rhi::RhiBuffer row_lambdas{};           // Float4[2 * capacity]
+    rhi::RhiBuffer flags{};                 // uint32_t[capacity]
+    rhi::RhiBuffer break_bitset{};          // uint32_t[ceil(capacity / 32)]
+    std::vector<uint32_t> color_offsets;
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(joint_bodies);
+        dev->destroy_buffer(joint_frames);
+        dev->destroy_buffer(limit_modes);
+        dev->destroy_buffer(limit_bounds);
+        dev->destroy_buffer(compliance_damping);
+        dev->destroy_buffer(drive_targets);
+        dev->destroy_buffer(drive_velocities);
+        dev->destroy_buffer(drive_stiffness);
+        dev->destroy_buffer(break_thresholds);
+        dev->destroy_buffer(row_lambdas);
+        dev->destroy_buffer(flags);
+        dev->destroy_buffer(break_bitset);
+        count = capacity = 0;
+        color_offsets.clear();
+    }
+
+    bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= capacity) return true;
+        if (!assert_no_active_mappings(dev, "RigidJointPool growth", err)) return false;
+        const uint32_t new_cap = next_grown_capacity(capacity, required, 64u);
+        const size_t old_u4 = static_cast<size_t>(count) * sizeof(Uint4);
+        const size_t new_u4 = static_cast<size_t>(new_cap) * sizeof(Uint4);
+        const size_t old_rows = static_cast<size_t>(count) * 2u * sizeof(Float4);
+        const size_t new_rows = static_cast<size_t>(new_cap) * 2u * sizeof(Float4);
+        const auto grow_f4 = [&](rhi::RhiBuffer& b, uint32_t old_stride, uint32_t new_stride, const char* label) {
+            return grow_gpu_buffer(
+                dev, b,
+                static_cast<size_t>(count) * old_stride * sizeof(Float4),
+                static_cast<size_t>(new_cap) * new_stride * sizeof(Float4),
+                label, err);
+        };
+        if (!grow_gpu_buffer(dev, joint_bodies, old_u4, new_u4, "RigidJointPool.joint_bodies", err) ||
+            !grow_f4(joint_frames, 4u, 4u, "RigidJointPool.joint_frames") ||
+            !grow_gpu_buffer(dev, limit_modes,
+                             static_cast<size_t>(count) * 2u * sizeof(Uint4),
+                             static_cast<size_t>(new_cap) * 2u * sizeof(Uint4),
+                             "RigidJointPool.limit_modes", err) ||
+            !grow_f4(limit_bounds, 4u, 4u, "RigidJointPool.limit_bounds") ||
+            !grow_f4(compliance_damping, 4u, 4u, "RigidJointPool.compliance_damping") ||
+            !grow_f4(drive_targets, 2u, 2u, "RigidJointPool.drive_targets") ||
+            !grow_f4(drive_velocities, 2u, 2u, "RigidJointPool.drive_velocities") ||
+            !grow_f4(drive_stiffness, 2u, 2u, "RigidJointPool.drive_stiffness") ||
+            !grow_f4(break_thresholds, 1u, 1u, "RigidJointPool.break_thresholds") ||
+            !grow_gpu_buffer(dev, row_lambdas, old_rows, new_rows, "RigidJointPool.row_lambdas", err) ||
+            !grow_gpu_buffer(dev, flags, static_cast<size_t>(count) * sizeof(uint32_t), static_cast<size_t>(new_cap) * sizeof(uint32_t), "RigidJointPool.flags", err)) {
+            return false;
+        }
+        const uint32_t old_words = (capacity + 31u) / 32u;
+        const uint32_t new_words = (new_cap + 31u) / 32u;
+        if (!grow_gpu_buffer(
+                dev, break_bitset,
+                static_cast<size_t>(old_words) * sizeof(uint32_t),
+                static_cast<size_t>(new_words) * sizeof(uint32_t),
+                "RigidJointPool.break_bitset", err)) return false;
+        capacity = new_cap;
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 3 CosseratRodPool (one record per simulated hair segment)
+// ---------------------------------------------------------------------------
+class CosseratRodPool {
+public:
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+
+    rhi::RhiBuffer orientations{};       // Float4 xyzw
+    rhi::RhiBuffer pred_orientations{};  // Float4 xyzw
+    rhi::RhiBuffer prev_orientations{};  // Float4 xyzw
+    rhi::RhiBuffer angular_velocities{};// Float4 xyz=omega, w=inv inertia
+    rhi::RhiBuffer rest_darboux{};       // Float4 xyz=Omega0, w=rest length
+    rhi::RhiBuffer rod_params{};         // Float4: stretch/shear c, bend c, twist c, damping
+    rhi::RhiBuffer rod_lambdas{};        // Float4: stretch/shear row, bend row, twist row, reserved
+    rhi::RhiBuffer rod_meta{};           // Uint4: p0, p1, next segment, flags
+    std::vector<uint32_t> color_offsets;
+
+    void release(rhi::RhiDevice* dev) {
+        if (!dev) return;
+        dev->destroy_buffer(orientations);
+        dev->destroy_buffer(pred_orientations);
+        dev->destroy_buffer(prev_orientations);
+        dev->destroy_buffer(angular_velocities);
+        dev->destroy_buffer(rest_darboux);
+        dev->destroy_buffer(rod_params);
+        dev->destroy_buffer(rod_lambdas);
+        dev->destroy_buffer(rod_meta);
+        count = capacity = 0;
+        color_offsets.clear();
+    }
+
+    bool ensure_capacity(rhi::RhiDevice& dev, uint32_t required, std::string& err) {
+        if (required <= capacity) return true;
+        if (!assert_no_active_mappings(dev, "CosseratRodPool growth", err)) return false;
+        const uint32_t new_cap = next_grown_capacity(capacity, required, 256u);
+        const size_t old_f4 = static_cast<size_t>(count) * sizeof(Float4);
+        const size_t new_f4 = static_cast<size_t>(new_cap) * sizeof(Float4);
+        if (!grow_gpu_buffer(dev, orientations, old_f4, new_f4, "CosseratRodPool.orientations", err) ||
+            !grow_gpu_buffer(dev, pred_orientations, old_f4, new_f4, "CosseratRodPool.pred_orientations", err) ||
+            !grow_gpu_buffer(dev, prev_orientations, old_f4, new_f4, "CosseratRodPool.prev_orientations", err) ||
+            !grow_gpu_buffer(dev, angular_velocities, old_f4, new_f4, "CosseratRodPool.angular_velocities", err) ||
+            !grow_gpu_buffer(dev, rest_darboux, old_f4, new_f4, "CosseratRodPool.rest_darboux", err) ||
+            !grow_gpu_buffer(dev, rod_params, old_f4, new_f4, "CosseratRodPool.rod_params", err) ||
+            !grow_gpu_buffer(dev, rod_lambdas, old_f4, new_f4, "CosseratRodPool.rod_lambdas", err) ||
+            !grow_gpu_buffer(dev, rod_meta,
+                             static_cast<size_t>(count) * sizeof(Uint4),
+                             static_cast<size_t>(new_cap) * sizeof(Uint4),
+                             "CosseratRodPool.rod_meta", err)) return false;
         capacity = new_cap;
         return true;
     }

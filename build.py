@@ -363,6 +363,8 @@ def build_world_library(offline_slang: bool = False) -> Path:
     cloth_hair_cpp = NATIVE_DIR / "modules" / "cloth_hair_module.cpp"
     fluid_rigid_cpp = NATIVE_DIR / "modules" / "fluid_rigid_module.cpp"
     coupling_cpp = NATIVE_DIR / "modules" / "coupling_module.cpp"
+    soft_body_cpp = NATIVE_DIR / "modules" / "soft_body_module.cpp"
+    rigid_joint_cpp = NATIVE_DIR / "modules" / "rigid_joint_module.cpp"
 
     if sys.platform == "darwin":
         out_lib = BIN_DIR / MACOS_WORLD_LIBRARY
@@ -380,6 +382,8 @@ def build_world_library(offline_slang: bool = False) -> Path:
             (cloth_hair_cpp, world_build / "cloth_hair_module.o", ["-x", "c++"]),
             (fluid_rigid_cpp, world_build / "fluid_rigid_module.o", ["-x", "c++"]),
             (coupling_cpp, world_build / "coupling_module.o", ["-x", "c++"]),
+            (soft_body_cpp, world_build / "soft_body_module.o", ["-x", "c++"]),
+            (rigid_joint_cpp, world_build / "rigid_joint_module.o", ["-x", "c++"]),
         ]
         for src, obj, extra in compile_units:
             proc = subprocess.run(
@@ -426,7 +430,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             "if errorlevel 1 exit /b 1\r\n"
             f'cl.exe /nologo /utf-8 /O2 /Oi /Ot /DNDEBUG /DXPBD_WORLD_BUILD_DLL /std:c++20 /EHsc /MD /LD '
             f'/I"{NATIVE_DIR}" /I"{NATIVE_DIR / "include"}" '
-            f'/Tp"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" "{fluid_rigid_cpp}" "{coupling_cpp}" '
+             f'/Tp"{rhi_metal}" "{rhi_vulkan}" "{rhi_cuda}" "{world_cpp}" "{cloth_hair_cpp}" "{fluid_rigid_cpp}" "{coupling_cpp}" "{soft_body_cpp}" "{rigid_joint_cpp}" '
             f'/Fo"{world_build}\\\\" '
             f'/link /IMPLIB:"{world_build}\\gpu_xpbd_world.lib" /OUT:"{out_lib}"\r\n',
             encoding="utf-8",
@@ -444,6 +448,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
                 "-fvisibility=hidden", f"-I{NATIVE_DIR}", f"-I{NATIVE_DIR / 'include'}",
                 "-x", "c++", str(rhi_metal), str(rhi_vulkan), str(rhi_cuda), str(world_cpp),
                 str(cloth_hair_cpp), str(fluid_rigid_cpp), str(coupling_cpp),
+                str(soft_body_cpp), str(rigid_joint_cpp),
                 "-ldl", "-o", str(out_lib),
             ],
             capture_output=True,

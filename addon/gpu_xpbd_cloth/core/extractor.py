@@ -25,6 +25,12 @@ from .hair_guides import (
     sample_guide_local_from_curves_points,
 )
 from .pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES
+from .phase3_extractor import (
+    CosseratInitialState,
+    SoftBodyMeshData,
+    compute_cosserat_initial_state,
+    extract_soft_body_data,
+)
 
 
 class HairGuideTopologyError(ValueError):

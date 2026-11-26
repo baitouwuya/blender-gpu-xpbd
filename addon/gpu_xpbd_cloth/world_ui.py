@@ -49,6 +49,8 @@ class GPUXPBD_PT_unified_world(bpy.types.Panel):
         grid.label(text=f"{_t('Hair')}: {len(roster['HAIR'])}", icon="CURVES_DATA")
         grid.label(text=f"{_t('Fluid')}: {len(roster['FLUID_SOURCE']) + len(roster['FLUID_INFLOW'])}", icon="MOD_FLUIDSIM")
         grid.label(text=f"{_t('Rigid 6-DOF')}: {len(roster['RIGID_DYNAMIC'])}", icon="RIGID_BODY")
+        grid.label(text=f"{_t('Soft Bodies')}: {len(roster['SOFT_BODY'])}", icon="MOD_SOFT_BODY")
+        grid.label(text=f"{_t('Joints')}: {len(roster['RIGID_JOINT'])}", icon="CONSTRAINT_BONE")
         grid.label(text=f"{_t('Colliders')}: {len(roster['COLLIDER'])}", icon="MOD_PHYSICS")
         grid.label(text=f"{_t('Fields')}: {len(roster['FORCE_FIELD'])}", icon="FORCE_WIND")
 
@@ -159,6 +161,112 @@ class GPUXPBD_PT_world_fluid_coupling(bpy.types.Panel):
         col_cp.prop(w, "cloth_rigid_friction", text=_t("Rigid Friction"))
 
 
+class GPUXPBD_PT_world_phase3_objects(bpy.types.Panel):
+    bl_label = "Phase 3 Object Physics"
+    bl_idname = "GPUXPBD_PT_world_phase3_objects"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "GPU XPBD"
+    bl_parent_id = "GPUXPBD_PT_unified_world"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @staticmethod
+    def _axis_modes(layout, cfg, prefix: str, label: str) -> None:
+        box = layout.box()
+        box.label(text=_t(label))
+        row = box.row(align=True)
+        row.prop(cfg, f"{prefix}_x", text="X")
+        row.prop(cfg, f"{prefix}_y", text="Y")
+        row.prop(cfg, f"{prefix}_z", text="Z")
+
+    def draw(self, context):
+        obj = context.object
+        layout = self.layout
+        if obj is None or getattr(obj, "gpuxpbd", None) is None:
+            layout.label(text=_t("Select an object to assign a physics role"), icon="INFO")
+            return
+        cfg = obj.gpuxpbd
+        layout.prop(cfg, "role", text=_t("Physics Role"))
+
+        if cfg.role == "SOFT_BODY":
+            box = layout.box()
+            box.label(text=_t("Tet Soft Body"), icon="MOD_SOFT_BODY")
+            box.prop(cfg, "soft_young_modulus")
+            box.prop(cfg, "soft_poisson_ratio")
+            row = box.row(align=True)
+            row.prop(cfg, "soft_hydro_compliance")
+            row.prop(cfg, "soft_dev_compliance")
+            row.prop(cfg, "soft_volume_scale")
+            row.prop(cfg, "soft_tet_resolution")
+            row = box.row(align=True)
+            row.prop(cfg, "soft_damping")
+            row.prop(cfg, "soft_friction")
+            row.prop(cfg, "soft_thickness")
+            box.prop(cfg, "soft_pin_group")
+            row = box.row(align=True)
+            row.prop(cfg, "soft_enable_ground")
+            row.prop(cfg, "soft_enable_collision")
+
+        if cfg.role == "RIGID_JOINT":
+            box = layout.box()
+            box.label(text=_t("6-DOF Rigid Joint"), icon="CONSTRAINT_BONE")
+            box.prop(cfg, "joint_type")
+            box.prop(cfg, "joint_body_a")
+            box.prop(cfg, "joint_body_b")
+            self._axis_modes(box, cfg, "joint_linear_limit_mode", "Linear Limit Modes")
+            self._axis_modes(box, cfg, "joint_angular_limit_mode", "Angular Limit Modes")
+            box.prop(cfg, "joint_linear_lower")
+            box.prop(cfg, "joint_linear_upper")
+            box.prop(cfg, "joint_angular_lower")
+            box.prop(cfg, "joint_angular_upper")
+            box.prop(cfg, "joint_linear_compliance")
+            box.prop(cfg, "joint_angular_compliance")
+            box.prop(cfg, "joint_damping")
+            box.prop(cfg, "joint_enable_motor")
+            if cfg.joint_enable_motor:
+                box.prop(cfg, "joint_motor_target_position")
+                box.prop(cfg, "joint_motor_target_velocity")
+                box.prop(cfg, "joint_motor_stiffness")
+            box.prop(cfg, "joint_breakable")
+            if cfg.joint_breakable:
+                box.prop(cfg, "joint_break_force")
+                box.prop(cfg, "joint_break_torque")
+            if obj.get("gpuxpbd_joint_broken", False):
+                box.label(text=_t("Joint Broken"), icon="ERROR")
+
+        if cfg.role == "CLOTH":
+            box = layout.box()
+            box.label(text=_t("Cloth Plasticity & Tearing"), icon="MOD_CLOTH")
+            box.prop(cfg, "cloth_enable_plasticity")
+            if cfg.cloth_enable_plasticity:
+                box.prop(cfg, "cloth_stretch_yield")
+                box.prop(cfg, "cloth_stretch_plastic_rate")
+                box.prop(cfg, "cloth_stretch_plastic_max")
+                box.prop(cfg, "cloth_bend_yield")
+                box.prop(cfg, "cloth_bend_plastic_rate")
+                box.prop(cfg, "cloth_bend_plastic_max")
+            box.prop(cfg, "cloth_enable_tearing")
+            if cfg.cloth_enable_tearing:
+                box.prop(cfg, "cloth_tear_stretch_threshold")
+                box.prop(cfg, "cloth_tear_bend_threshold")
+                box.prop(cfg, "cloth_max_tears_per_frame")
+                box.prop(cfg, "cloth_enable_topology_split")
+                if obj.get("gpuxpbd_topology_epoch", 0):
+                    box.label(text=f"{_t('Topology Epoch')}: {obj.get('gpuxpbd_topology_epoch')}", icon="MESH_DATA")
+
+        if cfg.role == "HAIR":
+            box = layout.box()
+            box.label(text=_t("Cosserat Twist Hair"), icon="CURVES_DATA")
+            box.prop(cfg, "hair_enable_cosserat")
+            if cfg.hair_enable_cosserat:
+                box.prop(cfg, "hair_cosserat_stretch_shear_compliance")
+                box.prop(cfg, "hair_cosserat_bend_compliance")
+                box.prop(cfg, "hair_cosserat_twist_compliance")
+                box.prop(cfg, "hair_cosserat_angular_damping")
+                box.prop(cfg, "hair_cosserat_frame_inertia_scale")
+                box.prop(cfg, "hair_cosserat_rest_twist_rate")
+
+
 class GPUXPBD_PT_world_quick_setup(bpy.types.Panel):
     bl_label = "Quick Setup Helpers"
     bl_idname = "GPUXPBD_PT_world_quick_setup"
@@ -179,14 +287,23 @@ class GPUXPBD_PT_world_quick_setup(bpy.types.Panel):
         op3.setup_kind = "FLUID_OUTFLOW"
         op4 = col.operator("gpuxpbd.quick_setup_world_entity", text=_t("Add 6-DOF Rigid Body"), icon="RIGID_BODY")
         op4.setup_kind = "RIGID_DYNAMIC"
+        op5 = col.operator("gpuxpbd.quick_setup_world_entity", text=_t("Create Soft Body Drop"), icon="MOD_SOFT_BODY")
+        op5.setup_kind = "SOFT_BODY_DROP"
+        op6 = col.operator("gpuxpbd.quick_setup_world_entity", text=_t("Create Hinge Pendulum Chain"), icon="CONSTRAINT_BONE")
+        op6.setup_kind = "RIGID_HINGE_CHAIN"
+        op7 = col.operator("gpuxpbd.quick_setup_world_entity", text=_t("Create Tearable Cloth Curtain"), icon="MOD_CLOTH")
+        op7.setup_kind = "TEARABLE_CLOTH"
+        op8 = col.operator("gpuxpbd.quick_setup_world_entity", text=_t("Create Cosserat Curly Hair"), icon="CURVES_DATA")
+        op8.setup_kind = "COSSERAT_HAIR"
         layout.separator()
-        op5 = layout.operator("gpuxpbd.quick_setup_world_entity", text=_t("Create Coupled Demo Scene"), icon="SCENE_DATA")
-        op5.setup_kind = "COUPLED_DEMO"
+        op9 = layout.operator("gpuxpbd.quick_setup_world_entity", text=_t("Create Coupled Demo Scene"), icon="SCENE_DATA")
+        op9.setup_kind = "COUPLED_DEMO"
 
 
 WORLD_UI_CLASSES = (
     GPUXPBD_PT_unified_world,
     GPUXPBD_PT_world_solver,
     GPUXPBD_PT_world_fluid_coupling,
+    GPUXPBD_PT_world_phase3_objects,
     GPUXPBD_PT_world_quick_setup,
 )

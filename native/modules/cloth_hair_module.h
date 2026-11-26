@@ -5,10 +5,14 @@
 #include "../core/counting_sort_grid.h"
 #include "../core/shared_bvh.h"
 #include "../core/topology_prep.h"
+#include "../core/phase3_cloth_hair_prep.h"
 #include "module_interface.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -67,13 +71,36 @@ struct ConstraintRange {
     std::vector<uint32_t> color_offsets;
 };
 
+struct ClothTearState {
+    enum Set : size_t { Stretch, Sewing, Bend, Lra, SetCount };
+    std::array<uint32_t, SetCount + 1> row_offsets{};
+    uint32_t bank_offset = 0;
+    std::vector<core::Uint4> indices; // entity-local particle IDs
+    std::vector<uint32_t> flags;
+    std::array<std::vector<uint32_t>, SetCount> first_tear_colors;
+    std::vector<std::vector<uint32_t>> incident_rows;
+    std::vector<std::vector<size_t>> render_corners;
+    std::vector<uint8_t> queued_rows;
+    std::vector<uint32_t> pending_split_vertices;
+    std::vector<uint32_t> pending_checks;
+    core::cloth3::TearTopology mesh;
+
+    bool structural(uint32_t row) const {
+        return row < row_offsets[Sewing] || (row >= row_offsets[Bend] && row < row_offsets[Lra]);
+    }
+    bool checks_connectivity(uint32_t row) const { return structural(row) || row >= row_offsets[Lra]; }
+    unsigned arity(uint32_t row) const { return row >= row_offsets[Bend] && row < row_offsets[Lra] ? 4u : 2u; }
+};
+
 struct ClothHairEntityState {
     XpbdEntityId id = 0;
     XpbdEntityKind kind = XPBD_ENTITY_CLOTH;
     uint32_t particle_offset = 0;
     uint32_t particle_count = 0;
+    uint32_t particle_capacity = 0; // reserved pool span, independent of the live count
     uint32_t render_offset = 0;
     uint32_t render_count = 0;
+    uint32_t render_slot_capacity = 0;
     uint32_t triangle_offset = 0;
     uint32_t triangle_count = 0;
     uint32_t flags = 0;
@@ -99,10 +126,24 @@ struct ClothHairEntityState {
     ConstraintRange bend;
     ConstraintRange lra;
     ConstraintRange volume;
+    XpbdClothPhase3Config plastic{};
+    uint32_t scratch = 0, scratch_capacity = 0, tear_budget = 0;
+    uint32_t rod_offset = 0, rod_count = 0;
+    bool rods_enabled = false;
+    std::vector<core::cloth3::Edge> segments;
+    std::vector<core::Float4> rest_points;
+    std::vector<core::cloth3::RootFrame> root_frames;
+    std::vector<core::cloth3::Face> render_faces;
+    std::unique_ptr<ClothTearState> tear;
+    uint32_t broken_count = 0;
+    std::vector<XpbdTopologyEvent> events;
+    uint64_t epoch = 0;
+    uint32_t split_count = 0;
 };
 
 class ClothHairModule final : public IXpbdModule {
 public:
+    ~ClothHairModule() override;
     const char* name() const override { return "cloth_hair"; }
 
     bool on_register(XpbdModuleContext& ctx, std::string& err) override;
@@ -112,6 +153,21 @@ public:
     bool on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::string& err) override;
     bool on_post_vel(XpbdModuleContext& ctx, std::string& err) override;
     bool on_frame_finish(XpbdModuleContext& ctx, std::string& err) override;
+    bool on_substep_finish(WorldContext&, rhi::RhiCommandList&) override;
+    bool on_frame_post_submit(WorldContext&) override;
+    XpbdStatus configure_cloth_phase3(XpbdEntityId, const XpbdClothPhase3Config&, std::string&);
+    XpbdStatus configure_hair_cosserat(XpbdEntityId, const XpbdHairCosseratConfig&, std::string&);
+    bool on_hair_pin_targets(XpbdEntityId, const float* targets_xyzw, uint32_t count, std::string&);
+    XpbdStatus get_entity_topology_info(XpbdEntityId, XpbdTopologyInfo&, std::string&) const;
+    XpbdStatus copy_entity_topology(XpbdEntityId, uint32_t*, uint32_t, uint32_t*, uint32_t, std::string&) const;
+    XpbdStatus copy_entity_topology_events(XpbdEntityId, XpbdTopologyEvent*, uint32_t, uint32_t*,
+                                           std::string&) const;
+    const ClothHairEntityState& entity_state(XpbdEntityId id) const { return entities_.at(id); }
+    // Absolute particle IDs, valid until the next topology or entity mutation.
+    std::span<const core::Uint4> surface_triangles(XpbdEntityId id) const {
+        const auto& e = entity_state(id);
+        return std::span<const core::Uint4>(host_triangles_).subspan(e.triangle_offset, e.triangle_count);
+    }
 
     bool prepare_cloth(const XpbdClothDesc& desc, PreparedClothHair& out, std::string& err) const;
     bool prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& out, std::string& err) const;
@@ -141,6 +197,7 @@ private:
     rhi::RhiDevice* device_ = nullptr;
     rhi::RhiCommandBatch* batch_ = nullptr;
     core::ParticlePool* particles_ = nullptr;
+    core::CosseratRodPool* rods_ = nullptr;
     core::ConstraintBank* constraints_ = nullptr;
     core::ForceFieldPool* force_field_pool_ = nullptr;
     core::DynamicSAHBVH* shared_bvh_ = nullptr;
@@ -148,6 +205,7 @@ private:
     std::unordered_map<XpbdEntityId, ClothHairEntityState> entities_;
     std::vector<XpbdEntityId> entity_order_;
 
+    rhi::RhiBuffer tear_upload_{};
     rhi::RhiBuffer triangle_indices_{};
     rhi::RhiBuffer vertex_maps_{};
     rhi::RhiBuffer render_to_sim_{};
@@ -180,7 +238,6 @@ private:
     uint32_t map_capacity_ = 0;
     uint32_t residual_sim_capacity_ = 0;
     uint32_t volume_gradient_capacity_ = 0;
-    uint32_t field_capacity_ = 0;
     uint32_t field_data_capacity_ = 0;
     uint32_t field_meta_capacity_ = 0;
     uint32_t self_hash_particle_capacity_ = 0;
@@ -188,7 +245,14 @@ private:
     uint32_t self_hash_block_capacity_ = 0;
     float self_hash_inv_cell_size_ = 0.0f;
 
-    bool ensure_module_buffers(std::string& err);
+    bool ensure_module_buffers(std::string& err, uint32_t render_slots = 0);
+    bool dispatch_rods(const ClothHairEntityState&, uint32_t kernel, uint32_t color, float dt, std::string&);
+    bool initialize_tearing(ClothHairEntityState&, std::string&);
+    bool reserve_tear_particles(uint32_t base, uint32_t required, uint32_t& capacity, std::string&);
+    bool apply_tears(ClothHairEntityState&, const std::vector<uint32_t>&, uint64_t, std::string&);
+    bool rebuild_tear_self_1ring(const ClothHairEntityState&, uint32_t base, uint32_t count, std::string&);
+    void replace_self_1ring(uint32_t base, uint32_t count, std::span<const uint32_t> offsets,
+                            std::span<const uint32_t> ids);
     bool upload_force_fields(const std::vector<XpbdForceField>* fields, std::string& err);
     bool upload_broadphase(const XpbdModuleContext& ctx, std::string& err);
     bool build_self_hash(const XpbdModuleContext& ctx, std::string& err);

@@ -8,6 +8,7 @@ import math
 import bpy
 from bpy.app.handlers import persistent
 from mathutils import Vector
+import numpy as np
 
 from .core.extractor import is_rna_alive
 from .core.fluid_scene import source_bounds
@@ -329,6 +330,10 @@ class GPUXPBD_OT_quick_setup_world_entity(bpy.types.Operator):
             ("FLUID_INFLOW", "Fluid Inflow", "Create a nozzle cube emitting continuous fluid"),
             ("FLUID_OUTFLOW", "Fluid Outflow", "Create a drain region removing fluid particles"),
             ("RIGID_DYNAMIC", "6-DOF Rigid Body", "Create a dynamic 6-DOF rigid sphere/cube"),
+            ("SOFT_BODY_DROP", "Soft Body Drop", "Create a tetrahedral soft cube above the ground"),
+            ("RIGID_HINGE_CHAIN", "6-DOF Hinge Chain", "Create a world-anchored rigid hinge pendulum chain"),
+            ("TEARABLE_CLOTH", "Tearable Cloth Curtain", "Create a pinned cloth curtain with plasticity and tearing enabled"),
+            ("COSSERAT_HAIR", "Cosserat Curly Hair", "Create a torsion-preserving curly hair test groom"),
             ("COUPLED_DEMO", "Coupled Demo", "Create a waterfall + hanging cloth + rigid body coupled scene"),
         ],
         default="FLUID_DOMAIN",
@@ -377,6 +382,77 @@ class GPUXPBD_OT_quick_setup_world_entity(bpy.types.Operator):
             ob = _make_cube("XPBD Rigid Body", (0.0, 0.0, 0.9), (0.3, 0.3, 0.3))
             ob.gpuxpbd.role = "RIGID_DYNAMIC"
             ob.gpuxpbd.rigid_density_ratio = 0.55
+        elif kind == "SOFT_BODY_DROP":
+            ob = _make_cube("XPBD Soft Body", (0.0, 0.0, 1.35), (0.35, 0.35, 0.35))
+            ob.gpuxpbd.role = "SOFT_BODY"
+            # Deterministic five-tet cube split.  Native extraction validates
+            # orientation and rejects degeneracy before uploading.
+            ob["xpbd_tet_indices"] = [0, 1, 3, 4, 1, 2, 3, 6, 1, 4, 5, 6, 3, 4, 6, 7, 1, 3, 4, 6]
+            ob.gpuxpbd.soft_enable_ground = True
+            ob.gpuxpbd.soft_enable_collision = True
+        elif kind == "RIGID_HINGE_CHAIN":
+            bodies = []
+            for index in range(3):
+                body = _make_cube(f"XPBD Hinge Body {index + 1}", (0.0, 0.0, 1.5 - index * 0.65), (0.18, 0.18, 0.28))
+                body.gpuxpbd.role = "RIGID_DYNAMIC"
+                body.gpuxpbd.rigid_density_ratio = 1.0
+                bodies.append(body)
+            for index in range(3):
+                joint = bpy.data.objects.new(f"XPBD Hinge Joint {index + 1}", None)
+                joint.empty_display_type = "ARROWS"
+                joint.empty_display_size = 0.12
+                joint.location = (0.0, 0.0, 1.18 - index * 0.65)
+                col.objects.link(joint)
+                joint.gpuxpbd.role = "RIGID_JOINT"
+                joint.gpuxpbd.joint_type = "HINGE"
+                joint.gpuxpbd.joint_body_a = bodies[index]
+                joint.gpuxpbd.joint_body_b = bodies[index + 1] if index + 1 < len(bodies) else None
+                if index == 0:
+                    joint.gpuxpbd.joint_body_b = None
+        elif kind == "TEARABLE_CLOTH":
+            me = bpy.data.meshes.new("XPBD Tearable Curtain")
+            bm = bmesh.new()
+            bmesh.ops.create_grid(bm, x_segments=18, y_segments=14, size=1.0)
+            for vertex in bm.verts:
+                vertex.co = (vertex.co.x, 0.0, vertex.co.y)
+            bm.to_mesh(me)
+            bm.free()
+            cloth = bpy.data.objects.new("XPBD Tearable Curtain", me)
+            cloth.location = (0.0, 0.0, 1.8)
+            cloth.scale = (1.2, 0.08, 1.0)
+            col.objects.link(cloth)
+            group = cloth.vertex_groups.new(name="Pin")
+            top = [v.index for v in me.vertices if v.co.z > 0.49]
+            group.add(top, 1.0, "REPLACE")
+            cloth.gpuxpbd.role = "CLOTH"
+            cloth.gpuxpbd.pin_group = "Pin"
+            cloth.gpuxpbd.cloth_enable_plasticity = True
+            cloth.gpuxpbd.cloth_enable_tearing = True
+            cloth.gpuxpbd.cloth_enable_topology_split = True
+            cloth.gpuxpbd.cloth_tear_stretch_threshold = 1.25
+            cloth.gpuxpbd.cloth_max_tears_per_frame = 128
+        elif kind == "COSSERAT_HAIR":
+            curves = bpy.data.hair_curves.new("XPBD Cosserat Curly Hair")
+            strand_count = 20
+            points_per_strand = 10
+            curves.add_curves([points_per_strand] * strand_count)
+            points = np.empty((strand_count * points_per_strand, 3), dtype=np.float32)
+            for strand in range(strand_count):
+                angle = 2.0 * math.pi * strand / strand_count
+                for index in range(points_per_strand):
+                    t = index / (points_per_strand - 1)
+                    radius = 0.28 + 0.08 * math.sin(3.0 * math.pi * t + angle)
+                    points[strand * points_per_strand + index] = (
+                        radius * math.cos(angle + 2.5 * t),
+                        radius * math.sin(angle + 2.5 * t),
+                        1.4 + 0.5 * t,
+                    )
+            curves.points.foreach_set("position", points.ravel())
+            hair = bpy.data.objects.new("XPBD Cosserat Curly Hair", curves)
+            col.objects.link(hair)
+            hair.gpuxpbd.role = "HAIR"
+            hair.gpuxpbd.hair_enable_cosserat = True
+            hair.gpuxpbd.hair_cosserat_twist_compliance = 5e-7
         elif kind == "COUPLED_DEMO":
             dom = bpy.data.objects.new("XPBD Demo Domain", None)
             dom.empty_display_type = "CUBE"

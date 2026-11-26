@@ -144,10 +144,48 @@ extern "C" __global__ void cloth_hair_solve_bend_cuda(
     const float4 p0 = predicted[ids.x];
     const float4 p1 = predicted[ids.y];
     const float4 p2 = predicted[ids.z];
-    const float4 p3 = predicted[ids.w];
     const float w0 = fmaxf(0.0f, p0.w);
     const float w1 = fmaxf(0.0f, p1.w);
     const float w2 = fmaxf(0.0f, p2.w);
+    if (ids.z == ids.w) {
+        if (w0 + w1 + w2 <= 0.0f) return;
+        const float r0 = rest[c].x;
+        const float r1 = rest[c].y;
+        const float3 chord = xpbd_ch_sub(make_float3(p1.x, p1.y, p1.z), make_float3(p0.x, p0.y, p0.z));
+        const float3 q = xpbd_ch_sub(xpbd_ch_sub(make_float3(p2.x, p2.y, p2.z), make_float3(p0.x, p0.y, p0.z)), xpbd_ch_mul(chord, r0));
+        const float qlen_sq = xpbd_ch_dot(q, q);
+        if (qlen_sq <= 1e-16f) {
+            lambdas[c] = 0.0f;
+            return;
+        }
+        const float inv_qlen = rsqrtf(qlen_sq);
+        const float qlen = qlen_sq * inv_qlen;
+        const float3 n = xpbd_ch_mul(q, inv_qlen);
+        const float C = qlen - r1;
+        const float3 g0 = xpbd_ch_mul(n, r0 - 1.0f);
+        const float3 g1 = xpbd_ch_mul(n, -r0);
+        const float3 g2 = n;
+        const float denom = w0 * xpbd_ch_dot(g0, g0) + w1 * xpbd_ch_dot(g1, g1) + w2 * xpbd_ch_dot(g2, g2);
+        const float alpha = fmaxf(0.0f, props[c].x) * params.inv_dt * params.inv_dt;
+        if (denom + alpha <= 1e-12f) return;
+        const float lambda = lambdas[c];
+        const float d_lambda = (-C - alpha * lambda) / (denom + alpha);
+        lambdas[c] = lambda + d_lambda;
+        if (w0 > 0.0f) {
+            const float3 d = xpbd_ch_mul(g0, w0 * d_lambda);
+            predicted[ids.x] = make_float4(p0.x + d.x, p0.y + d.y, p0.z + d.z, p0.w);
+        }
+        if (w1 > 0.0f) {
+            const float3 d = xpbd_ch_mul(g1, w1 * d_lambda);
+            predicted[ids.y] = make_float4(p1.x + d.x, p1.y + d.y, p1.z + d.z, p1.w);
+        }
+        if (w2 > 0.0f) {
+            const float3 d = xpbd_ch_mul(g2, w2 * d_lambda);
+            predicted[ids.z] = make_float4(p2.x + d.x, p2.y + d.y, p2.z + d.z, p2.w);
+        }
+        return;
+    }
+    const float4 p3 = predicted[ids.w];
     const float w3 = fmaxf(0.0f, p3.w);
     if (w0 + w1 + w2 + w3 <= 0.0f) return;
 
