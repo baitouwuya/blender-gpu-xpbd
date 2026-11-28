@@ -111,22 +111,48 @@ def _poll_guide_curves(self, obj):
 
 def _on_guide_curves_changed(self, _context):
     from .geonodes import (
-        HAIR_SOURCE, find_hair_stage, invalidate_hair_binding, is_hair_cache_bridge_tree, validate_hair_source,
+        HAIR_SOURCE, _validate_hair_donor, find_hair_stage, invalidate_hair_binding,
     )
 
     obj = self.id_data
-    if obj.type == "CURVES":
-        binding = find_hair_stage(obj)
-        if binding is not None and is_hair_cache_bridge_tree(binding.cloth_group):
-            try:
-                donor = validate_hair_source(binding)
-            except ValueError as exc:
-                invalidate_hair_binding(obj, binding, str(exc))
-                binding.set_value(HAIR_SOURCE, None)
-            else:
-                invalidate_hair_binding(obj, binding, "External Guide Curves changed; reset or rebake the groom.")
-                binding.set_value(HAIR_SOURCE, donor)
-            obj.update_tag()
+    if obj.type != "CURVES":
+        return
+    binding = find_hair_stage(obj, include_disabled=True)
+    if binding is None or not binding.is_top_level_modifier:
+        return
+    prev = binding.get_value(HAIR_SOURCE)
+    try:
+        donor = _validate_hair_donor(obj, self.guide_curves_object)
+    except ValueError as exc:
+        invalidate_hair_binding(obj, binding, str(exc))
+        try:
+            previous_source = _validate_hair_donor(obj, prev)
+        except ValueError:
+            previous_source = None
+            binding.set_value(HAIR_SOURCE, None)
+        if self.guide_curves_object != previous_source:
+            self.guide_curves_object = previous_source
+        return
+    binding.set_value(HAIR_SOURCE, donor)
+    if prev != donor and (binding.get_value("_Cache Active") or binding.has_baked_pc2_modifier()):
+        invalidate_hair_binding(obj, binding, "External Guide Curves changed; reset or rebake the groom.")
+    obj.update_tag()
+
+
+def _on_guide_spine_smoothing_changed(self, _context):
+    from .geonodes import HAIR_SPINE_SMOOTHING, find_hair_stage, invalidate_hair_binding
+
+    obj = self.id_data
+    if obj.type != "CURVES":
+        return
+    binding = find_hair_stage(obj, include_disabled=True)
+    if binding is None or not binding.is_top_level_modifier:
+        return
+    if binding.is_hair:
+        binding.set_value(HAIR_SPINE_SMOOTHING, self.hair_guide_spine_smoothing)
+    if binding.get_value("_Cache Active") or binding.has_baked_pc2_modifier():
+        invalidate_hair_binding(obj, binding, "Guide Spine Smoothing changed; reset or rebake the groom.")
+    obj.update_tag()
 
 
 class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
@@ -248,6 +274,16 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
         default=DEFAULT_GUIDE_POINTS,
         min=4,
         max=64,
+    )
+
+    hair_guide_spine_smoothing: FloatProperty(
+        name="Guide Spine Smoothing",
+        description="Fair the simulated guide spine while keeping the pinned roots, tip, and rendered strand detail",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_guide_spine_smoothing_changed,
     )
 
     # Solver Quality & Substeps

@@ -47,8 +47,10 @@ from .core.world_binding import (
     XpbdForceField,
     XpbdWorldClient,
 )
-from .core.hair_guides import DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
-from .core.extractor import HairGuideTopologyError, HairStageContract, _read_hair_topology, evaluated_hair_source
+from .core.hair_guides import ATTR_HAIR_BIND_U, DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
+from .core.extractor import (
+    HairGuideTopologyError, HairStageContract, _read_hair_topology, evaluated_hair_source, hair_binding_fields_digest,
+)
 from .core.pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES, remove_mesh_cache_modifier
 from .core.realtime import AdaptiveStepController
 from .core.world_session import has_active_world_sessions
@@ -65,12 +67,15 @@ NATIVE_BLENDER_HAIR_GROUP_NAMES = {"Hair Dynamics", "Hair Dynamics (Experimental
 NATIVE_BLENDER_COLLIDER_GROUP_NAMES = {"Collider"}
 
 GN_SCHEMA_VERSION = 9
-HAIR_GN_SCHEMA_VERSION = 10
+HAIR_GN_SCHEMA_VERSION = 11
 HAIR_POINT_ID = "_gpuxpbd_input_point_id"
 HAIR_STAGE_KEY = "_gpuxpbd_hair_stage"
 HAIR_STATUS = "_gpuxpbd_hair_status"
 HAIR_INVALIDATED = "_gpuxpbd_hair_invalidated"
 HAIR_SOURCE = "External Guide Curves"
+HAIR_SPINE_SMOOTHING = "Guide Spine Smoothing"
+HAIR_SPINE_DESCRIPTION = "Fair the simulated guide spine while keeping the pinned roots, tip, and rendered strand detail"
+HAIR_CAPTURE_STATIONS = "_Capture Bind Stations"
 HAIR_BOUND_SOURCE = "_Validated Guide Curves"
 HAIR_BIND_REFERENCE = "_Hair Bind Reference"
 HAIR_REFERENCE_OBJECT = "gpuxpbd_hair_reference"
@@ -88,6 +93,11 @@ ATTR_FRICTION = "_gpuxpbd_friction"
 ATTR_RADIUS = "_gpuxpbd_radius"
 ATTR_MASS = "_gpuxpbd_mass"
 ATTR_SHRINK = "_gpuxpbd_shrink"
+ATTR_GUIDE_BIND_SPACE = "_gpuxpbd_guide_bind_space"
+ATTR_GUIDE_BIND_LOCAL = "_gpuxpbd_guide_bind_local"
+ATTR_GUIDE_BIND_WORLD = "_gpuxpbd_guide_bind_world"
+ATTR_RENDER_BIND_U = "_gpuxpbd_render_bind_u"
+ATTR_RENDER_HAS_BIND_U = "_gpuxpbd_render_has_bind_u"
 ATTR_STRETCH_RATIO = "_gpuxpbd_stretch_ratio"
 ATTR_IS_COLLIDER = "_gpuxpbd_is_collider"
 
@@ -949,6 +959,19 @@ def ensure_gpu_cloth_dynamics_group() -> bpy.types.NodeTree:
     return ng
 
 
+def _store_hair_bind_stations(tree, geometry, station=None):
+    """Capture Blender's POINT spline factors before a world-bound pose changes them."""
+    if station is None:
+        station = tree.nodes.new("GeometryNodeSplineParameter").outputs["Factor"]
+    store = tree.nodes.new("GeometryNodeStoreNamedAttribute")
+    store.data_type = "FLOAT"
+    store.domain = "POINT"
+    store.inputs["Name"].default_value = ATTR_RENDER_BIND_U
+    tree.links.new(geometry, store.inputs["Geometry"])
+    tree.links.new(station, store.inputs["Value"])
+    return store.outputs["Geometry"]
+
+
 def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     """Shared direct-cache and guide-skinning graph for both Curves modifiers."""
     ng = bpy.data.node_groups.get((NG_HAIR_CARRIER_DEFORM, None))
@@ -964,6 +987,7 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     mig.ensure_socket("Rest Groom", in_out="INPUT", socket_type="NodeSocketGeometry")
     mig.ensure_socket("Carrier", in_out="INPUT", socket_type="NodeSocketObject", force_non_field=True)
     mig.ensure_socket("Cache Active", in_out="INPUT", socket_type="NodeSocketBool", force_non_field=True)
+    mig.ensure_socket(HAIR_CAPTURE_STATIONS, in_out="INPUT", socket_type="NodeSocketBool", force_non_field=True)
     for name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE):
         mig.ensure_socket(name, in_out="INPUT", socket_type="NodeSocketObject", force_non_field=True)
 
@@ -1024,6 +1048,12 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
         wire(nd.inputs[1], b)
         return nd.outputs[0]
 
+    def either(a, b):
+        nd = node("FunctionNodeBooleanMath", operation="OR")
+        wire(nd.inputs[0], a)
+        wire(nd.inputs[1], b)
+        return nd.outputs[0]
+
     def negate(a):
         nd = node("FunctionNodeBooleanMath", operation="NOT")
         wire(nd.inputs[0], a)
@@ -1035,10 +1065,11 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
             wire(_in_sock(nd, key), value)
         return nd.outputs[0]
 
-    def named(data_type, name):
+    def named(data_type, name, *, exists=False):
         nd = node("GeometryNodeInputNamedAttribute", data_type=data_type)
         nd.inputs["Name"].default_value = name
-        return _out_sock(nd, "Attribute")
+        value = _out_sock(nd, "Attribute")
+        return (value, nd.outputs["Exists"]) if exists else value
 
     def sample(geo, data_type, field, at, domain="POINT"):
         nd = node("GeometryNodeSampleIndex", data_type=data_type, domain=domain, clamp=False)
@@ -1124,9 +1155,31 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     src0 = named("INT", "_gpuxpbd_src_i0")
     src1 = named("INT", "_gpuxpbd_src_i1")
     external = sample(car_geo, "BOOLEAN", named("BOOLEAN", "_gpuxpbd_external_source"), 0)
+    # Legacy carriers predate these layout attributes. A partial Schema 11 layout
+    # must fail validation instead of silently evaluating as a legacy cache.
+    bind_space, has_bind_space = named("INT", ATTR_GUIDE_BIND_SPACE, exists=True)
+    bind_local, has_bind_local = named("FLOAT_VECTOR", ATTR_GUIDE_BIND_LOCAL, exists=True)
+    bind_world, has_bind_world = named("FLOAT_VECTOR", ATTR_GUIDE_BIND_WORLD, exists=True)
+    expected_bind_u, has_expected_bind_u = named("BOOLEAN", ATTR_RENDER_HAS_BIND_U, exists=True)
+    render_u, has_render_u = named("FLOAT", ATTR_RENDER_BIND_U, exists=True)
+    frozen = sample(car_geo, "BOOLEAN", either(has_bind_space, either(has_bind_local, has_expected_bind_u)), 0)
+    bind_space = sample(car_geo, "INT", bind_space, 0)
+    local_positions = compare("INT", "EQUAL", bind_space, 1)  # Local and world bind coordinates coincide.
+    world_positions = compare("INT", "EQUAL", bind_space, 2)
+    world_skin = either(frozen, external)
     reference_info = node("GeometryNodeObjectInfo", transform_space="ORIGINAL")
     wire(reference_info.inputs["Object"], gin.outputs[HAIR_BIND_REFERENCE])
     reference_geo = reference_info.outputs["Geometry"]
+    frozen_u = sample(reference_geo, "FLOAT", render_u, idx)
+    bind_u, has_bind_u = named("FLOAT", ATTR_HAIR_BIND_U, exists=True)
+    expected_bind_u = sample(car_geo, "BOOLEAN", expected_bind_u, 0)
+    spline_factor = node("GeometryNodeSplineParameter").outputs["Factor"]
+
+    def clamp_station(value):
+        return math_node("MINIMUM", math_node("MAXIMUM", value, 0.0), 1.0)
+
+    authored_u = clamp_station(bind_u)
+    rest_u = switch("FLOAT", has_bind_u, clamp_station(spline_factor), authored_u)
 
     def check_all(geo, domain, matches):
         stat = node("GeometryNodeAttributeStatistic", data_type="FLOAT", domain=domain)
@@ -1175,9 +1228,20 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     wire(reference_size.inputs["Geometry"], reference_geo)
     external_ok = both(compare("INT", "EQUAL", reference_size.outputs["Point Count"], bound_points),
                        check_target_points(reference_geo))
-    proxy_ok = switch("BOOLEAN", external, both(target_ok_proxy, donor_ok), external_ok)
+    authored_matches = check_all(rest_geo, "POINT", both(
+        compare("INT", "EQUAL", has_bind_u, expected_bind_u),
+        switch("BOOLEAN", expected_bind_u, True,
+               compare("FLOAT", "LESS_EQUAL", math_node("ABSOLUTE", math_node("SUBTRACT", bind_u, frozen_u), None), 0.0)),
+    ))
+    freeze_ok = both(external_ok, both(authored_matches, sample(reference_geo, "BOOLEAN", has_render_u, 0)))
+    bind_coords_ok = both(sample(car_geo, "BOOLEAN", both(has_bind_local, has_expected_bind_u), 0),
+                          switch("BOOLEAN", world_positions, both(local_positions, negate(external)),
+                                 sample(car_geo, "BOOLEAN", has_bind_world, 0)))
+    proxy_ok = switch("BOOLEAN", frozen,
+                      switch("BOOLEAN", external, both(target_ok_proxy, donor_ok), external_ok),
+                      both(freeze_ok, bind_coords_ok))
     topology_ok = switch("BOOLEAN", direct_layout, both(proxy_layout, proxy_ok), target_ok_direct)
-    topology_ok = switch("BOOLEAN", checked, True, topology_ok)  # PC2 carriers from schemas 7-9.
+    topology_ok = switch("BOOLEAN", either(checked, frozen), True, topology_ok)  # PC2 carriers from schemas 7-9.
     source_ok = both(
         compare("OBJECT", "EQUAL", gin.outputs[HAIR_SOURCE], gin.outputs[HAIR_BOUND_SOURCE]),
         switch("BOOLEAN", external, compare("OBJECT", "EQUAL", gin.outputs[HAIR_BOUND_SOURCE], None),
@@ -1195,14 +1259,15 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
 
     stage("Guide positions and tangents", 1050)
     src_a = named("FLOAT", "_gpuxpbd_src_a")
-    # Rigid rotations must be computed in a Euclidean frame, not through a mirrored or
-    # nonuniform groom transform. The external carrier and its bind positions use world XYZ.
+    # Schema 11 stores both operands of the deformation in the same frozen Euclidean
+    # frame. Deform on Surface already moved the pins before the solver writes p_live.
     carrier_world = node("GeometryNodeObjectInfo", transform_space="ORIGINAL")
     wire(carrier_world.inputs["Object"], gin.outputs["Carrier"])
-    guide_geo = switch("GEOMETRY", external, car_geo, carrier_world.outputs["Geometry"])
-    p_in = switch("VECTOR", external,
-                  lerp(sample(rest_geo, "FLOAT_VECTOR", pos, src0), sample(rest_geo, "FLOAT_VECTOR", pos, src1), src_a),
-                  named("FLOAT_VECTOR", "_gpuxpbd_guide_bind_world"))
+    guide_geo = switch("GEOMETRY", world_skin, car_geo, carrier_world.outputs["Geometry"])
+    legacy_p_in = switch("VECTOR", external,
+                         lerp(sample(rest_geo, "FLOAT_VECTOR", pos, src0), sample(rest_geo, "FLOAT_VECTOR", pos, src1), src_a),
+                         bind_world)
+    p_in = switch("VECTOR", frozen, legacy_p_in, switch("VECTOR", world_positions, bind_local, bind_world))
     pos_geo, (p_in, p_live) = capture(guide_geo, "POINT", ("VECTOR", "Input Position", p_in), ("VECTOR", "Live Position", pos))
     j = integer("MODULO", idx, k)
     root = integer("SUBTRACT", idx, j)
@@ -1239,17 +1304,18 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     def usable_side(t, side):
         return compare("FLOAT", "GREATER_THAN", span(t, vector("NORMALIZE", side)), 0.01)
 
-    # The nearest reference can be almost coincident or aligned with the root chord.
-    # In that case use a wider baseline between roots; choose it in the input pose
-    # so identical geometry uses identical frames and live roll cannot change the choice.
-    near_ref = named("INT", "_gpuxpbd_ref_root")
+    # Legacy carriers chose the nearest root. Preserve their playback fallback. Modern
+    # references already maximize perpendicular leverage (or use an in-strand baseline).
+    root_ref = named("INT", "_gpuxpbd_ref_root")
     half = integer("MULTIPLY", integer("DIVIDE", points, integer("MULTIPLY", k, 2)), k)
     wide_ref = integer("MODULO", integer("ADD", root, half), points)
     wide_in = lateral(p_in, wide_ref)
     use_wide = both(usable_side(rt_in, wide_in), compare(
-        "FLOAT", "LESS_THAN", span(rt_in, lateral(p_in, near_ref)), math_node("MULTIPLY", span(rt_in, wide_in), 0.0625)
+        "FLOAT", "LESS_THAN", span(rt_in, lateral(p_in, root_ref)), math_node("MULTIPLY", span(rt_in, wide_in), 0.0625)
     ))
-    ref = switch("INT", use_wide, near_ref, wide_ref)
+    use_wide.node.label = "Wide Root Reference Needed"
+    use_wide = both(negate(frozen), use_wide)
+    ref = switch("INT", use_wide, root_ref, wide_ref)
     side_in, side_live = lateral(p_in, ref), lateral(p_live, ref)
     frame_in, frame_live = axes(rt_in, side_in), axes(rt_live, side_live)
     root_has_twist = both(usable_side(rt_in, side_in), usable_side(rt_live, side_live))
@@ -1291,7 +1357,7 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
                                             ("FLOAT", "Arc Angle", theta))
 
     stage("Curve bindings and point parameter", 4450)
-    bind_pos = switch("VECTOR", external, pos, sample(reference_geo, "FLOAT_VECTOR", pos, idx))
+    bind_pos = switch("VECTOR", world_skin, pos, sample(reference_geo, "FLOAT_VECTOR", pos, idx))
     cp = node("GeometryNodePointsOfCurve")
     wire(cp.inputs["Curve Index"], idx)
     bindings = []
@@ -1301,9 +1367,13 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     skin_geo, (*donors, total) = capture(rest_geo, "CURVE", *bindings, ("INT", "Curve Point Count", cp.outputs["Total"]))
     point_of_curve = node("GeometryNodeCurveOfPoint")
     wire(point_of_curve.inputs["Point Index"], idx)
-    u = math_node("DIVIDE", point_of_curve.outputs["Index in Curve"], integer("MAXIMUM", integer("SUBTRACT", total, 1), 1))
+    legacy_u = math_node("DIVIDE", point_of_curve.outputs["Index in Curve"],
+                         integer("MAXIMUM", integer("SUBTRACT", total, 1), 1))
+    # Authored stations are invariant and checked above. Recomputing the implicit
+    # factors from posed curves would slide the weights during upstream deformation.
+    u = switch("FLOAT", frozen, legacy_u, switch("FLOAT", expected_bind_u, frozen_u, authored_u))
     s = math_node("MULTIPLY", u, last)
-    j0 = integer("MINIMUM", math_node("FLOOR", s, None), integer("SUBTRACT", k, 2))
+    j0 = integer("MAXIMUM", 0, integer("MINIMUM", math_node("FLOOR", s, None), integer("SUBTRACT", k, 2)))
     mix = math_node("SUBTRACT", s, j0)
 
     offset = None
@@ -1330,9 +1400,11 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     to_local = node("FunctionNodeTransformPoint")
     wire(to_local.inputs["Vector"], skin_pos)
     wire(to_local.inputs["Transform"], oi.outputs["Transform"])  # Identity carrier -> groom local.
-    skinned = set_position(skin_geo, "Position", switch("VECTOR", external, skin_pos, to_local.outputs["Vector"]))
+    skinned = set_position(skin_geo, "Position", switch("VECTOR", world_skin, skin_pos, to_local.outputs["Vector"]))
     gout = node("NodeGroupOutput")
-    wire(gout.inputs["Geometry"], switch("GEOMETRY", proxy, switch("GEOMETRY", direct, rest_geo, direct_geo), skinned))
+    captured = _store_hair_bind_stations(ng, rest_geo, rest_u)
+    uncached = switch("GEOMETRY", gin.outputs[HAIR_CAPTURE_STATIONS], rest_geo, captured)
+    wire(gout.inputs["Geometry"], switch("GEOMETRY", proxy, switch("GEOMETRY", direct, uncached, direct_geo), skinned))
     wire(gout.inputs["Residual Error"], switch("FLOAT", proxy, switch("FLOAT", direct, 1.0, direct_ratio), proxy_ratio))
     ng["gpuxpbd_schema"] = HAIR_GN_SCHEMA_VERSION
     return ng
@@ -1550,6 +1622,11 @@ def ensure_gpu_hair_dynamics_group(existing=None) -> bpy.types.NodeTree:
         default_value=DEFAULT_GUIDE_POINTS, min_value=4, max_value=64, force_non_field=True,
     )
 
+    mig.ensure_socket(HAIR_SPINE_SMOOTHING, in_out="INPUT", socket_type="NodeSocketFloat", parent=p_solver,
+                      default_value=0.0, min_value=0.0, max_value=1.0, subtype="FACTOR", force_non_field=True,
+                      description=HAIR_SPINE_DESCRIPTION)
+    mig.ensure_socket(HAIR_CAPTURE_STATIONS, in_out="INPUT", socket_type="NodeSocketBool",
+                      default_value=False, force_non_field=True, hide_in_modifier=True)
     mig.ensure_socket(HAIR_SOURCE, in_out="INPUT", socket_type="NodeSocketObject", parent=p_solver,
                       force_non_field=True, description="Separate posed Hair Curves supplying the simulated guide strands")
 
@@ -1896,7 +1973,7 @@ def ensure_gpu_hair_dynamics_group(existing=None) -> bpy.types.NodeTree:
     ng.links.new(_out_sock(sw_fields, "Output"), deform.inputs["Rest Groom"])
     ng.links.new(gin.outputs["_Cache Carrier"], deform.inputs["Carrier"])
     ng.links.new(gin.outputs["_Cache Active"], deform.inputs["Cache Active"])
-    for name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE):
+    for name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE, HAIR_CAPTURE_STATIONS):
         ng.links.new(gin.outputs[name], deform.inputs[name])
     ng.links.new(deform.outputs["Geometry"], gout.inputs["Geometry"])
     ng.links.new(deform.outputs["Residual Error"], gout.inputs["Residual Error"])
@@ -1952,6 +2029,8 @@ def ensure_gpu_hair_cache_bridge_group(existing=None) -> bpy.types.NodeTree:
         hide_in_modifier=True,
         force_non_field=True,
     )
+    mig.ensure_socket(HAIR_CAPTURE_STATIONS, in_out="INPUT", socket_type="NodeSocketBool",
+                      default_value=False, force_non_field=True, hide_in_modifier=True)
     for name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE):
         mig.ensure_socket(name, in_out="INPUT", socket_type="NodeSocketObject", force_non_field=True, hide_in_modifier=True)
 
@@ -1978,7 +2057,7 @@ def ensure_gpu_hair_cache_bridge_group(existing=None) -> bpy.types.NodeTree:
     ng.links.new(sw_surf.outputs[0], deform.inputs["Rest Groom"])
     ng.links.new(gin.outputs["_Cache Carrier"], deform.inputs["Carrier"])
     ng.links.new(gin.outputs["_Cache Active"], deform.inputs["Cache Active"])
-    for name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE):
+    for name in (HAIR_SOURCE, HAIR_BOUND_SOURCE, HAIR_BIND_REFERENCE, HAIR_CAPTURE_STATIONS):
         ng.links.new(gin.outputs[name], deform.inputs[name])
     ng.links.new(deform.outputs["Geometry"], gout.inputs["Geometry"])
 
@@ -2466,11 +2545,15 @@ class GnClothBinding:
     def is_hair(self) -> bool:
         return _is_gpu_hair_tree(self.cloth_group)
 
-    def hair_guide_options(self) -> Tuple[bool, int, int]:
+    def hair_guide_options(self) -> Tuple[bool, int, int, float]:
+        if is_hair_cache_bridge_tree(self.cloth_group):
+            cfg = self.obj.gpuxpbd
+            return cfg.hair_use_guide_proxy, cfg.hair_max_guide_curves, cfg.hair_guide_points, cfg.hair_guide_spine_smoothing
         return (
             bool(self.get_value("Guide Proxy", "Guide Proxy" in _socket_id_map(self.cloth_group))),
             max(64, min(32768, int(self.get_value("Max Guide Curves", DEFAULT_MAX_GUIDES)))),
             max(4, min(64, int(self.get_value("Points per Guide", DEFAULT_GUIDE_POINTS)))),
+            float(self.get_value(HAIR_SPINE_SMOOTHING, 0.0)),
         )
 
     def get_value(self, socket_name: str, fallback=None):
@@ -2674,7 +2757,7 @@ def _validate_hair_donor(obj, donor):
     return donor
 
 
-def hair_stage_key(binding: GnClothBinding, donor=None) -> str:
+def hair_stage_key(binding: GnClothBinding, donor=None, *, schema=None) -> str:
     """File-stable stage identity; the carrier separately stores its exact binding revision."""
     obj, boundary = binding.obj, binding.modifier
 
@@ -2693,12 +2776,16 @@ def hair_stage_key(binding: GnClothBinding, donor=None) -> str:
         return prefix
 
     cfg = obj.gpuxpbd
+    if schema is None:
+        schema = binding.cloth_group.get("gpuxpbd_schema")
+    guide_options = binding.hair_guide_options()
+    if schema is not None and schema < 11:
+        guide_options = guide_options[:3]
     bridge = is_hair_cache_bridge_tree(binding.cloth_group)
-    options = ((cfg.hair_use_guide_proxy, cfg.hair_max_guide_curves, cfg.hair_guide_points, cfg.hair_root_pin_points,
-                cfg.hair_deform_on_surface) if bridge else
-               (*binding.hair_guide_options(), binding.get_value("Pinned Root Points"), binding.get_value("Deform on Surface")))
+    options = (*guide_options, cfg.hair_root_pin_points if bridge else binding.get_value("Pinned Root Points"),
+               cfg.hair_deform_on_surface if bridge else binding.get_value("Deform on Surface"))
     return json.dumps((boundary.persistent_uid, boundary.show_viewport, boundary.show_render,
-                       binding.cloth_group.get("gpuxpbd_schema"), id_key(obj), id_key(obj.data), id_key(boundary.node_group),
+                       schema, id_key(obj), id_key(obj.data), id_key(boundary.node_group),
                        binding.inner_node.name if binding.inner_node is not None else "", stack(obj, boundary), options,
                        None if donor is None else (id_key(donor), id_key(donor.data), stack(donor))), separators=(",", ":"))
 
@@ -2871,13 +2958,23 @@ _HAIR_SAMPLE_DEPTH = 0
 
 
 @contextmanager
-def suspend_gn_post_cloth_for_sample(binding: GnClothBinding) -> Iterator[None]:
+def suspend_gn_post_cloth_for_sample(
+    binding: GnClothBinding, *, capture_bind_stations: bool = False,
+) -> Iterator[None]:
     global _HAIR_SAMPLE_DEPTH
     hair = binding.obj.type == "CURVES"
     _HAIR_SAMPLE_DEPTH += int(hair)
     try:
         with _suspend_post_gn(binding, hair):
-            yield
+            previous_capture = binding.get_value(HAIR_CAPTURE_STATIONS, False) if capture_bind_stations else False
+            if capture_bind_stations and not previous_capture:
+                binding.set_value(HAIR_CAPTURE_STATIONS, True)
+                binding.obj.update_tag()
+            try:
+                yield
+            finally:
+                if capture_bind_stations and not previous_capture and _is_alive(binding.obj):
+                    binding.set_value(HAIR_CAPTURE_STATIONS, False)
     finally:
         _HAIR_SAMPLE_DEPTH -= int(hair)
 
@@ -2994,7 +3091,7 @@ def _hide_carrier(obj, col):
     obj.hide_select = True
 
 
-def _update_hair_bind_reference(carrier, col, hair_stage, revision):
+def _update_hair_bind_reference(carrier, col, hair_stage, guide_binding, revision):
     ref = carrier.get(HAIR_REFERENCE_OBJECT)
     if hair_stage.target_bind_world is None:
         carrier.pop(HAIR_REFERENCE_OBJECT, None)
@@ -3004,12 +3101,14 @@ def _update_hair_bind_reference(carrier, col, hair_stage, revision):
             if mesh.users == 0:
                 bpy.data.meshes.remove(mesh)
         return None
-    if ref is None or ref.data.get("gpuxpbd_binding_revision") != revision:
+    if (ref is None or ref.data.get("gpuxpbd_binding_revision") != revision
+            or ATTR_RENDER_BIND_U not in ref.data.attributes):
         name = carrier.name + "_Bind"
         mesh = bpy.data.meshes.new(name)
         target = hair_stage.target
         mesh.vertices.add(len(target.point_ids))
         mesh.vertices.foreach_set("co", hair_stage.target_bind_world.ravel())
+        mesh.attributes.new(ATTR_RENDER_BIND_U, "FLOAT", "POINT").data.foreach_set("value", guide_binding.render_bind_u)
         curves = np.repeat(np.arange(target.offsets.size - 1, dtype=np.int32), np.diff(target.offsets))
         for attr, values in (("_gpuxpbd_target_point", target.point_ids), ("_gpuxpbd_target_curve", curves)):
             mesh.attributes.new(attr, "INT", "POINT").data.foreach_set("value", values)
@@ -3043,6 +3142,8 @@ def ensure_gn_carrier_object(
         binding = find_hair_stage(cloth_obj) if cloth_obj.type == "CURVES" else find_gn_cloth_binding(cloth_obj)
     nv = int(rest_world_pos.shape[0])
     gb = guide_binding
+    if gb is not None and (hair_stage is None or hair_stage.target_bind_world is None or binding is None):
+        raise HairGuideTopologyError("A hair guide proxy requires a sampled Hair Dynamics stage and bind pose.")
     nt = gb.num_render_curves if gb is not None else (0 if cloth_obj.type == "CURVES" else int(triangles.shape[0]))
     signature = gb.signature if gb is not None else None
     revision = hair_stage.revision(gb) if hair_stage is not None else None
@@ -3072,6 +3173,9 @@ def ensure_gn_carrier_object(
         or len(carrier.data.polygons) != nt
         or carrier.data.get("gpuxpbd_guide_sig") != signature
         or carrier.data.get("gpuxpbd_binding_revision") != revision
+        or (gb is not None and (ATTR_GUIDE_BIND_SPACE not in carrier.data.attributes
+                               or ATTR_GUIDE_BIND_LOCAL not in carrier.data.attributes
+                               or (not hair_stage.bind_local_is_world and ATTR_GUIDE_BIND_WORLD not in carrier.data.attributes)))
     )
     if need_rebuild:
         new_mesh = bpy.data.meshes.new(f"{cname}_mesh")
@@ -3097,7 +3201,22 @@ def ensure_gn_carrier_object(
             )
             for name, data_type, domain, values in attributes:
                 new_mesh.attributes.new(f"_gpuxpbd_{name}", data_type, domain).data.foreach_set("value", values)
+            new_mesh.attributes.new(ATTR_GUIDE_BIND_LOCAL, "FLOAT_VECTOR", "POINT").data.foreach_set(
+                "vector", gb.guide_base_local.ravel(),
+            )
+            if not hair_stage.bind_local_is_world:
+                new_mesh.attributes.new(ATTR_GUIDE_BIND_WORLD, "FLOAT_VECTOR", "POINT").data.foreach_set(
+                    "vector", gb.guide_rest_world.ravel(),
+                )
+            new_mesh.attributes.new(ATTR_GUIDE_BIND_SPACE, "INT", "POINT").data.foreach_set(
+                "value", np.full(nv, 1 if hair_stage.bind_local_is_world else 2, dtype=np.int32),
+            )
+            new_mesh.attributes.new(ATTR_RENDER_HAS_BIND_U, "BOOLEAN", "POINT").data.foreach_set(
+                "value", np.full(nv, gb.render_has_bind_u, dtype=bool),
+            )
             new_mesh["gpuxpbd_guide_sig"] = signature
+            new_mesh["gpuxpbd_target_binding_fields"] = hair_stage.target_fields
+            new_mesh["gpuxpbd_source_binding_fields"] = hair_stage.source_fields
         if hair_stage is not None:
             target, source = hair_stage.target, hair_stage.source
             attrs = [
@@ -3126,10 +3245,6 @@ def ensure_gn_carrier_object(
                     attrs.append(("target_root_lineage", "INT", "FACE", target.lineage[target.offsets[:-1]]))
             for name, data_type, domain, values in attrs:
                 new_mesh.attributes.new(f"_gpuxpbd_{name}", data_type, domain).data.foreach_set("value", values)
-            if hair_stage.donor is not None:
-                new_mesh.attributes.new("_gpuxpbd_guide_bind_world", "FLOAT_VECTOR", "POINT").data.foreach_set(
-                    "vector", gb.guide_rest_world.ravel(),
-                )
             new_mesh[HAIR_STAGE_KEY] = hair_stage.key
             new_mesh["gpuxpbd_binding_revision"] = revision
             new_mesh["gpuxpbd_target_topology"] = target.digest().hex()
@@ -3152,6 +3267,9 @@ def ensure_gn_carrier_object(
                 bpy.data.meshes.remove(old_mesh)
     else:
         me = carrier.data
+        if hair_stage is not None:
+            me.vertices.foreach_set("co", np.ascontiguousarray(rest_world_pos, dtype=np.float32).ravel())
+            me.update()
         if binding is not None and binding.needs_residual_error() and ATTR_STRETCH_RATIO not in me.attributes:
             attr = me.attributes.new(ATTR_STRETCH_RATIO, "FLOAT", "POINT")
             attr.data.foreach_set("value", np.ones(nv, dtype=np.float32))
@@ -3162,7 +3280,7 @@ def ensure_gn_carrier_object(
         binding.set_value("_Cache Carrier", carrier)
         if hair_stage is not None:
             carrier[HAIR_CARRIER_OWNER] = cloth_obj
-            ref = _update_hair_bind_reference(carrier, col, hair_stage, revision)
+            ref = _update_hair_bind_reference(carrier, col, hair_stage, gb, revision)
             binding.set_value(HAIR_BIND_REFERENCE, ref)
             binding.set_value(HAIR_BOUND_SOURCE, hair_stage.donor)
             cloth_obj.pop(HAIR_INVALIDATED, None)
@@ -3460,6 +3578,7 @@ class GnClothResolvedSettings:
     hair_use_guide_proxy: bool = True
     hair_max_guide_curves: int = DEFAULT_MAX_GUIDES
     hair_guide_points: int = DEFAULT_GUIDE_POINTS
+    hair_guide_spine_smoothing: float = 0.0
     stretch_comp_mult: Optional[np.ndarray] = None
     bend_comp_mult: Optional[np.ndarray] = None
     friction_mult: Optional[np.ndarray] = None
@@ -3479,7 +3598,9 @@ def resolve_gn_cloth_settings(
 ) -> GnClothResolvedSettings:
     """Reads all scalar & Field sockets (plus uniform Wind effectors) from a `GnClothBinding`."""
     is_hair = binding.is_hair
-    h_proxy, h_max_guides, h_guide_points = binding.hair_guide_options() if is_hair else (True, DEFAULT_MAX_GUIDES, DEFAULT_GUIDE_POINTS)
+    h_proxy, h_max_guides, h_guide_points, h_smoothing = (
+        binding.hair_guide_options() if is_hair else (True, DEFAULT_MAX_GUIDES, DEFAULT_GUIDE_POINTS, 0.0)
+    )
     substeps = max(1, int(binding.get_value("Substeps", 12 if is_hair else 16)))
     iters = max(1, int(binding.get_value("Constraint Steps", 3)))
     sor_omega = float(np.clip(float(binding.get_value("SOR Relaxation", 1.05)), 0.5, 1.35))
@@ -3673,6 +3794,7 @@ def resolve_gn_cloth_settings(
         hair_use_guide_proxy=h_proxy,
         hair_max_guide_curves=h_max_guides,
         hair_guide_points=h_guide_points,
+        hair_guide_spine_smoothing=h_smoothing,
         stretch_comp_mult=s_mult,
         bend_comp_mult=b_mult,
         friction_mult=f_mult,
@@ -3736,6 +3858,26 @@ def close_gn_timeline_session() -> None:
         _TIMELINE_RUNTIME = None
 
 
+def _saved_hair_stage_matches(binding, donor, mesh):
+    saved_key = mesh[HAIR_STAGE_KEY]
+    if saved_key == hair_stage_key(binding, donor):
+        return True
+    # Schema 10 recorded its tree schema in the stage key. Recreate that exact key
+    # on migration so existing PC2 caches keep both their station and frame conventions.
+    try:
+        saved_schema = json.loads(saved_key)[3]
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise HairGuideTopologyError("Hair Dynamics carrier has an invalid saved stage key. Reset or rebake the groom.") from exc
+    return (isinstance(saved_schema, int) and 7 <= saved_schema <= 10
+            and binding.hair_guide_options()[-1] == 0.0
+            and saved_key == hair_stage_key(binding, donor, schema=saved_schema))
+
+
+def _has_point_attribute(mesh, name, data_type):
+    attr = mesh.attributes.get(name)
+    return attr is not None and attr.domain == "POINT" and attr.data_type == data_type
+
+
 def _verify_cached_hair(scene, depsgraph, *, frame_sample=False):
     if _HAIR_SAMPLE_DEPTH or depsgraph.mode != "VIEWPORT":
         return
@@ -3745,6 +3887,9 @@ def _verify_cached_hair(scene, depsgraph, *, frame_sample=False):
         topo = _read_hair_topology(curves, owner.name, id_attr=mesh[f"gpuxpbd_{kind}_id_attr"])
         if topo.digest().hex() != mesh[f"gpuxpbd_{kind}_topology"]:
             raise HairGuideTopologyError(f"'{owner.name}': hair curve order or topology changed; reset or rebake the groom.")
+        fields = mesh.get(f"gpuxpbd_{kind}_binding_fields")
+        if fields is not None and fields != hair_binding_fields_digest(curves, owner.name):
+            raise HairGuideTopologyError(f"'{owner.name}': hair bind stations or guide labels changed; reset or rebake the groom.")
 
     for obj in scene.objects:
         if obj.type != "CURVES" or not obj.is_editable:
@@ -3757,22 +3902,40 @@ def _verify_cached_hair(scene, depsgraph, *, frame_sample=False):
                 remove_mesh_cache_modifier(car, delete_file=False)
             continue
         car = binding.get_carrier_object()
-        if car is None or HAIR_STAGE_KEY not in car.data:
-            continue  # Schema 7-9 carriers have no ordered ID table. Preserve their playback.
+        if car is None:
+            continue
         baked = binding.has_baked_pc2_modifier()
         if not (baked or binding.get_value("_Cache Active", False)):
+            continue
+        if HAIR_STAGE_KEY not in car.data:
+            # Schema 7-9 playback has no ordered ID table or smoothing setting.
+            if binding.hair_guide_options()[-1] != 0.0:
+                invalidate_hair_binding(obj, binding, HAIR_BINDING_WARNING)
             continue
         try:
             donor = validate_hair_source(binding)
             mesh = car.data
             ref = binding.get_value(HAIR_BIND_REFERENCE)
             if (car[HAIR_CARRIER_OWNER] != obj or donor != binding.get_value(HAIR_BOUND_SOURCE)
-                    or mesh[HAIR_STAGE_KEY] != hair_stage_key(binding, donor)
+                    or not _saved_hair_stage_matches(binding, donor, mesh)
                     or mesh["gpuxpbd_target_data"] != obj.data or mesh["gpuxpbd_source_data"] != (donor or obj).data):
                 raise HairGuideTopologyError(f"'{obj.name}': hair stage or guide source changed; reset or rebake the groom.")
-            if donor is not None and (ref is None or ref != car.get(HAIR_REFERENCE_OBJECT)
-                                      or ref.data.get("gpuxpbd_binding_revision") != mesh["gpuxpbd_binding_revision"]):
-                raise HairGuideTopologyError(f"'{obj.name}': external binding reference changed; rebake the groom.")
+            frozen = mesh.get("gpuxpbd_target_binding_fields") is not None
+            if frozen:
+                required = ((ATTR_GUIDE_BIND_SPACE, "INT"), (ATTR_GUIDE_BIND_LOCAL, "FLOAT_VECTOR"),
+                            (ATTR_RENDER_HAS_BIND_U, "BOOLEAN"))
+                if any(not _has_point_attribute(mesh, name, kind) for name, kind in required) or not len(mesh.vertices):
+                    raise HairGuideTopologyError(HAIR_BINDING_WARNING)
+                space = mesh.attributes[ATTR_GUIDE_BIND_SPACE].data[0].value
+                if ((space == 1 and donor is not None) or space not in (1, 2)
+                        or (space == 2 and not _has_point_attribute(mesh, ATTR_GUIDE_BIND_WORLD, "FLOAT_VECTOR"))):
+                    raise HairGuideTopologyError(HAIR_BINDING_WARNING)
+            if donor is not None or frozen:
+                if (ref is None or ref != car.get(HAIR_REFERENCE_OBJECT)
+                        or ref.data.get("gpuxpbd_binding_revision") != mesh["gpuxpbd_binding_revision"]):
+                    raise HairGuideTopologyError(f"'{obj.name}': hair binding reference changed; rebake the groom.")
+                if frozen and not _has_point_attribute(ref.data, ATTR_RENDER_BIND_U, "FLOAT"):
+                    raise HairGuideTopologyError(HAIR_BINDING_WARNING)
             if any(w.message == HAIR_BINDING_WARNING for w in binding.modifier.node_warnings):
                 raise HairGuideTopologyError(HAIR_BINDING_WARNING)
             if not baked:
@@ -4119,7 +4282,8 @@ def on_gn_frame_change_post(scene: bpy.types.Scene, _depsgraph=None) -> None:
             and all(_is_alive(co) for co in rt.coll_objs)
             and all(
                 not b.is_hair or (
-                    b.hair_guide_options() == (rs.hair_use_guide_proxy, rs.hair_max_guide_curves, rs.hair_guide_points)
+                    b.hair_guide_options() == (rs.hair_use_guide_proxy, rs.hair_max_guide_curves, rs.hair_guide_points,
+                                               rs.hair_guide_spine_smoothing)
                     and bool(b.get_value("Deform on Surface", True)) == rs.hair_deform_on_surface
                 )
                 for b, rs in zip(bindings, rt.initial_resolved)
@@ -4368,6 +4532,7 @@ class GPUXPBD_OT_add_gn_modifier(bpy.types.Operator):
             if has_upstream_surface_deform(ob, mod):
                 b.set_value("Deform on Surface", False)
             b.set_value(HAIR_SOURCE, donor)
+            b.set_value(HAIR_SPINE_SMOOTHING, ob.gpuxpbd.hair_guide_spine_smoothing)
             if ob.gpuxpbd.collider_object is not None:
                 b.set_value("Body Collider", ob.gpuxpbd.collider_object)
             if ob.gpuxpbd.collider_collection is not None:
@@ -4778,6 +4943,8 @@ def _migrate_saved_hair_dynamics(_filepath=None) -> None:
             ensure_gpu_hair_dynamics_group(group)
         elif is_hair_cache_bridge_tree(group):
             ensure_gpu_hair_cache_bridge_group(group)
+        elif group.name == NG_HAIR_CARRIER_DEFORM:
+            _build_hair_carrier_deform_subgraph()
 
 
 def register_geonodes() -> None:

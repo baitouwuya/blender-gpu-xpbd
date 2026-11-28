@@ -1,4 +1,4 @@
-# GPU XPBD World — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0.0 + RFC Phase 3)
+# GPU XPBD World — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0.1 + RFC Phase 3)
 
 专为 **Blender 5.3+** 打造的原生 GPU 统一多物理场物理引擎扩展（Extension），基于单一核心库 **`libgpu_xpbd_world` / `gpu_xpbd_world.dll`（C ABI `v10000`，Phase 3 能力掩码 `0x1F`）**、**薄 Compute RHI（Apple Silicon Metal / NVIDIA CUDA / Vulkan 1.1+）** 与 **Slang 单源着色器管线（80 个统一计算内核 + 31 个 CUDA 直传参数热核 + Apple Silicon 热核覆盖）**，实现**布料（含塑性/撕裂）、毛发（含 Cosserat 扭转）、四面体 Neo-Hookean 软体、PBF 液体与 6-DOF 刚体/关节**的同子步统一求解与双向耦合。
 
@@ -18,7 +18,7 @@
 2. **布料与毛发求解器（`ClothHairModule` + Phase 3 塑性/撕裂 & Cosserat 扭转）**
    - 逐件隔离 Split-UV 接缝焊接与渲染顶点散射、松散边版片缝合（Pattern Sewing）、Welsh-Powell 图着色 Gauss-Seidel 拉伸与对称 4 顶点二面角弯曲 + 排序 1-Ring 拓扑邻接 CSR 自碰撞过滤 + 精确闭壳体积守恒。
    - **布料塑性与增量零全量回读撕裂**：支持有界拉伸/折痕塑性蠕变；撕裂采用 GPU 并行标记 + 有序预算接收 + 帧提交后宿主机增量拓扑分裂（仅回读 `<1 KB` 断裂列表、几何余量粒子容量、基于图论不变量的 $O(\text{degree})$ 局部脏约束原地修补与耦合/附着重基准）。
-   - **传统发丝杆与 Cosserat 扭转毛发**：既保留 `ids.z == ids.w` 弹性杆弯曲（支持 Groom `Guide-Proxy` 导发切线蒙皮），又支持可选开启 **Cosserat 材质标架四元数**（Bishop 标架 + Darboux 拉伸-剪切 / 弯曲-扭转奇偶着色投影，独立弯曲/扭转柔度，真扭转回弹）。
+   - **传统发丝杆与 Cosserat 扭转毛发**：既保留 `ids.z == ids.w` 弹性杆弯曲（支持 **Schema 11 Groom `Guide-Proxy`**：`xpbd_bind_u` / 物理弧长参数化、向导脊线仿射平滑、外部向导曲线 `guide_curves_object` 与宽基线参考根防翻转），又支持可选开启 **Cosserat 材质标架四元数**（Bishop 标架 + Darboux 拉伸-剪切 / 弯曲-扭转奇偶着色投影，独立弯曲/扭转柔度，真扭转回弹）。
 3. **四面体软体 FEM（`SoftBodyModule` · Macklin & Müller 2021 Stable Neo-Hookean）**
    - 采用无 `log(J)` 奇点的 Stable Neo-Hookean 双约束（静水体积 $C_H = \det(F) - \gamma$ 与偏应变 $C_D = \|F\|_F$），双精度 $D_m^{-1}$ 与共享顶点 Welsh-Powell 图着色零原子求解，支持 100% 拍扁翻转完全恢复；共享 `ParticlePool`、力场、动态 BVH 与地面碰撞；Blender 侧支持直读 `xpbd_tet_indices` 与奇偶交替共形 5-四面体 Kuhn 体素剖分。
 4. **PBF-XPBD 液体、无上限 6-DOF 刚体与通用 6-DOF 关节（`FluidRigidModule` + `RigidJointModule`）**
@@ -78,7 +78,7 @@ gpu-xpbd-cloth/
 │   ├── core/                                 # world.{h,cpp}, pools.h, shared_bvh.h, counting_sort_grid.h, sdf_inertia.h, topology_prep.h, tet_prep.h, joint_prep.h, phase3_cloth_hair_prep.h
 │   ├── modules/                              # module_interface.h, cloth_hair_module, soft_body_module, fluid_rigid_module, coupling_module, rigid_joint_module
 │   └── generated/                            # 构建期生成的 world_shaders_{msl,spirv,cuda}.h（gitignored）
-├── addon/gpu_xpbd_cloth/                     # Blender 5.3 Extension 包 (v1.0.0 + Phase 3)
+├── addon/gpu_xpbd_cloth/                     # Blender 5.3 Extension 包 (v1.0.1 + Phase 3)
 │   ├── blender_manifest.toml
 │   ├── __init__.py
 │   ├── properties.py                         # Scene 级 XPBD World 与 Object 级统一物理角色/软体/关节/塑性撕裂/Cosserat 属性
@@ -97,6 +97,7 @@ gpu-xpbd-cloth/
     ├── test_world_phase3_soft_body.py        # Tet Neo-Hookean FEM（斜四面体有限差分对拍、翻转恢复、体积守恒、BVH/风场）
     ├── test_world_phase3_rigid_joint.py      # 6 类 6-DOF 刚体关节、限位/马达、跨位图边界 33 路同步断裂与级联注销
     ├── test_world_phase3_cloth_hair.py       # 布料拉伸/折痕塑性、定量撕裂与非尾部重定位分裂、Cosserat 螺旋扭转回弹
+    ├── test_blender53_hair_guide_proxy.py    # Blender 5.3 毛发向导代理 Schema 11 专项验证（弧长/xpbd_bind_u、脊线平滑、宽基线根参考、外部向导与旧缓存兼容）
     └── test_blender53_unified_world_e2e.py   # 7 阶段 Blender 5.3 Headless 全链路 E2E（含 Stage 7 Phase 3 验收）
 ```
 
@@ -109,9 +110,9 @@ gpu-xpbd-cloth/
 python build.py --package
 
 # 2. 安装到 Blender 5.3（Windows 示例）
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-1.0.0-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-1.0.1-windows_x64.zip"
 
-# 3. 运行全部 8 套自动化测试（Windows 自动测 CUDA + Vulkan；macOS 自动测 Metal + MoltenVK）
+# 3. 运行全部 9 套自动化测试（Windows 自动测 CUDA + Vulkan；macOS 自动测 Metal + MoltenVK）
 python tests/test_world_phase0.py
 python tests/test_world_phase1a_cloth_hair.py
 python tests/test_world_phase1b_fluid_rigid.py
@@ -119,5 +120,6 @@ python tests/test_world_phase2a_coupling.py
 python tests/test_world_phase3_soft_body.py
 python tests/test_world_phase3_rigid_joint.py
 python tests/test_world_phase3_cloth_hair.py
+blender -b --factory-startup --python-exit-code 1 --python tests/test_blender53_hair_guide_proxy.py
 blender -b --factory-startup --python-exit-code 1 --python tests/test_blender53_unified_world_e2e.py
 ```

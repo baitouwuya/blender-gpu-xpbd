@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Bind a fixed Curves topology to a fixed-width Schema-9 guide mesh."""
+"""Bind a fixed Curves topology to a fixed-width guide mesh."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 from typing import Optional
 
@@ -10,9 +11,10 @@ import numpy as np
 
 DEFAULT_MAX_GUIDES = 1280
 DEFAULT_GUIDE_POINTS = 12
+ATTR_HAIR_BIND_U = "xpbd_bind_u"
 MAX_PROXY_GUIDES = 32768  # Modifier and N-panel limit.
 LOCK_ATTRIBUTES = (
-    "source_component", "source_fold", "groom_group_id", "groom_id", "clump_id",
+    "groom_group_id", "groom_id", "clump_id",
     "lock_id", "parting_id", "part_id", "surface_island_id",
 )
 GUIDE_MASK_ATTRIBUTES = ("groom_guide", "is_guide")
@@ -26,6 +28,9 @@ class HairGuideSource:
     offsets: np.ndarray
     lock_ids: Optional[np.ndarray] = None
     guide_mask: Optional[np.ndarray] = None
+    bind_u: Optional[np.ndarray] = None
+    arc_u: Optional[np.ndarray] = None  # Blender Spline Parameter at the control points.
+    arc_cyclic: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +56,10 @@ class HairGuideBinding:
     curve_w2: np.ndarray
     render_curve_offsets: np.ndarray
     signature: str
-    # External-domain bindings cannot be played by the existing Rest Groom sampler.
+    render_bind_u: np.ndarray
+    render_has_bind_u: bool
+    spine_smoothing: float
+    root_pin_points: int
     uses_external_source: bool = False
 
 
@@ -151,30 +159,74 @@ def _nearest_guides(features, departure, guide_features, guide_departure, groups
     return index, weights
 
 
-def _guide_root_references(guide_local: np.ndarray, k: int) -> np.ndarray:
-    roots = guide_local[::k]
-    tangent = guide_local[1::k] - roots
-    tang2 = np.einsum("ij,ij->i", tangent, tangent)
-    ref = np.arange(roots.shape[0], dtype=np.int32)
-    block = min(512, max(1, 500_000 // roots.shape[0]))
-    for start in range(0, roots.shape[0], block):
-        end = min(start + block, roots.shape[0])
-        delta = roots[None, :, :] - roots[start:end, None, :]
+def _guide_root_references(guide_pos: np.ndarray, k: int) -> np.ndarray:
+    """Choose maximal perpendicular leverage in the same Euclidean space as GN."""
+    strands = guide_pos.reshape(-1, k, 3).astype(np.float64)
+    roots = strands[:, 0]
+    tangent = strands[:, 1] - roots
+    norms = np.linalg.norm(tangent, axis=1, keepdims=True)
+    tangent = np.divide(tangent, norms, out=np.zeros_like(tangent), where=norms > 0)
+    ref = np.arange(len(roots), dtype=np.int32) * k
+    block = min(512, max(1, 500_000 // len(roots)))
+    for start in range(0, len(roots), block):
+        end = min(start + block, len(roots))
+        delta = roots[None] - roots[start:end, None]
         d2 = np.einsum("ijk,ijk->ij", delta, delta)
-        along = np.einsum("ijk,ik->ij", delta, tangent[start:end])
-        # Reject coincident roots and baselines less than ~1 degree off the tangent.
-        usable = (d2 > 1e-14) & (along * along < 0.9996 * tang2[start:end, None] * d2)
-        d2[~usable] = np.inf
-        ref[start:end] = np.where(usable.any(axis=1), d2.argmin(axis=1), ref[start:end])
-    # Self-reference is intentional: the root swing is observable, but twist isn't.
-    return np.repeat(ref * k, k)
+        side = np.cross(tangent[start:end, None], delta)
+        span2 = np.einsum("ijk,ijk->ij", side, side)
+        usable = (span2 > 0) & (span2 > 0.01**2 * d2)
+        preferred = usable & (span2 > 0.25**2 * d2)
+        eligible = np.where(preferred.any(axis=1, keepdims=True), preferred, usable)
+        best = np.where(eligible, span2, -1).argmax(axis=1)
+        ref[start:end] = np.where(usable.any(axis=1), best * k, ref[start:end])
+
+    # An isolated or collinear root can still observe roll from a curved spine.
+    # Self-reference remains intentional only when even the spine has no lateral baseline.
+    missing = np.flatnonzero(ref == np.arange(len(ref)) * k)
+    delta = strands[missing] - roots[missing, None]
+    side = np.cross(tangent[missing, None], delta)
+    span2 = np.einsum("ijk,ijk->ij", side, side)
+    d2 = np.einsum("ijk,ijk->ij", delta, delta)
+    ref[missing] += np.where(span2 > 0.01**2 * d2, span2, -1).argmax(axis=1)
+    return np.repeat(ref, k)
+
+
+@lru_cache(maxsize=32)
+def _spine_fairing_matrix(span: int, strength: float) -> np.ndarray:
+    # Three implicit heat steps on the free points, with zero chord residual at both ends.
+    weight = strength * (span / 5.0)**2
+    off_diagonal = np.full(span - 2, -weight)
+    system = np.diag(np.full(span - 1, 1.0 + 2.0 * weight))
+    system += np.diag(off_diagonal, -1) + np.diag(off_diagonal, 1)
+    return np.linalg.matrix_power(np.linalg.solve(system, np.eye(span - 1)), 3)
+
+
+def smooth_guide_spines(positions, k: int, root_pin_points: int, strength: float) -> np.ndarray:
+    """Fair the deviation from the endpoint chord with fixed, pose-independent weights.
+
+    The pinned prefix and original tip stay bit-identical. The filter approaches the
+    fixed tip smoothly instead of smoothing it and snapping it back afterward.
+    """
+    anchor = min(k, max(1, int(root_pin_points))) - 1
+    span = k - 1 - anchor
+    if strength == 0.0 or span < 2:
+        return positions
+    result = positions.copy().reshape(-1, k, 3)
+    free = result[:, anchor + 1:-1]
+    start = result[:, anchor:anchor + 1].astype(np.float64)
+    tip = result[:, -1:].astype(np.float64)
+    u = (np.arange(1, span) / span)[None, :, None]
+    chord = start + u * (tip - start)
+    free[:] = chord + _spine_fairing_matrix(span, strength) @ (free - chord)
+    return result.reshape(-1, 3)
 
 
 def _curve_arrays(points, offsets):
     points = np.asarray(points, dtype=np.float32)
     offsets = np.asarray(offsets, dtype=np.int32)
     if (points.ndim != 2 or points.shape[1] != 3 or offsets.ndim != 1 or offsets.size < 2
-            or offsets[0] != 0 or offsets[-1] != len(points) or np.any(np.diff(offsets) < 1)):
+            or offsets[0] != 0 or offsets[-1] != len(points) or np.any(np.diff(offsets) < 1)
+            or not np.all(np.isfinite(points))):
         raise ValueError("Invalid Curves point/offset table for hair guide binding.")
     return points, offsets
 
@@ -250,72 +302,85 @@ def _arc_gather(arc, roots, tips, distance):
     return left, lo, alpha.astype(np.float32)
 
 
-def _strand_features(points, offsets, arc):
+def _curve_stations(points, offsets, bind_u, arc_u, arc_cyclic):
     roots, tips = offsets[:-1], offsets[1:] - 1
-    length = arc[tips]
-    sample = _arc_gather(arc, roots[:, None], tips[:, None], length[:, None] * (0.25, 0.5, 0.75))
+    cyclic = np.zeros(roots.size, dtype=bool)
+    if bind_u is None and arc_cyclic is not None:
+        cyclic = np.asarray(arc_cyclic, dtype=bool)
+        if cyclic.shape != roots.shape or arc_u is None:
+            raise ValueError("Cyclic arc sampling requires Blender spline factors and one cyclic flag per curve.")
+    if bind_u is None and arc_u is None:
+        arc = _arc_table(points, offsets)
+        count = np.diff(offsets)
+        segment = np.repeat(arc[tips], count)
+        # Match Blender's convention on zero-length splines as well.
+        index = np.arange(len(points)) - np.repeat(roots, count)
+        fallback = index / np.repeat(np.maximum(count - 1, 1), count)
+        u = np.divide(arc, segment, out=fallback, where=segment > 0).astype(np.float32)
+    else:
+        name = ATTR_HAIR_BIND_U if bind_u is not None else "Spline Parameter"
+        u = np.asarray(bind_u if bind_u is not None else arc_u, dtype=np.float32)
+        if (u.shape != (len(points),) or not np.all(np.isfinite(u)) or np.any(u[roots] != 0)
+                or np.any(u < 0) or np.any(u > 1 + (0 if bind_u is not None else 2e-7))):
+            raise ValueError(f"{name} must contain finite POINT stations in [0, 1], starting at 0 on each curve.")
+        edge = np.diff(u) < 0
+        edge[roots[1:] - 1] = False
+        if edge.any():
+            raise ValueError(f"{name} must be nondecreasing on each curve.")
+        if bind_u is None:
+            # An open spline's last factor is mathematically one. Blender may round it.
+            open_tips = tips[~cyclic & (tips > roots)]
+            if np.any(u[open_tips] < 1.0 - 2e-7):
+                raise ValueError("Open spline factors must span [0, 1].")
+            u = np.minimum(u, 1.0)
+            u[open_tips] = 1.0
+    emergence = roots
+    if bind_u is not None:
+        # Right boundary of the zero run, including arbitrarily long embedded prefixes.
+        lo, hi = roots, tips
+        while np.any(lo < hi):
+            mid = lo + (hi - lo + 1) // 2
+            zero = u[mid] == 0.0
+            lo, hi = np.where(zero, mid, lo), np.where(zero, hi, mid - 1)
+        emergence = np.where(u[tips] > 0, lo, roots)
+    return u, emergence, cyclic
+
+
+def _station_gather(stations, roots, tips, distance, cyclic):
+    end = stations[tips, None]
+    i0, i1, alpha = _arc_gather(stations, roots[:, None], tips[:, None], np.minimum(distance, end))
+    # Blender counts the closing segment in Spline Parameter. Interpolate between
+    # the last and first control points when a sample falls beyond the last knot.
+    if cyclic.any():
+        wraps = cyclic[:, None] & (distance > end)
+        i0 = np.where(wraps, tips[:, None], i0)
+        i1 = np.where(wraps, roots[:, None], i1)
+        np.divide(distance - end, 1.0 - end, out=alpha, where=wraps)
+    return i0, i1, alpha
+
+
+def _strand_features(points, offsets, arc, stations, roots, cyclic):
+    tips = offsets[1:] - 1
+    length = np.where(stations[tips] > 0, arc[tips] - arc[roots], 0)
+    length[cyclic] += np.linalg.norm(points[tips[cyclic]] - points[roots[cyclic]], axis=1)
+    sample = _station_gather(stations, roots, tips, (0.25, 0.5, 0.75), cyclic)
     q1, mid, q3 = sample_guide_local_from_curves_points(
         points, *(a.ravel() for a in sample),
     ).reshape(-1, 3, 3).transpose(1, 0, 2)
-    root, tip = points[roots], points[tips]
+    root = points[roots]
+    tip = points[np.where((stations[tips] > 0) & ~cyclic, tips, roots)]
     directions = np.concatenate((q1 - root, tip - q3), axis=1)
     d = directions.reshape(-1, 2, 3)
     d /= np.maximum(np.linalg.norm(d, axis=2, keepdims=True), np.float32(1e-12))
     return np.hstack((root, mid, tip)), directions, length
 
 
-def _resample_guides(metric_points, offsets, arc, chosen, k, root_pin_points):
-    """Fit fixed slots near uniform physical arc, favoring authored bend vertices."""
-    roots, tips = offsets[chosen], offsets[chosen + 1] - 1
-    j = np.arange(k, dtype=np.int64)
-    step, rem = np.divmod((tips - roots)[:, None] * j, k - 1)
-    i0 = (roots[:, None] + step).astype(np.int32)
-    i1 = np.minimum(i0 + 1, tips[:, None])
-    alpha = rem.astype(np.float32) / (k - 1)
-    # Keep the same last hard-pinned source position, not just the same count of pins.
-    fixed = min(k - 1, max(1, int(root_pin_points)) - 1)
-    start = arc[i0[:, fixed]] + (arc[i1[:, fixed]] - arc[i0[:, fixed]]) * alpha[:, fixed]
-    free = k - fixed - 1
-    if free > 1:
-        stride = (arc[tips] - start) / free
-        center = start[:, None] + stride[:, None] * np.arange(1, free)
-        a, b, _ = _arc_gather(arc, roots[:, None], tips[:, None], center)
-        old_a, old_b = arc[i0[:, fixed + 1:-1]], arc[i1[:, fixed + 1:-1]]
-        index_phase = old_a + (old_b - old_a) * alpha[:, fixed + 1:-1]
-        low, high = center - 0.33 * stride[:, None], center + 0.33 * stride[:, None]
-        candidate = np.stack((center, np.clip(index_phase, low, high),
-                              np.clip(arc[a], low, high), np.clip(arc[b], low, high)), axis=2)
-        ca, cb, cw = _arc_gather(arc, roots[:, None, None], tips[:, None, None], candidate)
-        pos = sample_guide_local_from_curves_points(
-            metric_points, ca.ravel(), cb.ravel(), cw.ravel(),
-        ).reshape(*candidate.shape, 3)
-        p0 = sample_guide_local_from_curves_points(metric_points, i0[:, fixed], i1[:, fixed], alpha[:, fixed])
-        # Minimize chord loss. Since endpoints are fixed, maximizing total chord length
-        # is equivalent. Penalize phase drift because Schema 9 addresses logical
-        # guide slots by target point index, not by the target's arc length.
-        chord = np.linalg.norm(metric_points[tips] - p0, axis=1)
-        curved = chord < (arc[tips] - start) * (1.0 - 1e-5)
-        phase = (0.015 * np.abs(candidate - center[:, :, None])
-                 + (0.10 * curved[:, None, None]) * (candidate - index_phase[:, :, None])**2
-                 / np.maximum(stride[:, None, None], 1e-12))
-        cost = phase[:, 0] - np.linalg.norm(pos[:, 0] - p0[:, None], axis=2)
-        parents = []
-        for slot in range(1, free - 1):
-            length = np.linalg.norm(pos[:, slot, None, :] - pos[:, slot - 1, :, None, :], axis=3)
-            paths = cost[:, :, None] - length
-            parent = np.argmin(paths, axis=1)
-            parents.append(parent)
-            cost = phase[:, slot] + np.take_along_axis(paths, parent[:, None, :], axis=1)[:, 0, :]
-        rows = np.arange(len(chosen))
-        pick = np.argmin(cost - np.linalg.norm(metric_points[tips, None] - pos[:, -1], axis=2), axis=1)
-        for slot in range(free - 2, -1, -1):
-            col = fixed + slot + 1
-            i0[:, col], i1[:, col], alpha[:, col] = ca[rows, slot, pick], cb[rows, slot, pick], cw[rows, slot, pick]
-            if slot > 0:
-                pick = parents[slot - 1][rows, pick]
-    i0[:, 0] = i1[:, 0] = roots
-    i0[:, -1] = i1[:, -1] = tips
-    alpha[:, (0, -1)] = 0
+def _resample_guides(offsets, stations, emergence, cyclic, chosen, k):
+    roots, tips = emergence[chosen], offsets[chosen + 1] - 1
+    u = np.linspace(0.0, 1.0, k)
+    i0, i1, alpha = _station_gather(stations, roots, tips, u, cyclic[chosen])
+    i0[:, -1] = i1[:, -1] = np.where(cyclic[chosen], roots, tips)
+    alpha[:, -1] = 0
     return i0.ravel(), i1.ravel(), alpha.ravel()
 
 
@@ -331,12 +396,19 @@ def build_hair_guide_binding(
     guide_curve_index: Optional[np.ndarray] = None,
     root_pin_points: int = 1,
     donors: Optional[HairGuideSource] = None,
+    bind_u: Optional[np.ndarray] = None,
+    spine_smoothing: float = 0.0,
+    arc_u: Optional[np.ndarray] = None,
+    arc_cyclic: Optional[np.ndarray] = None,
 ) -> HairGuideBinding:
     """Plan fixed-width guide slots; gather indices address the chosen donor domain.
 
     The requested budget grows to cover every target lock, up to the proxy limit.
-    External plans are for callers providing their own posed donor table to the carrier.
-    An unverified producer index must not be relabeled as an external donor reference.
+    ``bind_u`` is an authored station table. ``arc_u`` optionally supplies Blender's
+    evaluated spline factors in its absence; array-only callers use open polyline arc.
+    ``arc_cyclic`` identifies splines whose native arc includes the closing segment.
+    Interpolation between known knots uses their control positions, as do animated pins.
+    Active donors span the full interval. An external target may end at a partial station.
     """
     points, offsets = _curve_arrays(curves_local_pts, curve_offsets)
     n = len(offsets) - 1
@@ -344,45 +416,28 @@ def build_hair_guide_binding(
     k = int(guide_points)
     if max_guides < 1 or not 4 <= k <= 64:
         raise ValueError("Hair guide binding requires a positive budget and 4 to 64 guide points.")
+    spine_smoothing = float(spine_smoothing)
+    if not 0.0 <= spine_smoothing <= 1.0:
+        raise ValueError("Guide Spine Smoothing must be in [0, 1].")
+    root_pin_points = min(k, max(1, int(root_pin_points)))
+    stations, roots, cyclic = _curve_stations(points, offsets, bind_u, arc_u, arc_cyclic)
     if donors is None:
         source, source_offsets = points, offsets
+        source_stations, source_roots, source_cyclic = stations, roots, cyclic
         keys = target_keys
         authored = _authored_rows(guide_mask, n)
     else:
         if guide_mask is not None or guide_curve_index is not None:
             raise ValueError("In-groom guide masks/maps cannot address an external donor table.")
         source, source_offsets = _curve_arrays(donors.points, donors.offsets)
+        source_stations, source_roots, source_cyclic = _curve_stations(
+            source, source_offsets, donors.bind_u, donors.arc_u, donors.arc_cyclic,
+        )
         source_keys = _lock_columns(donors.lock_ids, len(source_offsets) - 1)
         if target_keys.shape[1] != source_keys.shape[1]:
             raise ValueError("Target and external donor lock columns must match.")
         keys = np.concatenate((target_keys, source_keys), axis=0)
         authored = _authored_rows(donors.guide_mask, len(source_offsets) - 1)
-    if not np.any(np.diff(source_offsets) > 1):
-        raise ValueError("Hair guide binding requires a donor curve with a segment.")
-
-    unique, inverse = np.unique(keys, axis=0, return_inverse=True)
-    locks = inverse[:n]
-    source_locks = locks if donors is None else inverse[n:]
-    sizes = np.bincount(locks, minlength=len(unique))
-    available = sizes if donors is None else np.bincount(source_locks, minlength=len(unique))
-    required = np.flatnonzero(sizes)
-    capacity = available[required]
-    if np.any(capacity == 0):
-        missing = unique[required[capacity == 0][0]].tolist()
-        raise ValueError(f"No external hair guide donor for target lock {missing}.")
-    if len(required) > MAX_PROXY_GUIDES:
-        raise ValueError(f"{len(required)} hair locks exceed the {MAX_PROXY_GUIDES} guide limit.")
-    m = min(max(int(max_guides), len(required)), int(capacity.sum()), MAX_PROXY_GUIDES)
-    producer = None
-    if guide_curve_index is not None:
-        producer = _producer_rows(guide_curve_index, locks, authored)
-        authored[producer[producer >= 0]] = True
-    preferred = np.bincount(source_locks[authored], minlength=len(unique))[required]
-    counts = np.ones_like(capacity)
-    extra = np.maximum(preferred - counts, 0)
-    _allocate_counts(counts, extra, preferred, min(m - len(required), int(extra.sum())))
-    _allocate_counts(counts, capacity - counts, sizes[required], m - int(counts.sum()))
-
     matrix = np.asarray(matrix_world, dtype=np.float32)
     linear = np.ascontiguousarray(matrix[:3, :3].T)
     identity = np.array_equal(linear, np.eye(3, dtype=np.float32))
@@ -390,8 +445,35 @@ def build_hair_guide_binding(
     metric_source = metric_points if donors is None else (source if identity else source @ linear)
     arc = _arc_table(metric_points, offsets)
     source_arc = arc if donors is None else _arc_table(metric_source, source_offsets)
-    geom, directions, length = _strand_features(metric_points, offsets, arc)
-    sg, sd, sl = (geom, directions, length) if donors is None else _strand_features(metric_source, source_offsets, source_arc)
+    geom, directions, length = _strand_features(metric_points, offsets, arc, stations, roots, cyclic)
+    sg, sd, sl = (geom, directions, length) if donors is None else _strand_features(
+        metric_source, source_offsets, source_arc, source_stations, source_roots, source_cyclic,
+    )
+    source_tips = source_offsets[1:] - 1
+    usable = ((source_stations[source_tips] == 1.0) | source_cyclic) & (sl > 0)
+    unique, inverse = np.unique(keys, axis=0, return_inverse=True)
+    locks = inverse[:n]
+    source_locks = locks if donors is None else inverse[n:]
+    sizes = np.bincount(locks, minlength=len(unique))
+    available = np.bincount(source_locks[usable], minlength=len(unique))
+    required = np.flatnonzero(sizes)
+    capacity = available[required]
+    if np.any(capacity == 0):
+        missing = unique[required[capacity == 0][0]].tolist()
+        raise ValueError(f"No complete, nonzero-length hair guide donor spanning [0, 1] for target lock {missing}.")
+    if len(required) > MAX_PROXY_GUIDES:
+        raise ValueError(f"{len(required)} hair locks exceed the {MAX_PROXY_GUIDES} guide limit.")
+    m = min(max(int(max_guides), len(required)), int(capacity.sum()), MAX_PROXY_GUIDES)
+    producer = None
+    if guide_curve_index is not None:
+        producer = _producer_rows(guide_curve_index, locks, authored)
+        authored[producer[producer >= 0]] = True
+    preferred = np.bincount(source_locks[authored & usable], minlength=len(unique))[required]
+    counts = np.ones_like(capacity)
+    extra = np.maximum(preferred - counts, 0)
+    _allocate_counts(counts, extra, preferred, min(m - len(required), int(extra.sum())))
+    _allocate_counts(counts, capacity - counts, sizes[required], m - int(counts.sum()))
+
     center = geom.mean(axis=0)
     scale = max(float(np.linalg.norm(np.ptp(geom, axis=0))), float(length.max()), 1e-8)
 
@@ -404,9 +486,10 @@ def build_hair_guide_binding(
     target_features = features(geom, directions, length)
     source_features = target_features if donors is None else features(sg, sd, sl)
     members = np.argsort(locks, kind="stable")
-    source_members = members if donors is None else np.argsort(source_locks, kind="stable")
+    source_ids = np.flatnonzero(usable)
+    source_members = source_ids[np.argsort(source_locks[source_ids], kind="stable")]
     bounds = np.r_[0, np.cumsum(sizes)]
-    source_bounds = bounds if donors is None else np.r_[0, np.cumsum(available)]
+    source_bounds = np.r_[0, np.cumsum(available)]
     slots = np.r_[0, np.cumsum(counts)]
     selected = np.empty(m, dtype=np.int32)
     groups = []
@@ -427,18 +510,23 @@ def build_hair_guide_binding(
         guide_ids[selected] = selected_slots[selected, None]
         weights[selected] = (1.0, 0.0, 0.0)
 
-    src0, src1, alpha = _resample_guides(metric_source, source_offsets, source_arc, selected, k, root_pin_points)
-    guide_local = sample_guide_local_from_curves_points(source, src0, src1, alpha)
+    src0, src1, alpha = _resample_guides(source_offsets, source_stations, source_roots, source_cyclic, selected, k)
+    guide_local = smooth_guide_spines(
+        sample_guide_local_from_curves_points(source, src0, src1, alpha), k, root_pin_points, spine_smoothing,
+    )
     guide_world = guide_local @ linear + matrix[:3, 3]
     u = (np.arange(m, dtype=np.int32)[:, None] * k + np.arange(k - 1, dtype=np.int32)).ravel()
     segs = np.column_stack((u, u + 1, u + 1))
-    ref_roots = _guide_root_references(guide_local, k)
+    ref_roots = _guide_root_references(guide_world, k)
     offsets = offsets.copy()
     g0, g1, g2 = np.ascontiguousarray(guide_ids.T * k)
     w0, w1, w2 = np.ascontiguousarray(weights.T)
     digest = hashlib.blake2b(digest_size=16)
-    for array in (offsets, source_offsets, src0, src1, alpha, ref_roots, g0, g1, g2, w0, w1, w2):
+    digest.update(f"{root_pin_points}:{spine_smoothing}:{bind_u is not None}".encode())
+    for array in (offsets, source_offsets, stations, src0, src1, alpha, guide_local, guide_world,
+                  ref_roots, g0, g1, g2, w0, w1, w2):
         digest.update(array)
     return HairGuideBinding(m, k, n, len(points), selected, src0, src1, alpha, guide_local, guide_world,
                             segs, ref_roots, g0, g1, g2, w0, w1, w2, offsets, f"{k}:{digest.hexdigest()}",
+                            stations.copy(), bind_u is not None, spine_smoothing, root_pin_points,
                             uses_external_source=donors is not None)

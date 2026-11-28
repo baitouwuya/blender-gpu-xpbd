@@ -557,6 +557,8 @@ TRANSLATIONS = {
     "Maximum number of curves simulated in Guide Proxy mode": "引导束代理模式下参与 GPU 物理模拟的最大引导曲线数量",
     "Points per Guide": "每根引导束点数",
     "Number of simulated control points on each guide curve": "每根引导曲线上参与物理模拟的控制点数量",
+    "Guide Spine Smoothing": "引导束骨架平滑",
+    "Fair the simulated guide spine while keeping the pinned roots, tip, and rendered strand detail": "平滑模拟用的引导束骨架，保留固定发根、发梢位置和渲染发丝的形状细节",
     "External Guide Curves": "外部引导曲线物体",
     "Use an independently evaluated Hair Curves object as the simulated guide source": "使用独立评估的毛发曲线（Curves）物体作为物理模拟引导束来源",
     "Separate posed Hair Curves supplying the simulated guide strands": "提供物理模拟引导发束的独立姿态毛发曲线物体",

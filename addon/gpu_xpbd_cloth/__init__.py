@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-GPU XPBD World — Unified Multi-Physics GPU Solver for Blender 5.3+ (v1.0.0)
+GPU XPBD World — Unified Multi-Physics GPU Solver for Blender 5.3+ (v1.0.1)
 Supports NVIDIA CUDA, Apple Silicon Metal, and Cross-Platform Vulkan Compute via Slang (`libgpu_xpbd_world`).
 """
 
@@ -47,7 +47,7 @@ from .world_ui import WORLD_UI_CLASSES
 bl_info = {
     "name": "GPU XPBD World (Cloth, Hair, Fluid & Rigid)",
     "author": "GPU XPBD Contributors",
-    "version": (1, 0, 0),
+    "version": (1, 0, 1),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar (N) > GPU XPBD",
     "description": "Unified GPU XPBD multi-physics solver (Cloth, Hair, PBF Fluid, 6-DOF Rigid, 2-Way Coupling) powered by CUDA, Metal, and Vulkan Compute",

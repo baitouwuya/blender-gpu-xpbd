@@ -131,7 +131,9 @@ class GPUXPBD_PT_active_object(bpy.types.Panel):
             col_h.prop(cfg, "hair_shape_retention", text=_tr("Shape Retention"))
             col_h.prop(cfg, "hair_tip_taper", text=_tr("Tip Taper"))
             col_h.prop(cfg, "hair_use_guide_proxy", text=_tr("Guide Proxy Skinning"))
-            if cfg.hair_use_guide_proxy:
+            col_h.prop(cfg, "guide_curves_object", text=_tr("External Guide Curves"))
+            if cfg.hair_use_guide_proxy or cfg.guide_curves_object is not None:
+                col_h.prop(cfg, "hair_guide_spine_smoothing", text=_tr("Guide Spine Smoothing"))
                 row_g = col_h.row(align=True)
                 row_g.prop(cfg, "hair_max_guide_curves", text=_tr("Max Guides"))
                 row_g.prop(cfg, "hair_guide_points", text=_tr("Pts/Guide"))

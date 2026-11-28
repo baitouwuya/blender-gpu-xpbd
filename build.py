@@ -8,7 +8,7 @@ Unified XPBD Multi-Physics Engine (v1.0) — Cross-Platform Build & Packaging Sc
    plus compute_80 PTX into `native/generated/world_shaders_cuda.h` so end users require zero CUDA Toolkit.
 3. Compiles the single Unified XPBD World native library (`libgpu_xpbd_world.{dylib,dll,so}`)
    with Metal + Vulkan + CUDA Compute RHI and verifies C ABI v1.0 (10000).
-4. Packages a clean Blender 5.3+ extension zip archive (`dist/gpu_xpbd_cloth-1.0.0-<platform>.zip`).
+4. Packages a clean Blender 5.3+ extension zip archive (`dist/gpu_xpbd_cloth-<version>-<platform>.zip`).
 """
 
 from __future__ import annotations
