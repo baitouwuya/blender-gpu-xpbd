@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -334,8 +336,41 @@ def compile_world_shaders(offline: bool = False) -> None:
     embed_world_cuda_binaries()
 
 
+def darwin_world_build_fingerprint() -> bytes:
+    """Hash the native and shader build inputs independently of checkout timestamps."""
+    inputs = [ROOT / "build.py", ROOT / "tools/compile_shaders.py", ROOT / "tools/fetch_slang.py"]
+    inputs.extend(p for p in NATIVE_DIR.rglob("*")
+                  if p.suffix in {".h", ".cpp", ".mm"} and GENERATED_DIR not in p.parents)
+    inputs.extend(p for p in (ROOT / "shaders").rglob("*") if p.suffix in {".slang", ".metal", ".cu"})
+    digest = hashlib.sha256()
+    for path in sorted(inputs):
+        digest.update(path.relative_to(ROOT).as_posix().encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.digest()
+
+
+def verify_arm64(path: Path) -> None:
+    subprocess.run(["xcrun", "lipo", "-verify_arch", "arm64", str(path)], check=True)
+
+
+def verify_darwin_world_freshness(lib_path: Path) -> None:
+    verify_arm64(lib_path)
+    proc = subprocess.run(
+        ["xcrun", "otool", "-arch", "arm64", "-X", "-s", "__TEXT", "__xpbd_build", str(lib_path)],
+        capture_output=True, text=True, check=True,
+    )
+    # The arm64 section dump prints an address followed by little-endian 32-bit words.
+    words = [word for line in proc.stdout.splitlines() for word in line.split()[1:]]
+    digest = darwin_world_build_fingerprint()
+    expected = [f"{int.from_bytes(digest[i:i + 4], 'little'):08x}" for i in range(0, len(digest), 4)]
+    if words != expected:
+        raise RuntimeError(f"{lib_path}: stale or unstamped Darwin World library. Rebuild it from this source tree.")
+
+
 def verify_world_library(lib_path: Path) -> None:
-    """Verify Unified XPBD World C ABI v1.0 library exports and ABI version."""
+    """Verify exports and ABI version, plus the Darwin build fingerprint."""
+    if sys.platform == "darwin":
+        verify_darwin_world_freshness(lib_path)
     lib = ctypes.CDLL(str(lib_path))
     for name in REQUIRED_WORLD_EXPORTS:
         getattr(lib, name)
@@ -349,6 +384,8 @@ def verify_world_library(lib_path: Path) -> None:
 
 def build_world_library(offline_slang: bool = False) -> Path:
     """Compile Slang shaders and build the Unified XPBD Multi-Physics World library."""
+    if sys.platform == "darwin":
+        darwin_fingerprint = darwin_world_build_fingerprint()
     print("[1/2] Compiling Unified XPBD Slang shaders (MSL + SPIR-V + CUDA) ...")
     compile_world_shaders(offline=offline_slang)
 
@@ -367,6 +404,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
     if sys.platform == "darwin":
         out_lib = BIN_DIR / MACOS_WORLD_LIBRARY
         print("[2/2] Compiling libgpu_xpbd_world.dylib (Metal + Vulkan + CUDA RHI) via Apple Clang ...")
+        cxx = ["xcrun", "--sdk", "macosx", "clang++", "-arch", "arm64"]
         common_flags = [
             "-std=c++20", "-O3", "-DNDEBUG", "-mmacosx-version-min=13.0",
             "-fvisibility=hidden", f"-I{NATIVE_DIR}", f"-I{NATIVE_DIR / 'include'}",
@@ -383,7 +421,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
         ]
         for src, obj, extra in compile_units:
             proc = subprocess.run(
-                ["clang++", *extra, *common_flags, "-c", str(src), "-o", str(obj)],
+                [*cxx, *extra, *common_flags, "-c", str(src), "-o", str(obj)],
                 capture_output=True,
                 text=True,
             )
@@ -393,9 +431,12 @@ def build_world_library(offline_slang: bool = False) -> Path:
                 print(proc.stderr.strip(), file=sys.stderr)
             objs.append(obj)
 
+        build_stamp = world_build / "darwin_world_fingerprint"
+        build_stamp.write_bytes(darwin_fingerprint)
         proc = subprocess.run(
             [
-                "clang++", "-dynamiclib", "-mmacosx-version-min=13.0",
+                *cxx, "-dynamiclib", "-mmacosx-version-min=13.0",
+                "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__xpbd_build", "-Xlinker", str(build_stamp),
                 "-install_name", f"@rpath/{MACOS_WORLD_LIBRARY}",
                 "-Wl,-rpath,@loader_path", "-Wl,-dead_strip",
                 *[str(o) for o in objs],
@@ -411,9 +452,9 @@ def build_world_library(offline_slang: bool = False) -> Path:
             print(proc.stderr.strip(), file=sys.stderr)
         mvk_src = locate_moltenvk_dylib()
         if mvk_src is not None:
+            verify_arm64(mvk_src)
             mvk_dst = BIN_DIR / "libMoltenVK.dylib"
-            if not mvk_dst.is_file() or mvk_dst.stat().st_size != mvk_src.stat().st_size:
-                shutil.copy2(mvk_src, mvk_dst)
+            shutil.copy2(mvk_src, mvk_dst)
             print(f"      Bundled MoltenVK runtime: {mvk_dst} ({mvk_dst.stat().st_size:,} bytes)")
     elif sys.platform == "win32":
         vcvars = locate_vcvars64()
@@ -526,6 +567,11 @@ def verify_extension_zip(out_zip: Path, expected_platforms: list[str] | None = N
         for legacy_bin in FORBIDDEN_LEGACY_BINARIES:
             if legacy_bin in names:
                 raise RuntimeError(f"Packaged zip {out_zip} contains purged legacy binary {legacy_bin}")
+        if sys.platform == "darwin" and "macos-arm64" in declared:
+            with tempfile.TemporaryDirectory(prefix="xpbd-verify-package-") as tmp:
+                world_bin, moltenvk_bin = PLATFORM_REQUIRED_BINARIES["macos-arm64"]
+                verify_darwin_world_freshness(Path(zf.extract(world_bin, tmp)))
+                verify_arm64(Path(zf.extract(moltenvk_bin, tmp)))
     return manifest
 
 

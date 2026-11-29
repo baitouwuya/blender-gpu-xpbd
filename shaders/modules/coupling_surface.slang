@@ -192,10 +192,24 @@ bool rigid_surface_enabled(uint phase) {
     return false;
 }
 
-void closest_surface(float3 p, uint4 tri, out float3 q, out float3 weights, out float3 normal, out float distance) {
+bool closest_surface_in_range(float3 p, uint4 tri, float distance_limit,
+                              out float3 weights, out float3 normal, out float distance) {
     float3 a = particle_predicted[tri.x].xyz;
     float3 b = particle_predicted[tri.y].xyz;
     float3 c = particle_predicted[tri.z].xyz;
+#if XPBD_TARGET_METAL
+    // The bounds contain the triangle and the hair segment. Allow roundoff in the closest-point math.
+    float3 lower = min(a, min(b, c));
+    float3 upper = max(a, max(b, c));
+    float3 roundoff = 1e-6 * max(abs(p), max(abs(lower), abs(upper)));
+    if (any(max(lower - p, p - upper) > distance_limit + roundoff)) {
+        weights = float3(0.0, 0.0, 0.0);
+        normal = float3(0.0, 0.0, 0.0);
+        distance = distance_limit;
+        return false;
+    }
+#endif
+    float3 q;
     if (tri.y == tri.z) {
         float3 ab = b - a;
         float denom = max(dot(ab, ab), 1e-20);
@@ -205,7 +219,7 @@ void closest_surface(float3 p, uint4 tri, out float3 q, out float3 weights, out 
         float3 delta = p - q;
         distance = length(delta);
         normal = distance > 1e-8 ? delta / distance : normalize(cross(ab, float3(0.0, 0.0, 1.0)) + float3(1e-20, 0.0, 0.0));
-        return;
+        return distance < distance_limit;
     }
 
     float3 ab = b - a;
@@ -257,6 +271,7 @@ void closest_surface(float3 p, uint4 tri, out float3 q, out float3 weights, out 
     distance = length(delta);
     float3 face_normal = normalize(cross(ab, ac) + float3(1e-20, 0.0, 0.0));
     normal = distance > 1e-8 ? delta / distance : face_normal;
+    return distance < distance_limit;
 }
 
 uint schur_index(uint row, uint col) {
@@ -377,11 +392,11 @@ void coupling_fluid_cloth_solve(uint3 dispatch_id : SV_DispatchThreadID) {
                     uint4 tri = surface_primitives[tri_id];
                     uint phase = particle_meta[tri.x].z;
                     if (fluid_surface_enabled(phase)) {
-                        float3 q, weights, n;
+                        float3 weights, n;
                         float distance;
-                        closest_surface(p, tri, q, weights, n, distance);
-                        float penetration = radius + coupling_params.surface_thickness - distance;
-                        if (penetration > 0.0) {
+                        float contact_radius = radius + coupling_params.surface_thickness;
+                        if (closest_surface_in_range(p, tri, contact_radius, weights, n, distance)) {
+                            float penetration = contact_radius - distance;
                             float wa = effective_surface_inv_mass(tri.x, particle_predicted[tri.x].w);
                             float wb = effective_surface_inv_mass(tri.y, particle_predicted[tri.y].w);
                             float wc = (tri.y == tri.z) ? 0.0 : effective_surface_inv_mass(tri.z, particle_predicted[tri.z].w);
@@ -649,10 +664,9 @@ void coupling_post_velocity(uint3 dispatch_id : SV_DispatchThreadID) {
                     uint4 tri = surface_primitives[tri_id];
                     uint phase = particle_meta[tri.x].z;
                     if (fluid_surface_enabled(phase)) {
-                        float3 q, weights, n;
+                        float3 weights, n;
                         float distance;
-                        closest_surface(p, tri, q, weights, n, distance);
-                        if (distance < interact_r) {
+                        if (closest_surface_in_range(p, tri, interact_r, weights, n, distance)) {
                             float contact = clamp((interact_r - distance) / max(interact_r, 1e-6), 0.0, 1.0);
                             float wet_step = coupling_params.wetness_rate * coupling_params.dt * contact;
                             if (weights.x > 0.0) add_wetness_delta(tri.x, wet_step * weights.x);

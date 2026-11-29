@@ -710,13 +710,17 @@ def test_backend_equivalence_and_override(lib: ctypes.CDLL, backends: tuple[int,
         return
     primary, vk = (results[b] for b in backends)
 
+    primary_pos = primary["cloth_pos"] + primary["fluid_pos"]
+    vk_pos = vk["cloth_pos"] + vk["fluid_pos"]
+    assert len(primary_pos) == len(vk_pos)
     max_pos_diff = 0.0
-    for a, b in zip(primary["cloth_pos"] + primary["fluid_pos"], vk["cloth_pos"] + vk["fluid_pos"], strict=True):
+    for a, b in zip(primary_pos, vk_pos):
         for k in range(4):
             max_pos_diff = max(max_pos_diff, abs(a[k] - b[k]))
 
+    assert len(primary["cloth_vel"]) == len(vk["cloth_vel"])
     max_vel_diff = 0.0
-    for a, b in zip(primary["cloth_vel"], vk["cloth_vel"], strict=True):
+    for a, b in zip(primary["cloth_vel"], vk["cloth_vel"]):
         for k in range(4):
             max_vel_diff = max(max_vel_diff, abs(a[k] - b[k]))
 

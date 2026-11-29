@@ -17,10 +17,12 @@
 
 #if defined(__APPLE__) && defined(__OBJC__)
 
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 
+#include <sys/sysctl.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -31,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -114,14 +117,16 @@ class RhiMetalCommandBatch final : public RhiCommandBatch {
     id<MTLComputeCommandEncoder> compute_enc_ = nil;
     id<MTLBlitCommandEncoder> blit_enc_ = nil;
     id<MTLComputePipelineState> current_pso_ = nil;
-    std::array<__unsafe_unretained id<MTLBuffer>, RHI_MAX_BUFFER_SLOTS + 1> bound_bufs_{};
+    static_assert(RHI_MAX_BUFFER_SLOTS <= 32u);
+    std::array<uint64_t, RHI_MAX_BUFFER_SLOTS> bound_buffer_ids_{};
+    uint32_t bound_storage_mask_ = 0;
 
     void end_compute() {
         if (compute_enc_) {
             [compute_enc_ endEncoding];
             compute_enc_ = nil;
             current_pso_ = nil;
-            bound_bufs_.fill(nil);
+            bound_storage_mask_ = 0;
         }
     }
 
@@ -141,8 +146,6 @@ class RhiMetalCommandBatch final : public RhiCommandBatch {
             err = "Failed to create Serial MTLComputeCommandEncoder";
             return false;
         }
-        current_pso_ = nil;
-        bound_bufs_.fill(nil);
         return true;
     }
 
@@ -253,20 +256,39 @@ public:
             // Compile single unified MTLLibrary at runtime with strict Safe/Precise math.
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
             opts.languageVersion = MTLLanguageVersion3_0;
-            uint64_t math_mode_tag = 0;
-            uint64_t fp_func_tag = 0;
+            // The key contains the source and every code-generation choice made below.
+            // Fresh descriptors use the system defaults for properties we do not configure.
+            std::string archive_key;
+            const auto key_text = [&](std::string_view value) {
+                archive_key.append(value);
+                archive_key.push_back('\0');
+            };
+            const auto key_number = [&](uint64_t value) { key_text(std::to_string(value)); };
+            char os_build[256];
+            size_t os_build_size = sizeof(os_build);
+            if (sysctlbyname("kern.osversion", os_build, &os_build_size, nullptr, 0) != 0) {
+                err = "Failed to query the macOS build for the Metal archive key";
+                return false;
+            }
+            key_text(XPBD_WORLD_SHADER_CONTENT_HASH_STR);
+            key_text(os_build);
+            key_number(device_.registryID);
+            key_text(info_.device_name);
+            key_number(TARGET_CPU_ARM64);
+            key_number(opts.languageVersion);
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeSafe;
                 opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-                math_mode_tag = static_cast<uint64_t>(MTLMathModeSafe);
-                fp_func_tag = static_cast<uint64_t>(MTLMathFloatingPointFunctionsPrecise);
+                key_text("math-mode");
+                key_number(opts.mathMode);
+                key_number(opts.mathFloatingPointFunctions);
             } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
                 opts.fastMathEnabled = NO;
+                key_text("fast-math");
+                key_number(opts.fastMathEnabled);
 #pragma clang diagnostic pop
-                math_mode_tag = 0x100u;
-                fp_func_tag = 0x100u;
             }
 
             NSError* compile_err = nil;
@@ -277,27 +299,26 @@ public:
                 return false;
             }
 
-            // Compute strict MTLBinaryArchive cache key.
-            uint64_t pso_hash = 14695981039346656037ULL;
-            pso_hash = fnv1a_update(pso_hash, &XPBD_WORLD_SHADER_CONTENT_HASH, sizeof(XPBD_WORLD_SHADER_CONTENT_HASH));
-            pso_hash = fnv1a_update(pso_hash, XPBD_WORLD_SHADER_CONTENT_HASH_STR, std::strlen(XPBD_WORLD_SHADER_CONTENT_HASH_STR));
-            const uint64_t key_words[] = {
-                static_cast<uint64_t>(opts.languageVersion),
-                math_mode_tag,
-                fp_func_tag,
-                static_cast<uint64_t>(device_.registryID),
-                static_cast<uint64_t>(TARGET_CPU_ARM64),
-            };
-            pso_hash = fnv1a_update(pso_hash, key_words, sizeof(key_words));
-            pso_hash = fnv1a_update(pso_hash, info_.device_name.data(), info_.device_name.size());
-            NSOperatingSystemVersion osv = [NSProcessInfo processInfo].operatingSystemVersion;
-            pso_hash = fnv1a_update(pso_hash, &osv, sizeof(osv));
+            std::array<MTLComputePipelineDescriptor*, XPBD_WORLD_KERNEL_COUNT> pso_descs{};
             for (uint32_t k = 0; k < XPBD_WORLD_KERNEL_COUNT; ++k) {
-                const auto& m = g_world_msl_kernels[k];
-                pso_hash = fnv1a_update(pso_hash, m.entry_name, std::strlen(m.entry_name) + 1);
-                pso_hash = fnv1a_update(pso_hash, &m.threadgroup_size, sizeof(m.threadgroup_size));
-                uint8_t ov = m.is_override ? 1u : 0u;
-                pso_hash = fnv1a_update(pso_hash, &ov, sizeof(ov));
+                const auto& meta = g_world_msl_kernels[k];
+                id<MTLFunction> fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:meta.entry_name]];
+                if (!fn) {
+                    err = std::string("Missing Metal entry point '") + meta.entry_name +
+                          "' for logical kernel '" + meta.logical_name + "'";
+                    return false;
+                }
+                MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+                desc.computeFunction = fn;
+                desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = (meta.threadgroup_size % 32u == 0u);
+                if (meta.threadgroup_size >= 32u) {
+                    desc.maxTotalThreadsPerThreadgroup = meta.threadgroup_size;
+                }
+                pso_descs[k] = desc;
+                key_text(meta.entry_name);
+                key_number(meta.threadgroup_size);
+                key_number(desc.threadGroupSizeIsMultipleOfThreadExecutionWidth);
+                key_number(desc.maxTotalThreadsPerThreadgroup);
             }
 
             // Bypass MTLBinaryArchive automatically when Metal Debug Layer or Shader Validation is active.
@@ -324,8 +345,17 @@ public:
                                               withIntermediateDirectories:YES
                                                                attributes:nil
                                                                     error:nil];
-                    NSString* fname = [NSString stringWithFormat:@"world_pso_%016llx.binarchive",
-                                       static_cast<unsigned long long>(pso_hash)];
+                    // binaryArchives selects where to look up this key and does not affect code generation.
+                    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                    CC_SHA256(archive_key.data(), static_cast<CC_LONG>(archive_key.size()), digest);
+                    static constexpr char hex[] = "0123456789abcdef";
+                    std::string filename = "world_pso_";
+                    for (unsigned char byte : digest) {
+                        filename.push_back(hex[byte >> 4]);
+                        filename.push_back(hex[byte & 0xf]);
+                    }
+                    filename += ".binarchive";
+                    NSString* fname = [NSString stringWithUTF8String:filename.c_str()];
                     archive_url = [NSURL fileURLWithPath:[dir_path stringByAppendingPathComponent:fname]];
                     info_.archive_path = archive_url.fileSystemRepresentation;
                     if (archive_checksum(archive_url, false)) {
@@ -341,24 +371,10 @@ public:
             }
 
             bool any_miss = false;
-            std::array<MTLComputePipelineDescriptor*, XPBD_WORLD_KERNEL_COUNT> pso_descs{};
-
+            const NSUInteger device_width = device_.maxThreadsPerThreadgroup.width;
             for (uint32_t k = 0; k < XPBD_WORLD_KERNEL_COUNT; ++k) {
                 const auto& meta = g_world_msl_kernels[k];
-                id<MTLFunction> fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:meta.entry_name]];
-                if (!fn) {
-                    err = std::string("Missing Metal entry point '") + meta.entry_name +
-                          "' for logical kernel '" + meta.logical_name + "'";
-                    return false;
-                }
-
-                MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
-                desc.computeFunction = fn;
-                desc.threadGroupSizeIsMultipleOfThreadExecutionWidth =
-                    (meta.threadgroup_size % 32u == 0u) ? YES : NO;
-                if (meta.threadgroup_size >= 32u) {
-                    desc.maxTotalThreadsPerThreadgroup = meta.threadgroup_size;
-                }
+                MTLComputePipelineDescriptor* desc = pso_descs[k];
                 if (bin_archive && archive_loaded_from_disk) {
                     desc.binaryArchives = @[bin_archive];
                 }
@@ -383,15 +399,20 @@ public:
                     err = ns_error_string(meta.entry_name, pso_err);
                     return false;
                 }
-                if (pso.maxTotalThreadsPerThreadgroup < meta.threadgroup_size) {
-                    err = std::string("Metal pipeline '") + meta.entry_name + "' maxTotalThreadsPerThreadgroup (" +
-                          std::to_string(pso.maxTotalThreadsPerThreadgroup) + ") < required (" +
-                          std::to_string(meta.threadgroup_size) + ")";
+                const NSUInteger group = meta.threadgroup_size;
+                const NSUInteger simd_width = pso.threadExecutionWidth;
+                const NSUInteger pso_max = pso.maxTotalThreadsPerThreadgroup;
+                if (group == 0 || group > std::min(device_width, pso_max) || simd_width == 0 ||
+                    (desc.threadGroupSizeIsMultipleOfThreadExecutionWidth && group % simd_width != 0)) {
+                    err = std::string("Metal pipeline '") + meta.entry_name +
+                          "' incompatible threadgroup size " + std::to_string(group) +
+                          " (SIMD width " + std::to_string(simd_width) +
+                          ", PSO maximum " + std::to_string(pso_max) +
+                          ", device X maximum " + std::to_string(device_width) + ")";
                     return false;
                 }
 
                 pso_[k] = pso;
-                pso_descs[k] = desc;
                 pipelines_[k] = RhiPipeline{
                     static_cast<uint32_t>(meta.id),
                     meta.threadgroup_size,
@@ -685,20 +706,18 @@ bool RhiMetalCommandBatch::dispatch(
 
         const uint32_t slots_to_bind = std::max(buffer_count, pipeline.num_storage_buffers);
         for (uint32_t i = 0; i < slots_to_bind; ++i) {
-            id<MTLBuffer> mtl_buf = dev_->dummy_buffer_;
-            if (i < buffer_count && buffers && buffers[i].valid()) {
-                id<MTLBuffer> found = dev_->lookup_buffer(buffers[i].id);
-                if (!found) {
-                    err = "Metal dispatch: invalid buffer at slot " + std::to_string(i);
-                    return false;
-                }
-                mtl_buf = found;
+            // RhiBuffer IDs are device-local and monotonic. Every storage binding has byte offset zero.
+            const uint64_t buffer_id = i < buffer_count && buffers ? buffers[i].id : 0;
+            const uint32_t slot_bit = 1u << i;
+            if ((bound_storage_mask_ & slot_bit) && bound_buffer_ids_[i] == buffer_id) continue;
+            id<MTLBuffer> mtl_buf = buffer_id ? dev_->lookup_buffer(buffer_id) : dev_->dummy_buffer_;
+            if (!mtl_buf) {
+                err = "Metal dispatch: invalid buffer at slot " + std::to_string(i);
+                return false;
             }
-            const uint32_t mtl_idx = i + 1u;
-            if (bound_bufs_[mtl_idx] != mtl_buf) {
-                [compute_enc_ setBuffer:mtl_buf offset:0 atIndex:mtl_idx];
-                bound_bufs_[mtl_idx] = mtl_buf;
-            }
+            [compute_enc_ setBuffer:mtl_buf offset:0 atIndex:i + 1u];
+            bound_buffer_ids_[i] = buffer_id;
+            bound_storage_mask_ |= slot_bit;
         }
 
         const NSUInteger tg = pipeline.threadgroup_size;

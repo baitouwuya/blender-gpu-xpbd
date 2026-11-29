@@ -684,24 +684,146 @@ def run_slangc(slangc: Path, args: list[str]) -> str:
     return combined
 
 
-def extract_push_constant_layout(refl: dict) -> tuple[int, dict[str, tuple[int, int]]]:
-    for param in refl.get("parameters", []):
-        binding = param.get("binding", {})
-        if binding.get("kind") in {"pushConstantBuffer", "constantBuffer", "uniform"}:
-            ptype = param.get("type", {})
-            if ptype.get("kind") == "constantBuffer":
-                elem = ptype.get("elementType", {})
-                if elem.get("kind") == "struct":
-                    total = 0
-                    for sz in elem.get("sizes", []):
-                        if sz.get("kind") == "uniform":
-                            total = int(sz.get("value", 0))
-                    fields: dict[str, tuple[int, int]] = {}
-                    for f in elem.get("fields", []):
-                        fb = f.get("binding", {})
-                        fields[f["name"]] = (int(fb.get("offset", -1)), int(fb.get("size", -1)))
-                    return total, fields
-    return 0, {}
+@dataclass(frozen=True)
+class PushLayout:
+    size: int
+    alignment: int
+    fields: dict[str, tuple[int, int, str]]  # offset, size, scalar type
+
+
+def reflected_push_layout(refl: dict, entry: dict) -> tuple[str, PushLayout]:
+    bound = {b["name"] for b in entry["bindings"]}
+    params = [p for p in refl["parameters"]
+              if p["name"] in bound and p["type"]["kind"] == "constantBuffer"]
+    if len(params) != 1:
+        raise RuntimeError(f"{entry['name']}: expected exactly one reflected push-constant struct")
+    param, = params
+    elem = param["type"]["elementType"]
+    extent = next(sz for sz in elem["sizes"] if sz["kind"] == "uniform")
+    size = extent["value"]
+    if not 0 < size <= MAX_PUSH_CONSTANT_BYTES:
+        raise RuntimeError(f"{entry['name']}: unsupported push-constant size {size} B")
+    fields = {f["name"]: (f["binding"]["offset"], f["binding"]["size"], f["type"]["scalarType"])
+              for f in elem["fields"]}
+    return param["name"], PushLayout(size, extent["alignment"], fields)
+
+
+def threadgroup_width(entry: dict) -> int:
+    x, y, z = entry["threadGroupSize"]
+    if x <= 0 or (y, z) != (1, 1):
+        raise RuntimeError(f"{entry['name']}: expected a one-dimensional threadgroup")
+    return x
+
+
+MSL_SCALARS = {"uint": "uint32", "int": "int32", "float": "float32"}
+# A few overrides use shorter names than their Slang resources.
+MSL_OVERRIDE_NAMES = {
+    "particle_predicted": "predicted",
+    "constraint_indices": "indices",
+    "constraint_rest": "rest",
+    "constraint_props": "props",
+    "constraint_flags": "flags",
+    "constraint_lambdas": "lambdas",
+    "lambda_density": "lambdas",
+}
+
+
+def verify_msl_contracts(source: str, msl_meta: list[dict], spirv_contracts: dict, msl_reflection: dict) -> None:
+    # Validate the final TU, after symbol uniquification and override concatenation.
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+    signatures = re.findall(r"(?:\[\[kernel\]\]|\bkernel)\s+void\s+(\w+)\s*\(([^{}]*?)\)\s*\{", code)
+    signature_by_name = dict(signatures)
+    expected_names = {m["entry_name"] for m in msl_meta}
+    if len(signature_by_name) != len(signatures) or signature_by_name.keys() != expected_names:
+        raise RuntimeError("Unified MSL entry points differ from WORLD_KERNELS or have duplicates")
+    structs = dict(re.findall(r"\bstruct\s+(\w+)\s*\{([^{}]*)\}\s*;", code))
+
+    for meta in msl_meta:
+        spec = meta["spec"]
+        entry = meta["entry_name"]
+        host = spirv_contracts[spec.entry]
+        is_override = meta["is_override"]
+
+        def logical_name(name: str) -> str:
+            return name if is_override else re.sub(r"^xpbd_m\d+_|_\d+$", "", name)
+
+        slots = {}
+        for arg in signature_by_name[entry].split(","):
+            if not re.search(r"\[\[\s*buffer\b", arg):
+                continue
+            match = re.fullmatch(r"\s*(.+?[&*])\s*(\w+)\s*\[\[\s*buffer\s*\(\s*(\d+)\s*\)\s*\]\]\s*", arg)
+            if not match:
+                raise RuntimeError(f"Metal {entry}: unsupported buffer argument {arg.strip()!r}")
+            decl, name, index = match.groups()
+            slot = int(index)
+            if slot in slots:
+                raise RuntimeError(f"Metal {entry}: duplicate buffer({slot})")
+            slots[slot] = (logical_name(name), decl)
+
+        # Reflection declares all storage slots. The emitted signature may omit unused ones.
+        declared = host["storage_slots"]
+        storage = slots.keys() - {0}
+        if not host["required_slots"] <= storage <= declared.keys() or 0 not in slots:
+            raise RuntimeError(f"Metal {entry}: invalid emitted buffer slots {sorted(slots)}")
+        for slot in sorted(storage):
+            expected_name = declared[slot]
+            name, decl = slots[slot]
+            alias = MSL_OVERRIDE_NAMES.get(expected_name) if is_override else None
+            if name not in (expected_name, alias):
+                raise RuntimeError(f"Metal {entry} buffer({slot}): expected {expected_name}, found {name}")
+            if is_override:
+                resource_type = msl_reflection[spec.entry]["resource_types"][expected_name]
+                element = resource_type.get("elementType", resource_type)
+                scalar = element["scalarType"]
+                msl_type = next(k for k, v in MSL_SCALARS.items() if v == scalar)
+                if "elementCount" in resource_type:
+                    msl_type += str(resource_type["elementCount"])
+                types = {msl_type, "atomic_uint"} if msl_type == "uint" else {msl_type}
+                pointer = re.fullmatch(r"(?:const\s+)?device\s+(?:const\s+)?(\w+)\s*\*", decl)
+                if not pointer or pointer[1] not in types:
+                    raise RuntimeError(f"Metal {entry} buffer({slot}): expected {msl_type} storage, found {decl}")
+
+        push_name, push_decl = slots[0]
+        if not is_override and push_name != host["push_name"]:
+            raise RuntimeError(f"Metal {entry}: buffer(0) is not the reflected push argument")
+        push_type = re.fullmatch(r"(?:constant\s+(\w+)|(\w+)\s+constant)\s*[&*]", push_decl)
+        struct_name = (push_type[1] or push_type[2]) if push_type else None
+        if struct_name not in structs:
+            raise RuntimeError(f"Metal {entry}: buffer(0) must reference a constant struct")
+        # All shared push structs use naturally aligned 32-bit scalars, with no implicit padding.
+        fields = {}
+        for field in structs[struct_name].split(";"):
+            if not field.strip():
+                continue
+            scalar, names = field.split(None, 1)
+            for name in names.split(","):
+                name = logical_name(name.strip())
+                if scalar not in MSL_SCALARS or not re.fullmatch(r"\w+", name) or name in fields:
+                    raise RuntimeError(f"Metal {entry}: unsupported push field {field.strip()!r}")
+                fields[name] = (4 * len(fields), 4, MSL_SCALARS[scalar])
+        if PushLayout(4 * len(fields), 4, fields) != host["push_layout"]:
+            raise RuntimeError(f"Metal {entry}: emitted {struct_name} push layout differs from Vulkan reflection")
+
+
+def validate_metal_tu(source: str, tmp: Path) -> None:
+    if sys.platform != "darwin":
+        return
+    find = subprocess.run(["xcrun", "--sdk", "macosx", "--find", "metal"], capture_output=True, text=True)
+    if find.returncode != 0:
+        print("[Metal] Offline TU check skipped: Xcode Metal toolchain is unavailable.", file=sys.stderr)
+        return
+    tu = tmp / "world.metal"
+    tu.write_text(source, encoding="utf-8")
+    proc = subprocess.run(
+        ["xcrun", "--sdk", "macosx", "metal", "-std=metal3.0", "-fmetal-math-mode=safe",
+         "-fmetal-math-fp32-functions=precise", "-c", str(tu), "-o", str(tmp / "world.air")],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Unified MSL TU failed Metal 3.0 compilation:\n{proc.stdout}{proc.stderr}")
+    if proc.stderr:
+        print(proc.stderr.rstrip(), file=sys.stderr)
+    print("[Metal] Unified MSL TU compiled (Metal 3.0, safe/precise).")
 
 
 def extract_spirv_extensions(spv_bytes: bytes) -> list[str]:
@@ -849,7 +971,7 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
 
     content_hasher = compute_input_hash(slangc)
-    push_layouts_by_target: dict[str, tuple[int, dict[str, tuple[int, int]]]] = {}
+    spirv_contracts: dict[str, dict] = {}
 
     spirv_blobs: dict[str, bytes] = {}
     spirv_meta: list[dict[str, object]] = []
@@ -888,37 +1010,38 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                         f"Kernel {spec.logical_name} emitted forbidden Vulkan float atomic extension: {ext}"
                     )
             refl = json.loads(out_refl.read_text(encoding="utf-8"))
-            pc_size, pc_fields = extract_push_constant_layout(refl)
-            if pc_size > MAX_PUSH_CONSTANT_BYTES:
-                raise RuntimeError(
-                    f"Kernel {spec.logical_name} push constants ({pc_size} B) exceed {MAX_PUSH_CONSTANT_BYTES} B"
-                )
-            if pc_fields:
-                push_layouts_by_target.setdefault("spirv", (pc_size, pc_fields))
-
-            ep = refl["entryPoints"][0]
-            tg_x = int(ep.get("threadGroupSize", [256, 1, 1])[0])
+            ep, = refl["entryPoints"]
+            if ep["name"] != spec.entry:
+                raise RuntimeError(f"SPIR-V reflection has no entry {spec.entry}")
+            push_name, push_layout = reflected_push_layout(refl, ep)
+            tg_x = threadgroup_width(ep)
             binding_mask = 0
-            max_slot = -1
-            for b in ep.get("bindings", []):
-                binfo = b.get("binding", {})
-                if binfo.get("kind") == "descriptorTableSlot":
-                    slot = int(binfo["index"])
-                    if slot < 0 or slot >= MAX_BUFFER_SLOTS:
-                        raise RuntimeError(
-                            f"SPIR-V kernel {spec.logical_name} slot {slot} exceeds MAX_BUFFER_SLOTS={MAX_BUFFER_SLOTS}"
-                        )
-                    binding_mask |= 1 << slot
-                    max_slot = max(max_slot, slot)
+            storage_slots = {}
+            required_slots = set()
+            for b in ep["bindings"]:
+                binfo = b["binding"]
+                if binfo["kind"] != "descriptorTableSlot":
+                    continue
+                slot = binfo["index"]
+                if not 0 <= slot < MAX_BUFFER_SLOTS:
+                    raise RuntimeError(f"SPIR-V {spec.entry}: invalid storage binding {slot}")
+                binding_mask |= 1 << slot
+                storage_slots[slot + 1] = b["name"]
+                if binfo.get("used", 1):
+                    required_slots.add(slot + 1)
 
-            num_ssbos = max_slot + 1 if max_slot >= 0 else 0
+            num_ssbos = binding_mask.bit_length()
+            spirv_contracts[spec.entry] = {
+                "push_name": push_name, "push_layout": push_layout, "tg_x": tg_x,
+                "storage_slots": storage_slots, "required_slots": required_slots,
+            }
             spirv_blobs[spec.logical_name] = spv_bytes
             spirv_meta.append(
                 {
                     "spec": spec,
                     "tg_x": tg_x,
                     "num_ssbos": num_ssbos,
-                    "push_bytes": pc_size,
+                    "push_bytes": push_layout.size,
                     "binding_mask": binding_mask,
                 }
             )
@@ -926,12 +1049,14 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
 
         # 2. Metal (MSL 3.0 unified library + Metal hot-kernel overrides)
         slang_msl_entries_by_src: dict[str, list[KernelSpec]] = {}
+        override_reflection_by_src: dict[str, list[KernelSpec]] = {}
         for spec in WORLD_KERNELS:
-            if spec.metal_override is None:
-                slang_msl_entries_by_src.setdefault(spec.source, []).append(spec)
+            groups = override_reflection_by_src if spec.metal_override else slang_msl_entries_by_src
+            groups.setdefault(spec.source, []).append(spec)
 
         msl_refl_by_entry: dict[str, dict[str, object]] = {}
-        for src_idx, (src_path, specs) in enumerate(slang_msl_entries_by_src.items()):
+        groups = [*slang_msl_entries_by_src.items(), *override_reflection_by_src.items()]
+        for src_idx, (src_path, specs) in enumerate(groups):
             out_metal = tmp / f"mod_{src_idx}.metal"
             out_refl = tmp / f"mod_{src_idx}_mtl.json"
             args = [
@@ -948,45 +1073,45 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 args.extend(["-entry", s.entry])
             run_slangc(slangc, args)
 
-            metal_text = out_metal.read_text(encoding="utf-8").strip()
-            if src_idx == 0:
-                msl_sections.append(uniquify_generated_symbols(metal_text, src_idx))
-            else:
-                msl_sections.append(strip_duplicate_metal_preamble(metal_text, src_idx))
+            if not specs[0].metal_override:
+                metal_text = out_metal.read_text(encoding="utf-8").strip()
+                if src_idx == 0:
+                    msl_sections.append(uniquify_generated_symbols(metal_text, src_idx))
+                else:
+                    msl_sections.append(strip_duplicate_metal_preamble(metal_text, src_idx))
 
             refl = json.loads(out_refl.read_text(encoding="utf-8"))
-            pc_size, pc_fields = extract_push_constant_layout(refl)
-            if pc_size > MAX_PUSH_CONSTANT_BYTES:
-                raise RuntimeError(f"Metal push constants ({pc_size} B) exceed {MAX_PUSH_CONSTANT_BYTES} B")
-            if pc_fields:
-                push_layouts_by_target.setdefault("metal", (pc_size, pc_fields))
-
-            for ep in refl.get("entryPoints", []):
-                tg_x = int(ep.get("threadGroupSize", [256, 1, 1])[0])
-                max_buf_slot = 0
-                for b in ep.get("bindings", []):
-                    binfo = b.get("binding", {})
-                    if binfo.get("kind") == "constantBuffer":
-                        idx = int(binfo["index"])
-                        if idx > MAX_BUFFER_SLOTS:
-                            raise RuntimeError(
-                                f"Metal kernel {ep['name']} buffer({idx}) exceeds {MAX_BUFFER_SLOTS}"
-                            )
-                        max_buf_slot = max(max_buf_slot, idx)
+            resource_types = {p["name"]: p["type"]["resultType"] for p in refl["parameters"]
+                              if "resultType" in p["type"]}
+            for ep in refl["entryPoints"]:
+                host = spirv_contracts[ep["name"]]
+                push_name, layout = reflected_push_layout(refl, ep)
+                if (push_name, layout) != (host["push_name"], host["push_layout"]):
+                    raise RuntimeError(f"Metal {ep['name']}: reflected push layout differs from Vulkan")
+                bindings = [(b["binding"]["index"], b["name"]) for b in ep["bindings"]
+                            if b["binding"]["kind"] == "constantBuffer"]
+                expected = {0: push_name, **host["storage_slots"]}
+                if len(bindings) != len(expected) or dict(bindings) != expected:
+                    raise RuntimeError(f"Metal {ep['name']}: reflected buffer slots differ from Vulkan + 1")
+                tg_x = threadgroup_width(ep)
+                if tg_x != host["tg_x"]:
+                    raise RuntimeError(f"Metal {ep['name']}: threadgroup width differs from Vulkan")
                 msl_refl_by_entry[ep["name"]] = {
                     "tg_x": tg_x,
-                    "num_ssbos": max_buf_slot,  # buffer(0) is push constants, buffer(1..N) are storage buffers
-                    "push_bytes": pc_size,
+                    "num_ssbos": max(expected),
+                    "push_bytes": layout.size,
+                    "resource_types": resource_types,
                 }
 
         appended_metal_overrides: set[str] = set()
         for spec in WORLD_KERNELS:
             if spec.metal_override is not None:
                 ov = spec.metal_override
-                if ov.num_storage_buffers > MAX_BUFFER_SLOTS:
-                    raise RuntimeError(
-                        f"Metal override {ov.entry} storage buffers ({ov.num_storage_buffers}) > {MAX_BUFFER_SLOTS}"
-                    )
+                host = spirv_contracts[spec.entry]
+                if (ov.threadgroup_size, ov.num_storage_buffers, ov.push_constant_bytes) != (
+                    host["tg_x"], max(host["storage_slots"], default=0), host["push_layout"].size
+                ):
+                    raise RuntimeError(f"Metal override {ov.entry}: WORLD_KERNELS metadata differs from host dispatch")
                 if ov.path not in appended_metal_overrides:
                     ov_code = (ROOT / ov.path).read_text(encoding="utf-8")
                     msl_sections.append(
@@ -1018,6 +1143,8 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
                 )
 
         unified_msl = "\n\n".join(msl_sections) + "\n"
+        verify_msl_contracts(unified_msl, msl_meta, spirv_contracts, msl_refl_by_entry)
+        validate_metal_tu(unified_msl, tmp)
         content_hasher.update(unified_msl.encode("utf-8"))
 
         # 3. CUDA C++ (portable Slang output + optional CUDA hot-kernel overrides + SLANG_globalParams reflection)
@@ -1048,12 +1175,6 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
             cuda_sections.append(cu_text)
 
             refl = json.loads(out_refl.read_text(encoding="utf-8"))
-            pc_size, pc_fields = extract_push_constant_layout(refl)
-            if pc_size > MAX_PUSH_CONSTANT_BYTES:
-                raise RuntimeError(f"CUDA push constants ({pc_size} B) exceed {MAX_PUSH_CONSTANT_BYTES} B")
-            if pc_fields:
-                push_layouts_by_target.setdefault("cuda", (pc_size, pc_fields))
-
             # Map parameter name -> byte offset in SLANG_globalParams
             params_offset = 0
             slot_offsets: list[int] = []
@@ -1071,12 +1192,16 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
             if len(slot_offsets) > MAX_BUFFER_SLOTS:
                 raise RuntimeError(f"CUDA module {src_path} uses {len(slot_offsets)} slots > {MAX_BUFFER_SLOTS}")
 
-            for ep in refl.get("entryPoints", []):
-                tg_x = int(ep.get("threadGroupSize", [256, 1, 1])[0])
+            for ep in refl["entryPoints"]:
+                host = spirv_contracts[ep["name"]]
+                push_name, layout = reflected_push_layout(refl, ep)
+                if (push_name, layout) != (host["push_name"], host["push_layout"]):
+                    raise RuntimeError(f"CUDA {ep['name']}: reflected push layout differs from Vulkan")
+                tg_x = threadgroup_width(ep)
                 cuda_refl_by_entry[ep["name"]] = {
                     "tg_x": tg_x,
                     "num_ssbos": len(slot_offsets),
-                    "push_bytes": pc_size,
+                    "push_bytes": layout.size,
                     "global_params_name": f"xpbd_m{src_idx}_SLANG_globalParams",
                     "global_params_size": global_params_size,
                     "params_offset": params_offset,
@@ -1132,17 +1257,6 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
 
         unified_cuda = "\n\n".join(cuda_sections) + "\n"
         content_hasher.update(unified_cuda.encode("utf-8"))
-
-    # Cross-backend push-constant layout consistency check
-    if len(push_layouts_by_target) >= 2:
-        ref_name, ref_layout = next(iter(push_layouts_by_target.items()))
-        for other_name, other_layout in push_layouts_by_target.items():
-            if other_layout != ref_layout:
-                raise RuntimeError(
-                    f"Push-constant struct layout mismatch between {ref_name} and {other_name}:\n"
-                    f"  {ref_name}: {ref_layout}\n"
-                    f"  {other_name}: {other_layout}"
-                )
 
     digest_hex = content_hasher.hexdigest()
     hash_u64 = int(digest_hex[:16], 16)
@@ -1299,7 +1413,6 @@ def compile_all(allow_download: bool = True) -> dict[str, object]:
         "msl_bytes": len(unified_msl.encode("utf-8")),
         "spirv_bytes": sum(len(b) for b in spirv_blobs.values()),
         "cuda_bytes": len(unified_cuda.encode("utf-8")),
-        "push_layout": push_layouts_by_target,
     }
 
 
