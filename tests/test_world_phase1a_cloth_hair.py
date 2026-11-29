@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from test_world_phase0 import library_path, platform_backends
+from test_world_phase0 import XPBD_BACKEND_METAL, library_path, platform_backends
 
 ROOT = Path(__file__).resolve().parents[1]
 STATUS_OK = 0
@@ -33,6 +33,7 @@ CLOTH_GROUND = 1 << 2
 CLOTH_PRESSURE = 1 << 3
 CLOTH_TETHER = 1 << 4
 CLOTH_HARD_PINS = 1 << 5
+HAIR_SELF = 1 << 0
 
 COLLIDER_STATIC = 1 << 0
 
@@ -204,6 +205,8 @@ def load_library() -> ctypes.CDLL:
     lib.xpbd_add_collider.restype = ctypes.c_uint32
     lib.xpbd_update_collider_mesh.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
     lib.xpbd_update_collider_mesh.restype = ctypes.c_int32
+    lib.xpbd_update_pins.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
+    lib.xpbd_update_pins.restype = ctypes.c_int32
     lib.xpbd_set_force_fields.argtypes = [ctypes.c_uint64, ctypes.POINTER(ForceField), ctypes.c_uint32]
     lib.xpbd_set_force_fields.restype = ctypes.c_int32
     lib.xpbd_world_step.argtypes = [ctypes.c_uint64, ctypes.POINTER(StepParams), ctypes.POINTER(StepStats)]
@@ -456,15 +459,83 @@ def test_dense_self_collision(lib: ctypes.CDLL, backends: tuple[int, ...]) -> No
             out = read_float4(lib, world, entity, BUFFER_RENDER_POS)
             residual = read_floats(lib, world, entity, BUFFER_RESIDUAL_ERROR)
             assert_finite(out)
+            assert len(out) == len(xyz)
             assert len(residual) == len(xyz) and all(0 <= r < 1e-3 for r in residual), max(residual)
-            drift = max(math.dist(p[:3], q) for p, q in zip(out, xyz, strict=True))
+            drift = max(math.dist(p[:3], q) for p, q in zip(out, xyz))
             assert drift < 1e-3 * edge, (backend, drift)
             if reference is not None:
-                assert max(math.dist(p[:3], q[:3]) for p, q in zip(out, reference, strict=True)) < 1e-3 * edge
+                assert max(math.dist(p[:3], q[:3]) for p, q in zip(out, reference)) < 1e-3 * edge
             reference = out
             print(f"[PASS] backend={backend} dense 1-ring: drift={drift:.3g}, residual={max(residual):.3g}")
         finally:
             lib.xpbd_world_destroy(world)
+
+
+def test_self_collision_after_pins(lib: ctypes.CDLL, backend: int) -> None:
+    cell_size = 1.0 / 16
+    point = tuple(v * cell_size for v in (-3.75, 0.25, 0.875))
+    contacts = [tuple(v * cell_size for v in p) for p in ((-4.125, -0.125, 1.125), (-3.25, 0.25, 0.875))]
+    world = create_world(lib, backend, gravity=(0., 0., 0.))
+    try:
+        # The pin solver moves both colliders into range after prediction, from remote hash cells.
+        pins, _keep_pins = make_cloth_desc([(34 * cell_size, 2., 2.), (36 * cell_size, 2., 2.)], [], [0., 0.])
+        pinned = lib.xpbd_add_cloth(world, ctypes.byref(pins))
+        desc, _keep = make_cloth_desc([point], [], [1.], CLOTH_SELF)
+        desc.thickness = cell_size * 0.5
+        entity = lib.xpbd_add_cloth(world, ctypes.byref(desc))
+        assert pinned and entity, last_error(lib)
+
+        targets = (ctypes.c_float * 8)(*(v for p in contacts for v in (*p, 1.)))
+        assert lib.xpbd_update_pins(world, pinned, targets, len(contacts)) == STATUS_OK, last_error(lib)
+        step(lib, world, substeps=1, iterations=1)
+
+        # At the 1024-bucket minimum, (-5,-1,1) and (-5,1,-1) alias in this stencil.
+        # The contact in the former cell must contribute once to the two-contact average.
+        distances = [math.dist(point, p) for p in contacts]
+        expected = tuple(point[d] + 0.5 * sum(
+            (point[d] - p[d]) * (cell_size - distance) / distance
+            for p, distance in zip(contacts, distances)
+        ) for d in range(3))
+        out = read_float4(lib, world, entity, BUFFER_POS)[0]
+        assert math.dist(out[:3], expected) < 1e-6, (backend, out, expected)
+        print(f"[PASS] backend={backend} post-pin self contacts and hash alias rejection")
+    finally:
+        lib.xpbd_world_destroy(world)
+
+
+def test_hair_self_collision_segments(lib: ctypes.CDLL, backend: int) -> None:
+    diameter = 1.0 / 16
+    length, gap = 0.625 * diameter, 0.875 * diameter
+    positions = [(0., 0., 0.), (length, 0., 0.), (0., gap, 0.), (length, gap, 0.)]
+    for explicit_segments in (True, False):
+        world = create_world(lib, backend, gravity=(0., 0., 0.))
+        try:
+            desc = HairDesc()
+            desc.struct_size = ctypes.sizeof(HairDesc)
+            desc.flags = HAIR_SELF
+            desc.point_count = len(positions)
+            desc.positions_xyz = (ctypes.c_float * 12)(*(v for p in positions for v in p))
+            desc.strand_count = 2
+            desc.strand_offsets = (ctypes.c_uint32 * 3)(0, 2, 4)
+            if explicit_segments:
+                desc.segment_count = 2
+                desc.segment_indices = (ctypes.c_uint32 * 4)(0, 1, 2, 3)
+            desc.self_collision_radius = diameter * 0.5
+            entity = lib.xpbd_add_hair(world, ctypes.byref(desc))
+            assert entity, last_error(lib)
+            step(lib, world, substeps=1, iterations=1)
+
+            # Direct segment neighbors stay fixed along x. Each equal-mass point moves
+            # half the penetration away from its cross-strand partner along y.
+            shift = (diameter - gap) * 0.5
+            expected = [(x, y + (shift if y > 0. else -shift), z) for x, y, z in positions]
+            out = read_float4(lib, world, entity, BUFFER_RENDER_POS)
+            assert len(out) == len(expected)
+            error = max(math.dist(p[:3], q) for p, q in zip(out, expected))
+            assert error < 1e-6, (backend, explicit_segments, out, expected)
+        finally:
+            lib.xpbd_world_destroy(world)
+    print(f"[PASS] backend={backend} explicit and implied hair segment exclusion")
 
 
 def test_high_inv_mass_volume(lib: ctypes.CDLL, backend: int) -> None:
@@ -489,16 +560,17 @@ def test_high_inv_mass_volume(lib: ctypes.CDLL, backend: int) -> None:
                 for d in range(3):
                     u, v = (d + 1) % 3, (d + 2) % 3
                     gradients[i][d] += (rest[j][u] * rest[k][v] - rest[j][v] * rest[k][u]) / 6.
-        denom = sum(p[3] * sum(gd * gd for gd in g) for p, g in zip(rest, gradients, strict=True))
+        denom = sum(p[3] * sum(gd * gd for gd in g) for p, g in zip(rest, gradients))
         assert max(p[3] for p in rest) > 3000 and denom > 2048, (rest, denom)
         volume = sum(signed_tetra_volume([rest[a], rest[b], rest[c], xyz[0]]) for a, b, c in faces)
         dlambda = volume * (desc.volume_scale - 1.) / denom
         expected = [tuple(p[d] + p[3] * dlambda * g[d] for d in range(3))
-                    for p, g in zip(rest, gradients, strict=True)]
+                    for p, g in zip(rest, gradients)]
         step(lib, world, substeps=1, iterations=1)
         out = read_float4(lib, world, entity, BUFFER_POS)
         assert_finite(out)
-        error = max(math.dist(p[:3], q) for p, q in zip(out, expected, strict=True))
+        assert len(out) == len(expected)
+        error = max(math.dist(p[:3], q) for p, q in zip(out, expected))
         inflated = sum(signed_tetra_volume([out[a], out[b], out[c], xyz[0]]) for a, b, c in faces)
         assert error < 1e-4 and abs(inflated / volume - desc.volume_scale) < 0.002, (backend, denom, error, inflated)
         print(f"[PASS] backend={backend} high-inverse-mass shell: denom={denom:.1f}, projection error={error:.3g}")
@@ -611,7 +683,8 @@ def test_counting_sort() -> None:
 
 def run_validation_child() -> None:
     lib = load_library()
-    world = create_world(lib, platform_backends()[0], capacity=32)
+    backend = XPBD_BACKEND_METAL
+    world = create_world(lib, backend, capacity=32)
     try:
         plane, keep_plane = add_plane(lib, world)
         desc, keep = make_cloth_desc([(0.0, 0.0, 0.8), (0.2, 0.0, 0.8), (0.0, 0.2, 0.8)], [(0, 1, 2)], [1.0] * 3, CLOTH_BODY | CLOTH_GROUND)
@@ -621,6 +694,10 @@ def run_validation_child() -> None:
         print("CHILD_JSON:" + json.dumps({"backend": int(stats.backend), "finite": all(math.isfinite(x) for x in read_float4(lib, world, entity, BUFFER_POS)[0])}))
     finally:
         lib.xpbd_world_destroy(world)
+    test_dense_self_collision(lib, (backend,))
+    test_self_collision_after_pins(lib, backend)
+    test_hair_self_collision_segments(lib, backend)
+    test_high_inv_mass_volume(lib, backend)
 
 
 def run_performance_benchmark() -> None:
@@ -754,6 +831,8 @@ def main() -> int:
     backends = platform_backends()
     test_dense_self_collision(lib, backends)
     for backend in backends:
+        test_self_collision_after_pins(lib, backend)
+        test_hair_self_collision_segments(lib, backend)
         test_high_inv_mass_volume(lib, backend)
         test_cloth_bvh_pins_lra(lib, backend)
         test_closed_volume(lib, backend)

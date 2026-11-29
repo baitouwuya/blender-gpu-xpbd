@@ -171,6 +171,10 @@ void apply_weight_maps(
 
 } // namespace
 
+ClothHairModule::~ClothHairModule() {
+    if (predicted_snapshot_.valid()) device_->destroy_buffer(predicted_snapshot_);
+}
+
 bool ClothHairModule::on_register(XpbdModuleContext& ctx, std::string& err) {
     if (!ctx.device || !ctx.batch || !ctx.particles || !ctx.constraints) {
         err = "cloth_hair module requires device, command batch, particle pool and constraint bank";
@@ -185,9 +189,8 @@ bool ClothHairModule::on_register(XpbdModuleContext& ctx, std::string& err) {
     return true;
 }
 
-bool ClothHairModule::ensure_self_hash_buffers(uint32_t particle_count, std::string& err) {
-    if (!device_ || particle_count == 0) return true;
-    const uint32_t required_particles = std::max(particle_count, particles_ ? particles_->capacity : particle_count);
+bool ClothHairModule::ensure_self_hash_buffers(std::string& err) {
+    const uint32_t required_particles = particles_->capacity;
     // The single top scan covers 2048 block sums of 512 buckets. A bucket
     // can hold any number of particles; only the table, not the scatter, is bounded.
     constexpr uint32_t max_buckets = 2048u * 512u;
@@ -200,6 +203,10 @@ bool ClothHairModule::ensure_self_hash_buffers(uint32_t particle_count, std::str
     const bool blocks_ok = required_blocks <= self_hash_block_capacity_;
     if (particles_ok && table_ok && blocks_ok && self_hash_keys_.valid() && self_hash_block_sums_.valid()) return true;
 
+    if (!particles_ok && !core::grow_gpu_buffer(
+            *device_, predicted_snapshot_, 0, particles_->pred_pos.byte_size, "ClothHair.predicted_snapshot", err)) {
+        return false;
+    }
     if (!core::grow_gpu_buffer(
             *device_, self_hash_keys_, self_hash_particle_capacity_ * sizeof(uint32_t),
             static_cast<size_t>(required_particles) * sizeof(uint32_t), "ClothHair.self_hash_keys", err) ||
@@ -226,6 +233,16 @@ bool ClothHairModule::ensure_self_hash_buffers(uint32_t particle_count, std::str
     return true;
 }
 
+bool ClothHairModule::validate_1ring_capacity(size_t added_ids, std::string& err) const {
+    // Topology preparation can reject admission before the world appends particles.
+    constexpr size_t max_ids = std::numeric_limits<uint32_t>::max();
+    if (added_ids > max_ids - host_1ring_ids_.size()) {
+        err = "Aggregate self-collision adjacency exceeds 32-bit CSR offsets";
+        return false;
+    }
+    return true;
+}
+
 bool ClothHairModule::upload_self_1ring(std::string& err) {
     // ParticlePool is append-only and may have grown through a different module.
     host_1ring_offsets_.resize(static_cast<size_t>(particles_->count) + 1, host_1ring_offsets_.back());
@@ -246,17 +263,14 @@ bool ClothHairModule::upload_self_1ring(std::string& err) {
 }
 
 bool ClothHairModule::build_self_hash(const XpbdModuleContext& ctx, std::string& err) {
-    bool needed = false;
-    float max_thickness = 0.001f;
-    for (XpbdEntityId id : entity_order_) {
-        const auto it = entities_.find(id);
-        if (it == entities_.end() || (it->second.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION) == 0u) continue;
-        needed = true;
-        max_thickness = std::max(max_thickness, std::max(0.001f, it->second.thickness));
+    // Make constraint writes visible to the copy, then publish the copied positions to compute.
+    batch_->barrier();
+    const size_t snapshot_bytes = static_cast<size_t>(particles_->count) * sizeof(core::Float4);
+    if (!batch_->copy_buffer(particles_->pred_pos, 0, predicted_snapshot_, 0, snapshot_bytes, err)) {
+        return false;
     }
-    if (!needed || particles_->count == 0) return true;
-    if (!upload_self_1ring(err) || !ensure_self_hash_buffers(particles_->count, err)) return false;
-    self_hash_inv_cell_size_ = 1.0f / std::max(0.002f, max_thickness * 2.0f);
+    batch_->barrier();
+
     SelfHashParamsHost p{};
     p.particle_count = particles_->count;
     p.table_mask = self_hash_table_size_ - 1u;
@@ -268,7 +282,7 @@ bool ClothHairModule::build_self_hash(const XpbdModuleContext& ctx, std::string&
     batch_->barrier();
 
     const rhi::RhiPipeline* count = ctx.device->get_pipeline(KERNEL_CLOTH_HAIR_SELF_HASH_COUNT);
-    const rhi::RhiBuffer count_buffers[4] = {particles_->pred_pos, particles_->meta, self_hash_keys_, self_hash_counts_};
+    const rhi::RhiBuffer count_buffers[4] = {predicted_snapshot_, particles_->meta, self_hash_keys_, self_hash_counts_};
     if (!count || !batch_->dispatch(*count, particles_->count, count_buffers, 4u, &p, sizeof(p), err)) return false;
     batch_->barrier();
 
@@ -318,6 +332,7 @@ bool ClothHairModule::prepare_cloth(const XpbdClothDesc& desc, PreparedClothHair
             desc.pin_weights, 1, nullptr, nullptr, &weld_tolerance, out.topology, err)) {
         return false;
     }
+    if (!validate_1ring_capacity(out.topology.sc_1ring_ids.size(), err)) return false;
     out.render_vertex_count = render_count;
     out.render_positions.assign(desc.positions_xyz, desc.positions_xyz + static_cast<size_t>(render_count) * 3u);
     out.sim_velocities.assign(static_cast<size_t>(out.topology.num_sim_verts) * 3u, 0.0f);
@@ -386,6 +401,7 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
             std::max(1u, desc.strand_count), render_garment_ids.data(), nullptr, nullptr, out.topology, err)) {
         return false;
     }
+    if (!validate_1ring_capacity(out.topology.sc_1ring_ids.size(), err)) return false;
     out.render_vertex_count = desc.point_count;
     out.render_positions.assign(desc.positions_xyz, desc.positions_xyz + static_cast<size_t>(desc.point_count) * 3u);
     out.sim_velocities.assign(static_cast<size_t>(out.topology.num_sim_verts) * 3u, 0.0f);
@@ -735,6 +751,16 @@ bool ClothHairModule::on_frame_prep(XpbdModuleContext& ctx, std::string& err) {
     retired_particles_.clear();
     if (entity_order_.empty()) return true;
     if (!ensure_module_buffers(err)) return false;
+    float max_self_collision_thickness = 0.0f;
+    for (const auto& [id, entity] : entities_) {
+        if ((entity.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION) != 0u) {
+            max_self_collision_thickness = std::max(max_self_collision_thickness, std::max(0.001f, entity.thickness));
+        }
+    }
+    if (max_self_collision_thickness > 0.0f) {
+        self_hash_inv_cell_size_ = 1.0f / (max_self_collision_thickness * 2.0f);
+        if (!upload_self_1ring(err) || !ensure_self_hash_buffers(err)) return false;
+    }
     if (!upload_force_fields(ctx.force_fields, err) || !upload_broadphase(ctx, err)) return false;
     if (particles_->count > 0 &&
         (!batch_->fill_zero(particles_->ext_force, 0, static_cast<size_t>(particles_->count) * sizeof(core::Float4), err) ||
@@ -769,11 +795,6 @@ bool ClothHairModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
     return true;
 }
 
-bool ClothHairModule::on_broadphase(XpbdModuleContext& ctx, std::string& err) {
-    if (ctx.substep_index % std::max<uint32_t>(1u, ctx.self_collision_interval) != 0u) return true;
-    return build_self_hash(ctx, err);
-}
-
 bool ClothHairModule::solve_range(const ClothHairEntityState& entity, const ConstraintRange& range, uint32_t iter, bool bend, float dt, std::string& err) {
     if (range.count == 0) return true;
     const rhi::RhiPipeline* pipeline = device_->get_pipeline(bend ? KERNEL_CLOTH_HAIR_SOLVE_BEND : KERNEL_CLOTH_HAIR_SOLVE_DISTANCE);
@@ -804,10 +825,10 @@ bool ClothHairModule::solve_range(const ClothHairEntityState& entity, const Cons
 }
 
 bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::string& err) {
+    bool has_self_collision = false;
     for (XpbdEntityId id : entity_order_) {
-        const auto it = entities_.find(id);
-        if (it == entities_.end()) continue;
-        const ClothHairEntityState& e = it->second;
+        const ClothHairEntityState& e = entities_.at(id);
+        has_self_collision |= (e.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION) != 0u;
         if (!solve_range(e, e.stretch, iter, false, ctx.substep_dt, err) ||
             !solve_range(e, e.sewing, iter, false, ctx.substep_dt, err) ||
             !solve_range(e, e.lra, iter, false, ctx.substep_dt, err) ||
@@ -840,8 +861,17 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
             if (!volume_apply || !dispatch_entity(e, volume_apply, p, volume_buffers, 8u, e.particle_count, err)) return false;
             batch_->barrier();
         }
-        if ((e.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION) != 0u && self_hash_table_size_ > 0u &&
-            ctx.substep_index % std::max<uint32_t>(1u, ctx.self_collision_interval) == 0u) {
+    }
+
+    // All cloth/hair constraints must finish before any entity samples the shared snapshot.
+    const bool solve_self_collision = has_self_collision &&
+        ctx.substep_index % std::max<uint32_t>(1u, ctx.self_collision_interval) == 0u;
+    if (solve_self_collision && !build_self_hash(ctx, err)) return false;
+
+    const bool has_bvh = shared_bvh_ && shared_bvh_->node_count() > 0u;
+    for (XpbdEntityId id : entity_order_) {
+        const ClothHairEntityState& e = entities_.at(id);
+        if (solve_self_collision && (e.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION) != 0u) {
             const rhi::RhiPipeline* self_collision = ctx.device->get_pipeline(KERNEL_CLOTH_HAIR_SOLVE_SELF_COLLISION);
             SelfCollisionParamsHost self_params{};
             self_params.particle_offset = e.particle_offset;
@@ -850,17 +880,18 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
             self_params.inv_cell_size = self_hash_inv_cell_size_;
             self_params.thickness = std::max(0.001f, e.thickness);
             self_params.dt = ctx.substep_dt;
-            const rhi::RhiBuffer self_buffers[6] = {
+            const rhi::RhiBuffer self_buffers[7] = {
                 particles_->pred_pos, particles_->meta, self_hash_indices_, self_hash_offsets_,
-                self_1ring_offsets_, self_1ring_ids_,
+                self_1ring_offsets_, self_1ring_ids_, predicted_snapshot_,
             };
-            if (!self_collision || !batch_->dispatch(*self_collision, e.particle_count, self_buffers, 6u, &self_params, sizeof(self_params), err)) return false;
+            if (!self_collision || !batch_->dispatch(*self_collision, e.particle_count, self_buffers, 7u, &self_params, sizeof(self_params), err)) return false;
             batch_->barrier();
         }
         const bool need_collision = (e.flags & XPBD_CLOTH_FLAG_ENABLE_GROUND) != 0u ||
-            (p.bvh_node_count > 0u && (e.flags & XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION) != 0u);
+            (has_bvh && (e.flags & XPBD_CLOTH_FLAG_ENABLE_BODY_COLLISION) != 0u);
         if (need_collision) {
-            const bool ground_only = p.bvh_node_count == 0u;
+            const ClothHairParamsHost p = make_params(e, ctx);
+            const bool ground_only = !has_bvh;
             const rhi::RhiPipeline* collision = ctx.device->get_pipeline(
                 ground_only ? KERNEL_CLOTH_HAIR_SOLVE_COLLISION_GROUND : KERNEL_CLOTH_HAIR_SOLVE_COLLISION);
             if (ground_only) {

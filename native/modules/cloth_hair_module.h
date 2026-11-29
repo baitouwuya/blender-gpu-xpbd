@@ -103,12 +103,12 @@ struct ClothHairEntityState {
 
 class ClothHairModule final : public IXpbdModule {
 public:
+    ~ClothHairModule() override;
     const char* name() const override { return "cloth_hair"; }
 
     bool on_register(XpbdModuleContext& ctx, std::string& err) override;
     bool on_frame_prep(XpbdModuleContext& ctx, std::string& err) override;
     bool on_predict(XpbdModuleContext& ctx, std::string& err) override;
-    bool on_broadphase(XpbdModuleContext& ctx, std::string& err) override;
     bool on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::string& err) override;
     bool on_post_vel(XpbdModuleContext& ctx, std::string& err) override;
     bool on_frame_finish(XpbdModuleContext& ctx, std::string& err) override;
@@ -159,6 +159,7 @@ private:
     rhi::RhiBuffer volume_accum_{};
     rhi::RhiBuffer volume_gradient_{};
     rhi::RhiBuffer volume_lambda_snapshot_{};
+    rhi::RhiBuffer predicted_snapshot_{};
     rhi::RhiBuffer self_hash_keys_{};
     rhi::RhiBuffer self_hash_counts_{};
     rhi::RhiBuffer self_hash_offsets_{};
@@ -192,7 +193,8 @@ private:
     bool upload_force_fields(const std::vector<XpbdForceField>* fields, std::string& err);
     bool upload_broadphase(const XpbdModuleContext& ctx, std::string& err);
     bool build_self_hash(const XpbdModuleContext& ctx, std::string& err);
-    bool ensure_self_hash_buffers(uint32_t particle_count, std::string& err);
+    bool ensure_self_hash_buffers(std::string& err);
+    bool validate_1ring_capacity(size_t added_ids, std::string& err) const;
     bool upload_self_1ring(std::string& err);
     bool append_constraints(
         const std::vector<core::Uint4>& indices,

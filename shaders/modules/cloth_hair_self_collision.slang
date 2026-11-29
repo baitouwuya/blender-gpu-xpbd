@@ -20,6 +20,7 @@ struct ClothHairSelfCollisionParams {
 [[vk::binding(3, 0)]] StructuredBuffer<uint> self_collision_offsets;
 [[vk::binding(4, 0)]] StructuredBuffer<uint> self_1ring_offsets;
 [[vk::binding(5, 0)]] StructuredBuffer<uint> self_1ring_ids;
+[[vk::binding(6, 0)]] StructuredBuffer<float4> self_collision_snapshot;
 
 bool is_direct_neighbor(uint begin, uint end, uint candidate) {
     while (begin < end) {
@@ -38,7 +39,7 @@ void cloth_hair_solve_self_collision(uint3 dispatch_id : SV_DispatchThreadID) {
     uint local_index = dispatch_id.x;
     if (local_index >= self_collision_params.particle_count) return;
     uint i = self_collision_params.particle_offset + local_index;
-    float4 pi = self_collision_positions[i];
+    float4 pi = self_collision_snapshot[i];
     if (pi.w <= 0.0) return;
     uint phase_i = self_collision_meta[i].z;
     if ((phase_i & self_collision_params.phase_mask) == 0u) return;
@@ -51,7 +52,8 @@ void cloth_hair_solve_self_collision(uint3 dispatch_id : SV_DispatchThreadID) {
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
-                uint key = xpbd_hash_cell(cell + int3(dx, dy, dz), 0u, self_collision_params.table_mask);
+                int3 neighbor_cell = cell + int3(dx, dy, dz);
+                uint key = xpbd_hash_cell(neighbor_cell, 0u, self_collision_params.table_mask);
                 uint begin = self_collision_offsets[key];
                 uint end = self_collision_offsets[key + 1u];
                 for (uint cursor = begin; cursor < end; ++cursor) {
@@ -59,10 +61,12 @@ void cloth_hair_solve_self_collision(uint3 dispatch_id : SV_DispatchThreadID) {
                     if (j == i) continue;
                     uint4 mj = self_collision_meta[j];
                     if ((mj.z & self_collision_params.phase_mask) == 0u) continue;
-                    float4 pj = self_collision_positions[j];
+                    float4 pj = self_collision_snapshot[j];
                     float3 delta = pi.xyz - pj.xyz;
                     float distance_sq = dot(delta, delta);
                     if (distance_sq >= min_distance * min_distance || distance_sq <= 1e-12) continue;
+                    // Distinct stencil cells can share a bucket. Count a contact in its own cell only.
+                    if (any(xpbd_hash_coord(pj.xyz, self_collision_params.inv_cell_size) != neighbor_cell)) continue;
                     if (is_direct_neighbor(row_begin, row_end, j)) continue;
                     float distance = sqrt(distance_sq);
                     float3 normal = delta / distance;
@@ -77,7 +81,7 @@ void cloth_hair_solve_self_collision(uint3 dispatch_id : SV_DispatchThreadID) {
     if (contacts > 0u) {
         float max_correction = max(min_distance, self_collision_params.thickness * 4.0);
         correction = clamp(correction / float(contacts), -max_correction, max_correction);
-        self_collision_positions[i].xyz = pi.xyz + correction;
+        self_collision_positions[i] = float4(pi.xyz + correction, pi.w);
     }
 }
 
