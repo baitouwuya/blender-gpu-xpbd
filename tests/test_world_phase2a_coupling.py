@@ -125,6 +125,8 @@ class HairDesc(C.Structure):
         ("tether_stiffness", C.c_float),
         ("air_drag", C.c_float),
         ("air_lift", C.c_float),
+        ("reserved0", C.c_uint32),
+        ("linear_damping", C.c_float),
     ]
 
 
@@ -663,6 +665,7 @@ def run_scenario2_hair_water(lib: C.CDLL, backend: int, compact: bool = False) -
             hdesc.root_stiffness = 1.0
             hdesc.thickness = 0.004
             hdesc.constraint_damping = 0.1
+            hdesc.linear_damping = 1.25
             hair_id = lib.xpbd_add_hair(world, C.byref(hdesc))
             assert hair_id, last_err(lib)
 

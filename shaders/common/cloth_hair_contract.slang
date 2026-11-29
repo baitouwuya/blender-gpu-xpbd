@@ -1,6 +1,8 @@
 // Explicit-scalar push constants shared by all Cloth/Hair Phase 1A kernels.
 // Keep every field 4-byte aligned; no bare float3 is allowed here.
 
+static const uint XPBD_HAIR_COMPLIANT_PIN = 16u;
+
 struct XpbdClothHairParams {
     uint particle_count;
     uint particle_offset;
@@ -13,16 +15,16 @@ struct XpbdClothHairParams {
     uint render_offset;
     uint flags;
     uint phase_mask;
-    uint reserved0;
+    float velocity_damping;
     float dt;
     float inv_dt;
     float time;
     float compliance;
-    float damping;
-    float friction;
+    float constraint_damping;
+    float pin_target_inv_frame_dt;
     float thickness;
     float ground_z;
-    float ground_friction;
+    float pin_target_fraction;
     float tether_max_scale;
     float tether_stiffness;
     float volume_compliance;

@@ -1,4 +1,4 @@
-# GPU XPBD World — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0.1 + RFC Phase 3)
+# GPU XPBD World — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0.3 + RFC Phase 3)
 
 专为 **Blender 5.3+** 打造的原生 GPU 统一多物理场物理引擎扩展（Extension），基于单一核心库 **`libgpu_xpbd_world` / `gpu_xpbd_world.dll`（C ABI `v10000`，Phase 3 能力掩码 `0x1F`）**、**薄 Compute RHI（Apple Silicon Metal / NVIDIA CUDA / Vulkan 1.1+）** 与 **Slang 单源着色器管线（80 个统一计算内核 + 31 个 CUDA 直传参数热核 + Apple Silicon 热核覆盖）**，实现**布料（含塑性/撕裂）、毛发（含 Cosserat 扭转）、四面体 Neo-Hookean 软体、PBF 液体与 6-DOF 刚体/关节**的同子步统一求解与双向耦合。
 
@@ -78,7 +78,7 @@ gpu-xpbd-cloth/
 │   ├── core/                                 # world.{h,cpp}, pools.h, shared_bvh.h, counting_sort_grid.h, sdf_inertia.h, topology_prep.h, tet_prep.h, joint_prep.h, phase3_cloth_hair_prep.h
 │   ├── modules/                              # module_interface.h, cloth_hair_module, soft_body_module, fluid_rigid_module, coupling_module, rigid_joint_module
 │   └── generated/                            # 构建期生成的 world_shaders_{msl,spirv,cuda}.h（gitignored）
-├── addon/gpu_xpbd_cloth/                     # Blender 5.3 Extension 包 (v1.0.1 + Phase 3)
+├── addon/gpu_xpbd_cloth/                     # Blender 5.3 Extension 包 (v1.0.3 + Phase 3)
 │   ├── blender_manifest.toml
 │   ├── __init__.py
 │   ├── properties.py                         # Scene 级 XPBD World 与 Object 级统一物理角色/软体/关节/塑性撕裂/Cosserat 属性
@@ -110,7 +110,7 @@ gpu-xpbd-cloth/
 python build.py --package
 
 # 2. 安装到 Blender 5.3（Windows 示例）
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-1.0.1-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-1.0.3-windows_x64.zip"
 
 # 3. 运行全部 9 套自动化测试（Windows 自动测 CUDA + Vulkan；macOS 自动测 Metal + MoltenVK）
 python tests/test_world_phase0.py

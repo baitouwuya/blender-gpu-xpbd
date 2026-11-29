@@ -13,16 +13,16 @@ struct ClothHairPinsOverrideParams {
     uint render_offset;
     uint flags;
     uint phase_mask;
-    uint reserved0;
+    float velocity_damping;
     float dt;
     float inv_dt;
     float time;
     float compliance;
-    float damping;
-    float friction;
+    float constraint_damping;
+    float pin_target_inv_frame_dt;
     float thickness;
     float ground_z;
-    float ground_friction;
+    float pin_target_fraction;
     float tether_max_scale;
     float tether_stiffness;
     float volume_compliance;
@@ -50,6 +50,7 @@ kernel void cloth_hair_solve_pins_lra_override(
     uint i = params->particle_offset + tid;
     float4 target = pin_targets[i];
     float weight = saturate(target.w);
+    if (params->phase_mask == 2u && (params->flags & 16u) != 0u && weight < 0.999f) return;
     if (weight <= 0.0f) return;
     float4 p = predicted[i];
     if ((params->flags & 32u) != 0u || weight >= 0.999f) {

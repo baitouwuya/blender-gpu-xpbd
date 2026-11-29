@@ -54,8 +54,6 @@ struct ColoredEdgeSet {
     std::vector<float> rest_lengths; // C (released from CPU after GPU upload)
     std::vector<int> color_offsets;  // num_colors + 1
     int total_constraints = 0;
-    int overflow_offset = 0;
-    int overflow_count = 0;
 
     int total_count() const { return total_constraints; }
     int num_gs_colors() const {
@@ -70,8 +68,6 @@ struct ColoredHingeSet {
     std::vector<float> base_comp_mult;   // C: 1.0f normally, 2.0f for paired cloth hinges
     std::vector<int> color_offsets;      // num_colors + 1
     int total_constraints = 0;
-    int overflow_offset = 0;
-    int overflow_count = 0;
 
     int total_count() const { return total_constraints; }
     int num_gs_colors() const {
@@ -79,13 +75,47 @@ struct ColoredHingeSet {
     }
 };
 
+// Most strands need three colors. Allocate more words only for unusually
+// high-valence topology so every constraint is still dispatched exactly once.
+template <typename Vertices>
+std::vector<std::vector<int>> constraint_color_buckets(int num_verts, const std::vector<int>& order, Vertices vertices) {
+    std::vector<uint32_t> first_word(num_verts, 0u);
+    std::vector<std::unordered_map<int, uint32_t>> extra_words;
+    std::vector<std::vector<int>> buckets;
+    for (int row : order) {
+        const auto ids = vertices(row);
+        uint32_t mask = 0u;
+        for (int v : ids) mask |= first_word[v];
+        size_t word = 0;
+        while (mask == UINT32_MAX) {
+            if (word == extra_words.size()) extra_words.emplace_back();
+            mask = 0u;
+            for (int v : ids) {
+                const auto pos = extra_words[word].find(v);
+                if (pos != extra_words[word].end()) mask |= pos->second;
+            }
+            ++word;
+        }
+        const int offset = std::countr_one(mask);
+        const uint32_t bit = 1u << offset;
+        if (word == 0) {
+            for (int v : ids) first_word[v] |= bit;
+        } else {
+            for (int v : ids) extra_words[word - 1][v] |= bit;
+        }
+        const size_t color = word * 32 + offset;
+        if (color >= buckets.size()) buckets.resize(color + 1);
+        buckets[color].push_back(row);
+    }
+    return buckets;
+}
+
 inline void build_colored_edges(
     int num_verts,
     const std::vector<std::pair<int, int>>& raw_edges,
     const std::vector<float>& raw_lengths,
     ColoredEdgeSet& out
 ) {
-    constexpr int MAX_GS_COLORS = 28;
     int C = static_cast<int>(raw_edges.size());
     out = ColoredEdgeSet{};
     out.total_constraints = C;
@@ -116,33 +146,18 @@ inline void build_colored_edges(
         order[deg_hist[max_deg_sum - d]++] = cid;
     }
 
-    std::vector<uint32_t> vert_color_mask(num_verts, 0u);
-    std::vector<std::vector<int>> buckets(MAX_GS_COLORS + 1);
-    int max_color_used = -1;
-
-    for (int cid : order) {
-        int u = raw_edges[cid].first;
-        int v = raw_edges[cid].second;
-        uint32_t combined = vert_color_mask[u] | vert_color_mask[v];
-        int color = std::countr_one(combined);
-        if (color < MAX_GS_COLORS) {
-            uint32_t bit = (1u << color);
-            vert_color_mask[u] |= bit;
-            vert_color_mask[v] |= bit;
-            buckets[color].push_back(cid);
-            if (color > max_color_used) max_color_used = color;
-        } else {
-            buckets[MAX_GS_COLORS].push_back(cid);
-        }
-    }
+    const auto buckets = constraint_color_buckets(num_verts, order, [&](int cid) {
+        const auto [u, v] = raw_edges[cid];
+        return std::array{u, v};
+    });
 
     out.pairs.reserve(static_cast<size_t>(C) * 2);
     out.rest_lengths.reserve(static_cast<size_t>(C));
     out.color_offsets.push_back(0);
 
-    for (int c = 0; c <= max_color_used; ++c) {
-        if (buckets[c].empty()) continue;
-        for (int cid : buckets[c]) {
+    for (const auto& bucket : buckets) {
+        if (bucket.empty()) continue;
+        for (int cid : bucket) {
             out.pairs.push_back(raw_edges[cid].first);
             out.pairs.push_back(raw_edges[cid].second);
             out.rest_lengths.push_back(raw_lengths[cid]);
@@ -150,13 +165,6 @@ inline void build_colored_edges(
         out.color_offsets.push_back(static_cast<int>(out.rest_lengths.size()));
     }
 
-    out.overflow_offset = static_cast<int>(out.rest_lengths.size());
-    out.overflow_count = static_cast<int>(buckets[MAX_GS_COLORS].size());
-    for (int cid : buckets[MAX_GS_COLORS]) {
-        out.pairs.push_back(raw_edges[cid].first);
-        out.pairs.push_back(raw_edges[cid].second);
-        out.rest_lengths.push_back(raw_lengths[cid]);
-    }
 }
 
 struct RawDihedralHinge {
@@ -170,7 +178,6 @@ inline void build_colored_hinges(
     const std::vector<RawDihedralHinge>& raw_hinges,
     ColoredHingeSet& out
 ) {
-    constexpr int MAX_GS_COLORS = 28;
     int C = static_cast<int>(raw_hinges.size());
     out = ColoredHingeSet{};
     out.total_constraints = C;
@@ -205,27 +212,10 @@ inline void build_colored_hinges(
         order[deg_hist[max_deg_sum - d]++] = cid;
     }
 
-    std::vector<uint32_t> vert_color_mask(num_verts, 0u);
-    std::vector<std::vector<int>> buckets(MAX_GS_COLORS + 1);
-    int max_color_used = -1;
-
-    for (int cid : order) {
+    const auto buckets = constraint_color_buckets(num_verts, order, [&](int cid) {
         const auto& h = raw_hinges[cid];
-        uint32_t combined = vert_color_mask[h.i0] | vert_color_mask[h.i1] |
-                            vert_color_mask[h.i2] | vert_color_mask[h.i3];
-        int color = std::countr_one(combined);
-        if (color < MAX_GS_COLORS) {
-            uint32_t bit = (1u << color);
-            vert_color_mask[h.i0] |= bit;
-            vert_color_mask[h.i1] |= bit;
-            vert_color_mask[h.i2] |= bit;
-            vert_color_mask[h.i3] |= bit;
-            buckets[color].push_back(cid);
-            if (color > max_color_used) max_color_used = color;
-        } else {
-            buckets[MAX_GS_COLORS].push_back(cid);
-        }
-    }
+        return std::array{h.i0, h.i1, h.i2, h.i3};
+    });
 
     out.quads.reserve(static_cast<size_t>(C) * 4);
     out.rest_info.reserve(static_cast<size_t>(C) * 2);
@@ -243,19 +233,14 @@ inline void build_colored_hinges(
         out.base_comp_mult.push_back(h.base_comp_mult);
     };
 
-    for (int c = 0; c <= max_color_used; ++c) {
-        if (buckets[c].empty()) continue;
-        for (int cid : buckets[c]) {
+    for (const auto& bucket : buckets) {
+        if (bucket.empty()) continue;
+        for (int cid : bucket) {
             append_hinge(cid);
         }
         out.color_offsets.push_back(static_cast<int>(out.quads.size() / 4));
     }
 
-    out.overflow_offset = static_cast<int>(out.quads.size() / 4);
-    out.overflow_count = static_cast<int>(buckets[MAX_GS_COLORS].size());
-    for (int cid : buckets[MAX_GS_COLORS]) {
-        append_hinge(cid);
-    }
 }
 
 struct PreparedClothTopology {

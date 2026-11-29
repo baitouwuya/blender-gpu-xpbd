@@ -17,6 +17,7 @@ import numpy as np
 
 from .hair_guides import (
     ATTR_HAIR_BIND_U,
+    ATTR_COHERENT_GROUP,
     GUIDE_MASK_ATTRIBUTES,
     LOCK_ATTRIBUTES,
     HairGuideBinding,
@@ -398,7 +399,7 @@ def hair_binding_fields_digest(curves, label):
     fields = [(ATTR_HAIR_BIND_U, bind_u)]
     if bind_u is None:
         fields.append(("cyclic", _read_hair_cyclic(curves)))
-    fields.extend((name, _read_curve_int_attr(curves, name)) for name in LOCK_ATTRIBUTES)
+    fields.extend((name, _read_curve_int_attr(curves, name)) for name in (*LOCK_ATTRIBUTES, ATTR_COHERENT_GROUP))
     mask, indices = _read_authored_hair_guides(curves)
     fields.extend((("mask", mask), ("indices", indices)))
     for name, values in fields:
@@ -441,6 +442,8 @@ class HairStageContract:
     rigid_local_ok: bool = False
     upstream_inputs_sig: Optional[Tuple] = None
     rest_surf_to_groom_mw: Optional[np.ndarray] = None
+    donor_upstream_sig: Optional[Tuple] = None
+    rest_donor_to_groom_mw: Optional[np.ndarray] = None
 
     def revision(self, guides: Optional[HairGuideBinding]) -> str:
         h = hashlib.blake2b(digest_size=16)
@@ -595,15 +598,13 @@ def _anim_touches_modifiers(anim) -> bool:
     return False
 
 
-def _can_reuse_rigid_hair_local(obj, binding, donor) -> bool:
-    if donor is not None or not binding.is_top_level_modifier:
-        return False
-    if getattr(obj.data, "animation_data", None) is not None or _anim_touches_modifiers(obj.animation_data):
+def _is_static_curve_stack(target_obj, stop_mod=None) -> bool:
+    if getattr(target_obj.data, "animation_data", None) is not None or _anim_touches_modifiers(target_obj.animation_data):
         return False
     seen_trees = set()
     pending_trees = []
-    for mod in obj.modifiers:
-        if mod == binding.modifier:
+    for mod in target_obj.modifiers:
+        if mod == stop_mod:
             break
         if not (mod.show_viewport or mod.show_render):
             continue
@@ -629,7 +630,7 @@ def _can_reuse_rigid_hair_local(obj, binding, donor) -> bool:
                 return False
             if nd.type == "GROUP" and nd.node_tree is not None:
                 pending_trees.append(nd.node_tree)
-    surf = getattr(obj.data, "surface", None)
+    surf = getattr(target_obj.data, "surface", None)
     if surf is not None:
         if surf.type != "MESH" or getattr(surf.data, "animation_data", None) is not None:
             return False
@@ -638,6 +639,74 @@ def _can_reuse_rigid_hair_local(obj, binding, donor) -> bool:
         if surf.data.shape_keys and len(surf.data.shape_keys.key_blocks) > 1:
             return False
     return True
+
+
+def _can_reuse_rigid_hair_local(obj, binding, donor) -> bool:
+    if not binding.is_top_level_modifier:
+        return False
+    if not _is_static_curve_stack(obj, binding.modifier):
+        return False
+    if donor is not None and not _is_static_curve_stack(donor, None):
+        return False
+    return True
+
+
+def _fit_rigid_proxy_clearance(obj, binding, profile, stage, gb, pins, matrix):
+    """Match retained guide rest lengths and targets to a co-moving closed body.
+
+    A captured guide chord can cut a closed body even when the source spline
+    clears it. Resolve that conflict at bind time. The render strands still
+    use their own rest coordinates and UV anchors.
+    """
+    if not stage.rigid_local_ok or not profile.enable_body_collision:
+        return gb
+    body = binding.get_value("Body Collider") or obj.gpuxpbd.collider_object
+    if (body is None or body.parent is None or body.parent != obj.parent
+            or body.parent_type != 'OBJECT' or obj.parent_type != 'OBJECT'
+            or body.animation_data is not None or obj.animation_data is not None
+            or body.constraints or obj.constraints or not _is_rigid_collider_object(body)):
+        return gb
+
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+
+    dg = bpy.context.evaluated_depsgraph_get()
+    evaluated = body.evaluated_get(dg)
+    mesh = evaluated.data
+    mesh.calc_loop_triangles()
+    tri = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices', tri)
+    tri = tri.reshape(-1, 3)
+    # Open or inconsistently oriented surfaces do not define a bind interior.
+    if not len(tri):
+        return gb
+    edges = np.stack((tri, np.roll(tri, -1, axis=1)), axis=2).reshape(-1, 2)
+    _, groups, counts = np.unique(np.sort(edges, axis=1), axis=0, return_inverse=True, return_counts=True)
+    if np.any(counts != 2) or np.any(np.bincount(groups, weights=edges[:, 0] < edges[:, 1]) != 1):
+        return gb
+    vertices = [evaluated.matrix_world @ v.co for v in mesh.vertices]
+    if sum(vertices[a].dot(vertices[b].cross(vertices[c])) for a, b, c in tri) <= 0:
+        return gb
+    tree = BVHTree.FromPolygons(vertices, tri.tolist(), all_triangles=True)
+    cfg = body.gpuxpbd
+    body_margin = float(cfg.collider_margin) if cfg.use_collider_override else 0.008
+    clearance = float(profile.cloth_thickness) + max(0.001, body_margin)
+    points = gb.guide_rest_world.copy()
+    moved = False
+    for i in np.flatnonzero(pins < .999):
+        p = Vector(points[i])
+        for _ in range(4):
+            co, normal, _, distance = tree.find_nearest(p)
+            signed = distance if (p - co).dot(normal) >= 0.0 else -distance
+            if signed >= clearance - 1e-6:
+                break
+            p = co + normal * (clearance + 2e-6)
+            moved = True
+        points[i] = p
+    if not moved:
+        return gb
+    local = world_to_local_points(points, matrix)
+    return gb.with_bind_clearance(local, points)
 
 
 def _sample_hair_pins(
@@ -661,9 +730,10 @@ def _sample_hair_pins(
         validate_hair_stage(binding, stage)
         if (
             not force_eval
-            and guide_binding is None and stage.rigid_local_ok
+            and stage.rigid_local_ok
             and base_local_pos is not None
             and _upstream_hair_inputs_sig(obj, binding.modifier) == stage.upstream_inputs_sig
+            and (stage.donor is None or _upstream_hair_inputs_sig(stage.donor, None) == stage.donor_upstream_sig)
         ):
             dg_fast = depsgraph_cur if depsgraph_cur is not None else bpy.context.evaluated_depsgraph_get()
             cur_mw = np.asarray(obj.evaluated_get(dg_fast).matrix_world, dtype=np.float32)
@@ -672,6 +742,9 @@ def _sample_hair_pins(
             if surf is not None and stage.rest_surf_to_groom_mw is not None:
                 surf_mw = np.asarray(surf.evaluated_get(dg_fast).matrix_world, dtype=np.float32)
                 surf_ok = np.allclose(cur_mw, surf_mw @ stage.rest_surf_to_groom_mw, rtol=1e-5, atol=1e-5)
+            if surf_ok and stage.donor is not None and stage.rest_donor_to_groom_mw is not None:
+                donor_mw = np.asarray(stage.donor.evaluated_get(dg_fast).matrix_world, dtype=np.float32)
+                surf_ok = np.allclose(donor_mw, cur_mw @ stage.rest_donor_to_groom_mw, rtol=1e-5, atol=1e-5)
             if surf_ok:
                 if (
                     out is not None
@@ -706,6 +779,8 @@ def _sample_hair_pins(
                         local, guide_binding.src_i0, guide_binding.src_i1, guide_binding.src_alpha,
                     ), guide_binding.guide_points, guide_binding.root_pin_points, guide_binding.spine_smoothing,
                 )
+                if guide_binding.clearance_offset_local is not None:
+                    local += guide_binding.clearance_offset_local
             return transform_points(local, target.matrix_world, out=out), True
     except ValueError as exc:
         invalidate_hair_binding(obj, binding, str(exc))
@@ -754,10 +829,11 @@ def _build_hair_strand_profile(
         np.clip(user_pins, 0.0, 1.0, out=pin_w)
 
     if sh_ret > 1e-4:
-        w_shape = (0.35 * (sh_ret ** 1.85)) * (1.0 - 0.45 * s_param)
+        taper_profile = (1.0 - 0.72 * s_param) ** 1.15
+        w_shape = (0.35 * (sh_ret ** 1.85)) * taper_profile
         np.maximum(pin_w, np.minimum(w_shape, 0.98).astype(np.float32), out=pin_w)
 
-    if r_stiff > 1e-4:
+    if r_pins == 1 and r_stiff > 1e-4:
         w_r1 = float(min(0.94, 0.94 * (r_stiff ** 1.8)))
         mask_r1 = (k_along == r_pins) & (l_per_pt > r_pins)
         pin_w[mask_r1] = np.maximum(pin_w[mask_r1], w_r1)
@@ -1030,6 +1106,7 @@ def extract_cloth_topology(
             donor_plan = None
             field_curves = ev_curves
             guide_mask = guide_index = None
+            groups = _read_curve_int_attr(ev_curves, ATTR_COHERENT_GROUP) if proxy else None
             if donor is not None:
                 ev_donor = evaluated_hair_source(donor, dg)
                 field_curves = ev_donor.data
@@ -1047,16 +1124,22 @@ def extract_cloth_topology(
                 donor_plan = HairGuideSource(
                     transform_points(_read_hair_positions(field_curves), relative),
                     source_topology.offsets, donor_locks, donor_mask, bind_u=donor_bind_u,
+                    coherent_groups=_read_curve_int_attr(field_curves, ATTR_COHERENT_GROUP),
                 )
             elif proxy:
                 locks = _read_hair_locks(ev_curves)
                 guide_mask, guide_index = _read_authored_hair_guides(ev_curves)
-            rigid_ok = not proxy and _can_reuse_rigid_hair_local(obj, binding, donor)
+            rigid_ok = _can_reuse_rigid_hair_local(obj, binding, donor)
             surf = getattr(obj.data, "surface", None)
-            rest_s2g = None
+            rest_s2g = rest_d2g = None
             if rigid_ok and surf is not None:
                 try:
                     rest_s2g = np.asarray(surf.evaluated_get(dg).matrix_world.inverted() @ mw, dtype=np.float32)
+                except ValueError:
+                    rigid_ok = False
+            if rigid_ok and donor is not None:
+                try:
+                    rest_d2g = np.asarray(mw.inverted() @ donor.evaluated_get(dg).matrix_world, dtype=np.float32)
                 except ValueError:
                     rigid_ok = False
             hair_stage = HairStageContract(
@@ -1067,6 +1150,8 @@ def extract_cloth_topology(
                 rigid_local_ok=rigid_ok,
                 upstream_inputs_sig=_upstream_hair_inputs_sig(obj, binding.modifier) if rigid_ok else None,
                 rest_surf_to_groom_mw=rest_s2g,
+                donor_upstream_sig=_upstream_hair_inputs_sig(donor, None) if (rigid_ok and donor is not None) else None,
+                rest_donor_to_groom_mw=rest_d2g,
             )
 
             missing_groups = []
@@ -1100,6 +1185,7 @@ def extract_cloth_topology(
                 donor_plan = HairGuideSource(
                     donor_plan.points, donor_plan.offsets, donor_plan.lock_ids, donor_plan.guide_mask,
                     arc_u=_sample_hair_spline_factors(donor, bpy.context.scene, field_count), arc_cyclic=donor_arc_cyclic,
+                    coherent_groups=donor_plan.coherent_groups,
                 )
 
         gb = None
@@ -1109,6 +1195,7 @@ def extract_cloth_topology(
                 base_local, offsets, mw, max_guides, guide_points, locks,
                 guide_mask=guide_mask, guide_curve_index=guide_index, root_pin_points=int(root_pins), donors=donor_plan,
                 bind_u=bind_u, spine_smoothing=spine_smoothing, arc_u=arc_u, arc_cyclic=arc_cyclic,
+                coherent_groups=groups,
             )
             mapping = (gb.src_i0, gb.src_i1, gb.src_alpha)
             user_pin = downsample_point_attr_to_guides(user_pin, *mapping)
@@ -1134,6 +1221,9 @@ def extract_cloth_topology(
             base_thick_mult=rs.thickness_mult if rs is not None else None,
             seg_tris=gb.guide_seg_tris if gb is not None else None,
         )
+        if gb is not None and gn_binding is not None:
+            gb = _fit_rigid_proxy_clearance(obj, gn_binding, profile, hair_stage, gb, pin_weights, mw)
+            base_local, eval_world = gb.guide_base_local, gb.guide_rest_world
         if gb is not None and gb.num_guides > 1 and profile.enable_self_collision:
             t_mult = _cap_guide_radii(eval_world, seg_tris, gb.guide_points, profile.cloth_thickness, t_mult, pin_weights)
         return ClothMeshData(

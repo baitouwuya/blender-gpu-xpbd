@@ -13,16 +13,16 @@ struct ClothHairBendOverrideParams {
     uint render_offset;
     uint flags;
     uint phase_mask;
-    uint reserved0;
+    float velocity_damping;
     float dt;
     float inv_dt;
     float time;
     float compliance;
-    float damping;
-    float friction;
+    float constraint_damping;
+    float pin_target_inv_frame_dt;
     float thickness;
     float ground_z;
-    float ground_friction;
+    float pin_target_fraction;
     float tether_max_scale;
     float tether_stiffness;
     float volume_compliance;
@@ -44,7 +44,7 @@ kernel void cloth_hair_solve_bend_override(
     device const float4* props [[buffer(4)]],
     device const uint* flags [[buffer(5)]],
     device float* lambdas [[buffer(6)]],
-    device const float4* pin_targets [[buffer(7)]],
+    device const float4* start_positions [[buffer(7)]],
     uint tid [[thread_position_in_grid]]) {
     if (tid >= params->constraint_count) return;
     uint c = params->constraint_offset + tid;
@@ -80,7 +80,11 @@ kernel void cloth_hair_solve_bend_override(
         float alpha = max(0.0f, props[c].x) * params->inv_dt * params->inv_dt;
         if (denom + alpha <= 1e-12f) return;
         float lambda = lambdas[c];
-        float d_lambda = (-C - alpha * lambda) / (denom + alpha);
+        float gamma = 1.4f * sqrt(alpha / denom);
+        float rate_step = dot(g0, p0.xyz - start_positions[ids.x].xyz)
+                        + dot(g1, p1.xyz - start_positions[ids.y].xyz)
+                        + dot(g2, p2.xyz - start_positions[ids.z].xyz);
+        float d_lambda = (-C - alpha * lambda - gamma * rate_step) / ((1.0f + gamma) * denom + alpha);
         lambdas[c] = lambda + d_lambda;
         if (w0 > 0.0f) predicted[ids.x] = float4(p0.xyz + g0 * (w0 * d_lambda), p0.w);
         if (w1 > 0.0f) predicted[ids.y] = float4(p1.xyz + g1 * (w1 * d_lambda), p1.w);

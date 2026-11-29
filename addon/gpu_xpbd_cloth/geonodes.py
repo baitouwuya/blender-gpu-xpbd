@@ -44,10 +44,11 @@ from .core.world_binding import (
     XPBD_HAIR_FLAG_ENABLE_GROUND,
     XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION,
     XPBD_HAIR_FLAG_ENABLE_TETHER,
+    XPBD_HAIR_FLAG_COMPLIANT_PINS,
     XpbdForceField,
     XpbdWorldClient,
 )
-from .core.hair_guides import ATTR_HAIR_BIND_U, DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
+from .core.hair_guides import ATTR_COHERENT_GROUP, ATTR_HAIR_BIND_U, DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
 from .core.extractor import (
     HairGuideTopologyError, HairStageContract, _read_hair_topology, evaluated_hair_source, hair_binding_fields_digest,
 )
@@ -975,7 +976,8 @@ def _store_hair_bind_stations(tree, geometry, station=None):
 def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     """Shared direct-cache and guide-skinning graph for both Curves modifiers."""
     ng = bpy.data.node_groups.get((NG_HAIR_CARRIER_DEFORM, None))
-    if ng is not None and ng.get("gpuxpbd_schema") == HAIR_GN_SCHEMA_VERSION:
+    if (ng is not None and ng.get("gpuxpbd_schema") == HAIR_GN_SCHEMA_VERSION
+            and ng.get("gpuxpbd_skin_revision") == 6):
         return ng
     if ng is None:
         ng = bpy.data.node_groups.new(NG_HAIR_CARRIER_DEFORM, "GeometryNodeTree")
@@ -1351,6 +1353,8 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
         wire(imag.inputs[axis], split.outputs[axis])
     w = split.outputs["W"]
     v = imag.outputs["Vector"]
+    # Negate the quaternion vector only when W is negative so the shortest
+    # arc preserves the actual guide twist direction.
     sign = switch("FLOAT", compare("FLOAT", "LESS_THAN", w, 0.0), 1.0, -1.0)
     theta = math_node("MULTIPLY", 2.0, math_node("ARCTAN2", vector("LENGTH", v), math_node("ABSOLUTE", w, None)))
     kin_geo, (arc_axis, arc_angle) = capture(kin_geo, "POINT", ("VECTOR", "Arc Axis", vector("SCALE", v, sign)),
@@ -1377,6 +1381,9 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     mix = math_node("SUBTRACT", s, j0)
 
     offset = None
+    surface_hold, has_surface_hold = named("FLOAT", "xpbd_surface_hold", exists=True)
+    coherent_group = named("INT", ATTR_COHERENT_GROUP)
+    has_coherent_group = compare("INT", "GREATER_THAN", coherent_group, 0)
     for g in range(3):
         stage(f"Interpolate guide {g + 1}", 5500 + g * 1050)
         base, weight = donors[g * 2:g * 2 + 2]
@@ -1384,14 +1391,34 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
         b = integer("ADD", a, 1)
         if g == 0:
             proxy_ratio = sample(car_geo, "FLOAT", ratios, a)
-        p = lerp(sample(kin_geo, "FLOAT_VECTOR", p_in, a), sample(kin_geo, "FLOAT_VECTOR", p_in, b), mix)
-        d = lerp(sample(kin_geo, "FLOAT_VECTOR", delta, a), sample(kin_geo, "FLOAT_VECTOR", delta, b), mix)
+        p0 = sample(kin_geo, "FLOAT_VECTOR", p_in, a)
+        p1 = sample(kin_geo, "FLOAT_VECTOR", p_in, b)
+        p = lerp(p0, p1, mix)
+        d0 = sample(kin_geo, "FLOAT_VECTOR", delta, a)
+        d1 = sample(kin_geo, "FLOAT_VECTOR", delta, b)
+        # Use the same affine interpolation for rest and solved centers.
+        # This preserves rigid motion exactly and cannot overshoot the solver knots.
+        d = lerp(d0, d1, mix)
         r = rotate(sample(kin_geo, "QUATERNION", rotation, a),
                    axis_angle(sample(kin_geo, "FLOAT_VECTOR", arc_axis, a),
                               math_node("MULTIPLY", mix, sample(kin_geo, "FLOAT", arc_angle, a))))
         rel = vector("SUBTRACT", bind_pos, p)
         # Blend displacements, not absolute positions: the rest state writes a zero offset.
-        rotated = vector("SUBTRACT", rotate_vector(rel, r), rel)
+        root_r = sample(kin_geo, "QUATERNION", rotation, base)
+        span = math_node("MAXIMUM", 0.004, vector("LENGTH", vector("SUBTRACT", p1, p0)))
+        leverage = math_node("DIVIDE", vector("LENGTH", rel), span)
+        local_confidence = node("ShaderNodeMapRange", interpolation_type="SMOOTHSTEP", clamp=True)
+        wire(local_confidence.inputs["Value"], leverage)
+        wire(local_confidence.inputs["From Min"], 1.15)
+        wire(local_confidence.inputs["From Max"], 2.8)
+        wire(local_confidence.inputs["To Min"], 1.0)
+        wire(local_confidence.inputs["To Max"], 0.0)
+        # A point well outside a donor's section should follow its broad
+        # motion, with less leverage from the local bend. Rigid motion has
+        # the same rotation at both ends of this blend.
+        offset_pos = lerp(rotate_vector(rel, root_r), rotate_vector(rel, r), local_confidence.outputs["Result"])
+        use_leverage_blend = both(has_surface_hold, negate(has_coherent_group))
+        rotated = vector("SUBTRACT", switch("VECTOR", use_leverage_blend, rotate_vector(rel, r), offset_pos), rel)
         weighted = vector("SCALE", vector("ADD", d, rotated), weight)
         offset = weighted if offset is None else vector("ADD", offset, weighted)
 
@@ -1400,12 +1427,45 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     to_local = node("FunctionNodeTransformPoint")
     wire(to_local.inputs["Vector"], skin_pos)
     wire(to_local.inputs["Transform"], oi.outputs["Transform"])  # Identity carrier -> groom local.
-    skinned = set_position(skin_geo, "Position", switch("VECTOR", world_skin, skin_pos, to_local.outputs["Vector"]))
+    local_pos = switch("VECTOR", world_skin, skin_pos, to_local.outputs["Vector"])
+    # The root belongs to the render spline's own surface pin. The transport
+    # frame is shared by guides and can rotate a laterally offset fiber root.
+    # Remove that displacement at the root and blend the correction along the
+    # first guide interval so the correction does not kink the free strand.
+    root_index = node("GeometryNodePointsOfCurve")
+    wire(root_index.inputs["Curve Index"], point_of_curve.outputs["Curve Index"])
+    root_index = root_index.outputs["Point Index"]
+    root_displacement = sample(skin_geo, "FLOAT_VECTOR", vector("SUBTRACT", pos, local_pos), root_index)
+    root_weight = node("ShaderNodeMapRange", interpolation_type="SMOOTHSTEP", clamp=True)
+    wire(root_weight.inputs["Value"], math_node("MULTIPLY", u, last))
+    wire(root_weight.inputs["From Max"], 1.0)
+    wire(root_weight.inputs["To Min"], 1.0)
+    wire(root_weight.inputs["To Max"], 0.0)
+    fixed = vector("ADD", local_pos, vector("SCALE", root_displacement, root_weight.outputs["Result"]))
+    anchored = lerp(fixed, pos, clamp_station(surface_hold))
+    # Integrate edge directions in each attached fiber's own length metric.
+    # Guide transport provides the direction, while the authored strand owns
+    # the edge lengths. This also covers sub-millimeter knots at braid ties.
+    stage("Length-preserving surface attachment", 9275)
+    curve_of_point = point_of_curve.outputs["Curve Index"]
+    prev = integer("MAXIMUM", root_index, integer("SUBTRACT", idx, 1))
+    skin_geo, (candidate,) = capture(skin_geo, "POINT", ("VECTOR", "Anchored target", anchored))
+    edge = vector("SUBTRACT", candidate, sample(skin_geo, "FLOAT_VECTOR", candidate, prev))
+    rest_edge = vector("SUBTRACT", pos, sample(skin_geo, "FLOAT_VECTOR", pos, prev))
+    rest_length = vector("LENGTH", rest_edge)
+    direction = switch("VECTOR", compare("FLOAT", "GREATER_THAN", vector("LENGTH", edge), 1e-9),
+                       vector("NORMALIZE", rest_edge), vector("NORMALIZE", edge))
+    accum = node("GeometryNodeAccumulateField", data_type="FLOAT_VECTOR", domain="POINT")
+    wire(accum.inputs["Value"], vector("SCALE", direction, rest_length))
+    wire(accum.inputs["Group ID"], curve_of_point)
+    integrated = vector("ADD", sample(skin_geo, "FLOAT_VECTOR", pos, root_index), accum.outputs["Leading"])
+    skinned = set_position(skin_geo, "Position", switch("VECTOR", has_surface_hold, local_pos, integrated))
     gout = node("NodeGroupOutput")
     captured = _store_hair_bind_stations(ng, rest_geo, rest_u)
     uncached = switch("GEOMETRY", gin.outputs[HAIR_CAPTURE_STATIONS], rest_geo, captured)
     wire(gout.inputs["Geometry"], switch("GEOMETRY", proxy, switch("GEOMETRY", direct, uncached, direct_geo), skinned))
     wire(gout.inputs["Residual Error"], switch("FLOAT", proxy, switch("FLOAT", direct, 1.0, direct_ratio), proxy_ratio))
+    ng["gpuxpbd_skin_revision"] = 6
     ng["gpuxpbd_schema"] = HAIR_GN_SCHEMA_VERSION
     return ng
 
@@ -4076,7 +4136,7 @@ def _build_timeline_runtime(
     for gi, (g, b, cd, rs) in enumerate(zip(garments, bindings, cloth_datas, resolved)):
         nv = cd.rest_world_pos.shape[0]
         if b.is_hair:
-            hflags = 0
+            hflags = XPBD_HAIR_FLAG_COMPLIANT_PINS
             if rs.enable_self_collision:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION
             if rs.enable_body_collision:
@@ -4100,6 +4160,7 @@ def _build_timeline_runtime(
                     self_collision_radius=float(rs.cloth_thickness),
                     friction=float(rs.friction),
                     thickness=float(rs.cloth_thickness),
+                    linear_damping=float(rs.damping),
                     constraint_damping=float(rs.constraint_damping),
                     tether_max_scale=float(rs.tether_max_scale),
                     tether_stiffness=float(rs.tether_stiffness),
@@ -4120,6 +4181,7 @@ def _build_timeline_runtime(
                     self_collision_radius=float(rs.cloth_thickness),
                     friction=float(rs.friction),
                     thickness=float(rs.cloth_thickness),
+                    linear_damping=float(rs.damping),
                     constraint_damping=float(rs.constraint_damping),
                     tether_max_scale=float(rs.tether_max_scale),
                     tether_stiffness=float(rs.tether_stiffness),
@@ -4937,14 +4999,17 @@ GEONODES_CLASSES = (
 @persistent
 def _migrate_saved_hair_dynamics(_filepath=None) -> None:
     for group in list(bpy.data.node_groups):
-        if not group.is_editable or not 7 <= group.get("gpuxpbd_schema", 0) < HAIR_GN_SCHEMA_VERSION:
+        if not group.is_editable:
+            continue
+        if group.name == NG_HAIR_CARRIER_DEFORM:
+            _build_hair_carrier_deform_subgraph()
+            continue
+        if not 7 <= group.get("gpuxpbd_schema", 0) < HAIR_GN_SCHEMA_VERSION:
             continue
         if _is_gpu_hair_tree(group):
             ensure_gpu_hair_dynamics_group(group)
         elif is_hair_cache_bridge_tree(group):
             ensure_gpu_hair_cache_bridge_group(group)
-        elif group.name == NG_HAIR_CARRIER_DEFORM:
-            _build_hair_carrier_deform_subgraph()
 
 
 def register_geonodes() -> None:

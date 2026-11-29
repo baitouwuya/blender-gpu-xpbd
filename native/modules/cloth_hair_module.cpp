@@ -173,6 +173,8 @@ void apply_weight_maps(
 
 ClothHairModule::~ClothHairModule() {
     if (tear_upload_.valid()) device_->destroy_buffer(tear_upload_);
+    if (previous_hair_pins_.valid()) device_->destroy_buffer(previous_hair_pins_);
+    if (substep_hair_pins_.valid()) device_->destroy_buffer(substep_hair_pins_);
 }
 
 bool ClothHairModule::on_register(XpbdModuleContext& ctx, std::string& err) {
@@ -406,6 +408,14 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
     return true;
 }
 
+bool ClothHairModule::ensure_hair_pin_buffers(std::string& err) {
+    const uint32_t capacity = particles_->capacity;
+    return grow_array_buffer<core::Float4>(*device_, previous_hair_pins_, previous_hair_pin_capacity_, capacity,
+                                          previous_hair_pin_capacity_, "ClothHair.previous_hair_pins", err) &&
+           grow_array_buffer<core::Float4>(*device_, substep_hair_pins_, substep_hair_pin_capacity_, capacity,
+                                          0u, "ClothHair.substep_hair_pins", err);
+}
+
 bool ClothHairModule::ensure_module_buffers(std::string& err, uint32_t render_slots) {
     if (!device_) return false;
     const auto render_count = static_cast<uint32_t>(host_render_to_sim_.size());
@@ -426,6 +436,7 @@ bool ClothHairModule::ensure_module_buffers(std::string& err, uint32_t render_sl
     };
     if (!ensure_render_buffer(render_positions_, sizeof(core::Float4), "ClothHair.render_positions") ||
         !ensure_render_buffer(residual_error_, sizeof(float), "ClothHair.residual_error")) return false;
+    if (previous_hair_pins_.valid() && !ensure_hair_pin_buffers(err)) return false;
     if (!volume_accum_.valid() &&
         !core::grow_gpu_buffer(*device_, volume_accum_, 0, 2u * sizeof(uint32_t), "ClothHair.volume_accum", err)) return false;
     if (!volume_lambda_snapshot_.valid() &&
@@ -502,7 +513,8 @@ bool ClothHairModule::add_entity(
         state.bend_compliance = cloth_desc->bend_compliance;
         state.sew_compliance = cloth_desc->sew_compliance;
         state.pin_compliance = cloth_desc->pin_compliance;
-        state.damping = cloth_desc->constraint_damping;
+        state.constraint_damping = cloth_desc->constraint_damping;
+        state.velocity_damping = cloth_desc->constraint_damping;
         state.thickness = cloth_desc->thickness > 0.0f ? cloth_desc->thickness : 0.0035f;
         state.friction = cloth_desc->friction;
         state.tether_max_scale = cloth_desc->tether_max_scale > 0.0f ? cloth_desc->tether_max_scale : 1.0f;
@@ -518,7 +530,8 @@ bool ClothHairModule::add_entity(
         const float sr = std::clamp(hair_desc->shape_retention, 0.0f, 1.0f);
         state.bend_compliance = (sr > 0.0f) ? (0.045f * (1.0f - sr) * (1.0f - sr) + 1e-4f) : 5e-4f;
         state.pin_compliance = (sr > 0.0f) ? (2e-3f * (1.0f - sr) * (1.0f - sr) + 1e-5f) : 1e-5f;
-        state.damping = hair_desc->constraint_damping;
+        state.constraint_damping = std::max(0.0f, hair_desc->constraint_damping);
+        state.velocity_damping = hair_desc->linear_damping;
         state.friction = hair_desc->friction;
         state.thickness = hair_desc->thickness > 0.0f ? hair_desc->thickness : 0.001f;
         if (hair_desc->self_collision_radius > 0.0f) state.thickness = hair_desc->self_collision_radius;
@@ -536,6 +549,10 @@ bool ClothHairModule::add_entity(
     const auto map_for = [&](int local) -> core::Float4 {
         return local >= 0 && static_cast<size_t>(local) < prepared.vertex_maps.size() ? prepared.vertex_maps[local] : core::Float4{1, 1, 1, 1};
     };
+    // Older descriptors baked the entity damping into distance rows as well as
+    // the dispatch. Extended hair descriptors apply the value exactly once.
+    const float row_damping = cloth_desc || hair_desc->struct_size == offsetof(XpbdHairDesc, linear_damping)
+        ? state.constraint_damping : 0.0f;
     for (size_t k = 0; k < prepared.topology.stretch_set.pairs.size() / 2u; ++k) {
         const int u = prepared.topology.stretch_set.pairs[k * 2u + 0u];
         const int v = prepared.topology.stretch_set.pairs[k * 2u + 1u];
@@ -543,7 +560,7 @@ bool ClothHairModule::add_entity(
         stretch_indices.push_back(core::Uint4{particle_offset + static_cast<uint32_t>(u), particle_offset + static_cast<uint32_t>(v), 0u, 0u});
         const float original = prepared.topology.stretch_set.rest_lengths[k];
         stretch_rest.push_back(core::Float4{original, 0, original, 0});
-        stretch_props.push_back(core::Float4{compliance, state.damping, 0, 0});
+        stretch_props.push_back(core::Float4{compliance, row_damping, 0, 0});
         stretch_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
     }
     for (size_t k = 0; k < prepared.topology.sew_set.pairs.size() / 2u; ++k) {
@@ -551,7 +568,7 @@ bool ClothHairModule::add_entity(
         const int v = prepared.topology.sew_set.pairs[k * 2u + 1u];
         sewing_indices.push_back(core::Uint4{particle_offset + static_cast<uint32_t>(u), particle_offset + static_cast<uint32_t>(v), 0u, 0u});
         sewing_rest.push_back(core::Float4{prepared.topology.sew_set.rest_lengths[k], 0, 0, 0});
-        sewing_props.push_back(core::Float4{state.sew_compliance, state.damping, 0, 0});
+        sewing_props.push_back(core::Float4{state.sew_compliance, row_damping, 0, 0});
         sewing_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
     }
     for (size_t k = 0; k < prepared.topology.bend_set.quads.size() / 4u; ++k) {
@@ -562,7 +579,7 @@ bool ClothHairModule::add_entity(
             particle_offset + static_cast<uint32_t>(q[2]), particle_offset + static_cast<uint32_t>(q[3])});
         bend_rest.push_back(core::Float4{rest[0], rest[1], rest[0], 0});
         const float mult = k < prepared.topology.bend_set.base_comp_mult.size() ? prepared.topology.bend_set.base_comp_mult[k] : 1.0f;
-        bend_props.push_back(core::Float4{state.bend_compliance * mult, state.damping, 0, 0});
+        bend_props.push_back(core::Float4{state.bend_compliance * mult, 0, 0, 0});
         bend_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
     }
     if (state.tether_stiffness > 0.0f) {
@@ -623,6 +640,9 @@ bool ClothHairModule::add_entity(
             i < prepared.topology.sim_pin.size() ? prepared.topology.sim_pin[i] : 0.0f};
     }
     if (!pin_targets.empty() && !device_->upload_buffer(particles_->pin_target, static_cast<size_t>(particle_offset) * sizeof(core::Float4), pin_targets.data(), pin_targets.size() * sizeof(core::Float4), err)) return false;
+    if (kind == XPBD_ENTITY_HAIR &&
+        (!ensure_hair_pin_buffers(err) || !device_->upload_buffer(previous_hair_pins_, map_off,
+            pin_targets.data(), pin_targets.size() * sizeof(core::Float4), err))) return false;
     if (!prepared.sim_velocities.empty()) {
         std::vector<core::Float4> velocity_pack(state.particle_count);
         for (uint32_t i = 0; i < state.particle_count; ++i) {
@@ -634,9 +654,12 @@ bool ClothHairModule::add_entity(
     state.stretch.color_offsets.assign(prepared.topology.stretch_set.color_offsets.begin(), prepared.topology.stretch_set.color_offsets.end());
     state.sewing.color_offsets.assign(prepared.topology.sew_set.color_offsets.begin(), prepared.topology.sew_set.color_offsets.end());
     state.bend.color_offsets.assign(prepared.topology.bend_set.color_offsets.begin(), prepared.topology.bend_set.color_offsets.end());
-    if (state.stretch.color_offsets.empty() && state.stretch.count > 0) state.stretch.color_offsets = {0u, state.stretch.count};
-    if (state.sewing.color_offsets.empty() && state.sewing.count > 0) state.sewing.color_offsets = {0u, state.sewing.count};
-    if (state.bend.color_offsets.empty() && state.bend.count > 0) state.bend.color_offsets = {0u, state.bend.count};
+    for (const auto* range : {&state.stretch, &state.sewing, &state.bend}) {
+        if (range->count && (range->color_offsets.empty() || range->color_offsets.back() != range->count)) {
+            err = "ClothHair: colored dispatch does not cover every constraint";
+            return false;
+        }
+    }
     const uint32_t base = static_cast<uint32_t>(host_1ring_ids_.size());
     host_1ring_offsets_.resize(static_cast<size_t>(particle_offset) + 1, base);
     for (size_t i = 1; i < topo.sc_1ring_offsets.size(); ++i) host_1ring_offsets_.push_back(base + topo.sc_1ring_offsets[i]);
@@ -725,11 +748,12 @@ ClothHairParamsHost ClothHairModule::make_params(const ClothHairEntityState& ent
     p.inv_dt = ctx.substep_dt > 0.0f ? 1.0f / ctx.substep_dt : 0.0f;
     p.time = static_cast<float>(ctx.frame_index) * ctx.substep_dt;
     p.compliance = entity.compliance;
-    p.damping = entity.damping;
-    p.friction = entity.friction;
+    p.constraint_damping = entity.constraint_damping;
+    p.velocity_damping = entity.velocity_damping;
+    p.pin_target_inv_frame_dt = p.inv_dt / float(std::max(1u, ctx.substep_count));
     p.thickness = entity.thickness;
     p.ground_z = entity.ground_z;
-    p.ground_friction = entity.ground_friction;
+    p.pin_target_fraction = float(ctx.substep_index + 1u) / float(std::max(1u, ctx.substep_count));
     p.tether_max_scale = entity.tether_max_scale;
     p.tether_stiffness = entity.tether_stiffness;
     p.volume_compliance = entity.volume_compliance;
@@ -803,11 +827,24 @@ bool ClothHairModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
         }
         const rhi::RhiBuffer field_data = force_field_pool_ ? force_field_pool_->data : force_field_data_;
         const rhi::RhiBuffer field_meta = force_field_pool_ ? force_field_pool_->meta : force_field_meta_;
-        const rhi::RhiBuffer buffers[9] = {
+        const bool hair = e.kind == XPBD_ENTITY_HAIR;
+        if (hair && ctx.substep_index > 0u) {
+            // A multiplier belongs to one XPBD time step. Carrying it from
+            // the previous substep without warm-starting the position biases
+            // the new constraints, then changes that bias at frame boundaries.
+            for (const auto* rows : {&e.stretch, &e.bend, &e.lra}) {
+                if (rows->count != 0u &&
+                    !batch_->fill_zero(constraints_->lambdas, size_t(rows->offset) * sizeof(float),
+                                       size_t(rows->count) * sizeof(float), err)) return false;
+            }
+            batch_->barrier();
+        }
+        const rhi::RhiBuffer buffers[10] = {
             particles_->pos, particles_->pred_pos, particles_->vel, particles_->ext_force, particles_->meta,
-            particles_->pin_target, field_data, field_meta, vertex_maps_,
+            particles_->pin_target, field_data, field_meta,
+            hair ? previous_hair_pins_ : vertex_maps_, hair ? substep_hair_pins_ : vertex_maps_,
         };
-        if (!dispatch_entity(e, predict, p, buffers, 9u, e.particle_count, err)) return false;
+        if (!dispatch_entity(e, predict, p, buffers, 10u, e.particle_count, err)) return false;
         if (e.rods_enabled && !dispatch_rods(e, 76, 0, ctx.substep_dt, err)) {
             return false;
         }
@@ -835,13 +872,15 @@ bool ClothHairModule::solve_range(const ClothHairEntityState& entity, const Cons
         p.dt = dt;
         p.inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
         p.compliance = entity.compliance;
-        p.damping = entity.damping;
+        p.constraint_damping = entity.constraint_damping;
+        p.velocity_damping = entity.velocity_damping;
         p.thickness = entity.thickness;
         p.tether_max_scale = entity.tether_max_scale;
         p.tether_stiffness = entity.tether_stiffness;
         const rhi::RhiBuffer buffers[7] = {
             particles_->pred_pos, constraints_->indices, constraints_->rest_state,
-            constraints_->compliance_damping_limit, constraints_->flags, constraints_->lambdas, particles_->pin_target,
+            constraints_->compliance_damping_limit, constraints_->flags, constraints_->lambdas,
+            bend ? particles_->pos : particles_->pin_target,
         };
         if (!dispatch_entity(entity, pipeline, p, buffers, 7u, p.constraint_count, err)) return false;
         batch_->barrier();
@@ -875,7 +914,8 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
         p.compliance = e.pin_compliance;
         const rhi::RhiBuffer pin_buffers[7] = {
             particles_->pred_pos, constraints_->indices, constraints_->rest_state,
-            constraints_->compliance_damping_limit, constraints_->flags, constraints_->lambdas, particles_->pin_target,
+            constraints_->compliance_damping_limit, constraints_->flags, constraints_->lambdas,
+            e.kind == XPBD_ENTITY_HAIR ? substep_hair_pins_ : particles_->pin_target,
         };
         if (!dispatch_entity(e, pins, p, pin_buffers, 7u, e.particle_count, err)) return false;
         batch_->barrier();
@@ -928,7 +968,7 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
                 if (!dispatch_entity(e, collision, p, ground_buffers, 1u, e.particle_count, err)) return false;
                 continue;
             }
-            const rhi::RhiBuffer collision_buffers[14] = {
+            const rhi::RhiBuffer collision_buffers[15] = {
                 particles_->pred_pos, particles_->pos, particles_->meta,
                 particles_->vel,
                 shared_bvh_ ? shared_bvh_->gpu.bounds : rhi::RhiBuffer{},
@@ -941,8 +981,9 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
                 shared_bvh_ ? shared_bvh_->gpu.triangle_open_masks : rhi::RhiBuffer{},
                 shared_bvh_ ? shared_bvh_->gpu.pseudo_normals : rhi::RhiBuffer{},
                 shared_bvh_ ? shared_bvh_->gpu.component_host_masks : rhi::RhiBuffer{},
+                shared_bvh_ ? shared_bvh_->gpu.previous_normals : rhi::RhiBuffer{},
             };
-            if (!dispatch_entity(e, collision, p, collision_buffers, 14u, e.particle_count, err)) return false;
+            if (!dispatch_entity(e, collision, p, collision_buffers, 15u, e.particle_count, err)) return false;
         }
     }
     batch_->barrier();
@@ -1463,15 +1504,15 @@ bool ClothHairModule::on_substep_finish(WorldContext& ctx, rhi::RhiCommandList& 
                 if (!run(75, r->count)) {
                     return false;
                 }
-                p.reserved0 = 1;
+                p.flags = uint32_t(bend) | (1u << 1);
                 if (!run(75, 1)) {
                     return false;
                 }
-                p.reserved0 = 2;
+                p.flags = uint32_t(bend) | (2u << 1);
                 if (!run(75, r->count)) {
                     return false;
                 }
-                p.reserved0 = 0;
+                p.flags = uint32_t(bend);
             }
             if ((e.plastic.flags & 1u) && !run(74, r->count)) {
                 return false;

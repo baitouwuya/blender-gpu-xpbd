@@ -101,16 +101,16 @@ struct XpbdCudaClothHairParams {
     unsigned int render_offset;
     unsigned int flags;
     unsigned int phase_mask;
-    unsigned int reserved0;
+    float velocity_damping;
     float dt;
     float inv_dt;
     float time;
     float compliance;
-    float damping;
-    float friction;
+    float constraint_damping;
+    float pin_target_inv_frame_dt;
     float thickness;
     float ground_z;
-    float ground_friction;
+    float pin_target_fraction;
     float tether_max_scale;
     float tether_stiffness;
     float volume_compliance;
@@ -1029,7 +1029,7 @@ __device__ inline bool xpbd_p3c_cloth_strain(const XpbdCudaClothHairParams& p, u
     const float3 e = xpbd_p3c_make3(predicted[v.y]) - xpbd_p3c_make3(predicted[v.x]);
     const float l = sqrtf(xpbd_p3c_dot(e, e));
     delta = 0.0f;
-    if (p.flags == 0u) {
+    if ((p.flags & 1u) == 0u) {
         delta = l - fabsf(rest[c].x);
         return true;
     }
@@ -1082,7 +1082,7 @@ extern "C" __global__ void cloth_hair_tear_mark_cuda(
     const unsigned int begin = p.constraint_offset;
     const unsigned int n = p.constraint_count;
     const unsigned int blocks = base + 2u + cap;
-    const unsigned int stage = p.reserved0;
+    const unsigned int stage = p.flags >> 1;
     if (stage == 1u) {
         if (tid != 0u) return;
         unsigned int count = flags[base];
@@ -1105,7 +1105,7 @@ extern "C" __global__ void cloth_hair_tear_mark_cuda(
         if (tid < n) {
             float d;
             if ((flags[c] & 5u) == 1u && xpbd_p3c_cloth_strain(p, c, predicted, indices, rest, d)) {
-                if (p.flags == 0u) d /= fmaxf(1e-6f, fabsf(rest[c].x));
+                if ((p.flags & 1u) == 0u) d /= fmaxf(1e-6f, fabsf(rest[c].x));
                 if (fabsf(d) > p.thickness) {
                     flags[c] |= 16u;
                     atomicAdd(&block_total, 1u);

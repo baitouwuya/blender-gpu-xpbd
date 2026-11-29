@@ -144,6 +144,7 @@ enum {
     XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION = 1u << 1,
     XPBD_HAIR_FLAG_ENABLE_GROUND = 1u << 2,
     XPBD_HAIR_FLAG_ENABLE_TETHER = 1u << 3,
+    XPBD_HAIR_FLAG_COMPLIANT_PINS = 1u << 4,
 };
 
 enum {
@@ -271,6 +272,8 @@ typedef struct XpbdHairDesc {
     float tether_stiffness;
     float air_drag;
     float air_lift;
+    uint32_t reserved0; // Former tail padding. Zero for the extended descriptor.
+    float linear_damping; // Velocity decay rate (1/s). Legacy 136-byte descriptors use constraint_damping.
 } XpbdHairDesc;
 
 typedef struct XpbdFluidEmitterSample {
@@ -680,7 +683,9 @@ static_assert(sizeof(XpbdColliderDesc) % 8 == 0);
 
 static_assert(sizeof(XpbdWorldDesc) == 48);
 static_assert(sizeof(XpbdClothDesc) == 192);
-static_assert(sizeof(XpbdHairDesc) == 136);
+static_assert(offsetof(XpbdHairDesc, reserved0) == 132);
+static_assert(offsetof(XpbdHairDesc, linear_damping) == 136);
+static_assert(sizeof(XpbdHairDesc) == 144);
 static_assert(sizeof(XpbdFluidEmitterSample) == 32);
 static_assert(sizeof(XpbdFluidOutflow) == 56);
 static_assert(sizeof(XpbdFluidDesc) == 136);

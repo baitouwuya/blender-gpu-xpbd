@@ -21,10 +21,12 @@ void cloth_hair_commit(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 old_p = particle_positions[i];
     float4 next_p = particle_predicted[i];
     particle_previous[i] = old_p;
-    particle_positions[i] = next_p;
+    // Keep the base inverse mass when a kinematic hair pin temporarily has
+    // zero inverse mass in the constraint and collision solve.
+    particle_positions[i] = float4(next_p.xyz, old_p.w);
     float4 v = particle_velocities[i];
     if (cloth_hair_params.dt > 0.0) v.xyz = (next_p.xyz - old_p.xyz) * cloth_hair_params.inv_dt;
-    v.xyz *= max(0.0, 1.0 - cloth_hair_params.damping * cloth_hair_params.dt);
+    v.xyz *= max(0.0, 1.0 - cloth_hair_params.velocity_damping * cloth_hair_params.dt);
     particle_velocities[i] = v;
 }
 

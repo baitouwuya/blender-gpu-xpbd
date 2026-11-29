@@ -435,7 +435,7 @@ def build_world_library(offline_slang: bool = False) -> Path:
             f'/link /IMPLIB:"{world_build}\\gpu_xpbd_world.lib" /OUT:"{out_lib}"\r\n',
             encoding="utf-8",
         )
-        proc = subprocess.run([str(bat_file)], capture_output=True, text=True)
+        proc = subprocess.run([str(bat_file)], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(f"MSVC world build failed:\n{proc.stdout}\n{proc.stderr}")
     else:

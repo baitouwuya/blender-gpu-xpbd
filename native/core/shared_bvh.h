@@ -50,6 +50,7 @@ struct SharedBvhGpuBuffers {
     rhi::RhiBuffer collider_props{};     // Float4(margin, friction, flags, 0)
     rhi::RhiBuffer triangle_open_masks{};// uint32_t per triangle
     rhi::RhiBuffer pseudo_normals{};      // Float4 per welded collider vertex
+    rhi::RhiBuffer previous_normals{};    // Float4 at the last completed frame
     rhi::RhiBuffer component_host_masks{};// uint32_t per triangle
     rhi::RhiBuffer level_nodes{};        // uint32_t internal nodes, bottom-up
 };
@@ -69,6 +70,7 @@ public:
     std::vector<uint32_t> level_offsets;
     std::vector<uint32_t> triangle_open_masks;
     std::vector<Float4> pseudo_normals;
+    std::vector<Float4> previous_normals;
     std::vector<uint32_t> component_host_masks;
     SharedBvhGpuBuffers gpu{};
 
@@ -83,6 +85,7 @@ public:
         dev->destroy_buffer(gpu.collider_props);
         dev->destroy_buffer(gpu.triangle_open_masks);
         dev->destroy_buffer(gpu.pseudo_normals);
+        dev->destroy_buffer(gpu.previous_normals);
         dev->destroy_buffer(gpu.component_host_masks);
         dev->destroy_buffer(gpu.level_nodes);
         *this = DynamicSAHBVH{};
@@ -161,6 +164,8 @@ public:
         }
         if (triangles.empty()) return true;
         build_triangle_metadata();
+        update_pseudo_normals();
+        previous_normals = pseudo_normals;
         build_sah_tree();
         return true;
     }
@@ -179,7 +184,6 @@ public:
         }
         for (uint32_t i = 0; i < vertex_count; ++i) {
             const size_t global = static_cast<size_t>(it->vertex_offset) + i;
-            previous_vertices[global] = vertices[global];
             const float* p = xyz + static_cast<size_t>(i) * 3u;
             vertices[global] = Float4{p[0], p[1], p[2], 1.0f};
             const float inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
@@ -190,21 +194,30 @@ public:
                 0.0f,
             };
         }
-        if ((it->flags & XPBD_COLLIDER_FLAG_STATIC) == 0u) {
-            refit_host_bounds();
-        } else {
-            // A static collider keeps the built tree until its first explicit
-            // update; subsequent updates still use the same topology.
-            refit_host_bounds();
-        }
+        pose_updated_ = true;
         host_geometry_dirty_ = true;
-        host_refit_pending_ = true;
         return true;
+    }
+
+    void finish_frame() {
+        if (!pose_updated_) return;
+        // A later frame without an animation update uses a stationary collider.
+        // The swept tree is still conservative until the next pose update.
+        previous_vertices = vertices;
+        previous_normals = pseudo_normals;
+        std::fill(surface_velocity.begin(), surface_velocity.end(), Float4{});
+        pose_updated_ = false;
+        host_geometry_dirty_ = true;
     }
 
     bool upload(rhi::RhiDevice& dev, std::string& err) {
         if (empty()) return true;
         if (!host_geometry_dirty_ && gpu.bounds.valid()) return true;
+        if (pose_updated_) {
+            update_pseudo_normals();
+            refit_host_bounds();
+            host_refit_pending_ = true;
+        }
         const size_t bounds_bytes = node_bounds.size() * sizeof(Float4);
         const size_t topology_bytes = node_topology.size() * sizeof(Uint4);
         const size_t tri_bytes = triangles.size() * sizeof(Uint4);
@@ -223,6 +236,7 @@ public:
             !replace_buffer(dev, gpu.collider_props, prop_bytes, "SharedSAHBVH.collider_props", err) ||
             !replace_buffer(dev, gpu.triangle_open_masks, open_bytes, "SharedSAHBVH.triangle_open_masks", err) ||
             !replace_buffer(dev, gpu.pseudo_normals, normal_bytes, "SharedSAHBVH.pseudo_normals", err) ||
+            !replace_buffer(dev, gpu.previous_normals, normal_bytes, "SharedSAHBVH.previous_normals", err) ||
             !replace_buffer(dev, gpu.component_host_masks, component_bytes, "SharedSAHBVH.component_host_masks", err) ||
             !replace_buffer(dev, gpu.level_nodes, level_bytes, "SharedSAHBVH.level_nodes", err)) {
             return false;
@@ -243,6 +257,7 @@ public:
                dev.upload_buffer(gpu.collider_props, 0, props.data(), prop_bytes, err) &&
                dev.upload_buffer(gpu.triangle_open_masks, 0, triangle_open_masks.data(), open_bytes, err) &&
                dev.upload_buffer(gpu.pseudo_normals, 0, pseudo_normals.data(), normal_bytes, err) &&
+               dev.upload_buffer(gpu.previous_normals, 0, previous_normals.data(), normal_bytes, err) &&
                dev.upload_buffer(gpu.component_host_masks, 0, component_host_masks.data(), component_bytes, err) &&
                dev.upload_buffer(gpu.level_nodes, 0, internal_nodes_by_depth.data(), level_bytes, err);
         if (uploaded) host_geometry_dirty_ = false;
@@ -280,12 +295,19 @@ public:
                 const Float4& a = vertices[tri.x];
                 const Float4& b = vertices[tri.y];
                 const Float4& c = vertices[tri.z];
+                const Float4& pa = previous_vertices[tri.x];
+                const Float4& pb = previous_vertices[tri.y];
+                const Float4& pc = previous_vertices[tri.z];
                 const float margin = tri.w < colliders.size() ? colliders[tri.w].margin : 0.0f;
                 node_bounds[node * 2u + 0u] = Float4{
-                    std::min({a.x, b.x, c.x}) - margin, std::min({a.y, b.y, c.y}) - margin, std::min({a.z, b.z, c.z}) - margin, 0.0f,
+                    std::min({a.x, b.x, c.x, pa.x, pb.x, pc.x}) - margin,
+                    std::min({a.y, b.y, c.y, pa.y, pb.y, pc.y}) - margin,
+                    std::min({a.z, b.z, c.z, pa.z, pb.z, pc.z}) - margin, 0.0f,
                 };
                 node_bounds[node * 2u + 1u] = Float4{
-                    std::max({a.x, b.x, c.x}) + margin, std::max({a.y, b.y, c.y}) + margin, std::max({a.z, b.z, c.z}) + margin, 0.0f,
+                    std::max({a.x, b.x, c.x, pa.x, pb.x, pc.x}) + margin,
+                    std::max({a.y, b.y, c.y, pa.y, pb.y, pc.y}) + margin,
+                    std::max({a.z, b.z, c.z, pa.z, pb.z, pc.z}) + margin, 0.0f,
                 };
             }
         }
@@ -308,6 +330,7 @@ private:
     std::vector<int32_t> parents_;
     bool host_geometry_dirty_ = true;
     bool host_refit_pending_ = false;
+    bool pose_updated_ = false;
 
     void clear_host() {
         colliders.clear();
@@ -321,6 +344,8 @@ private:
         level_offsets.clear();
         triangle_open_masks.clear();
         pseudo_normals.clear();
+        previous_normals.clear();
+        pose_updated_ = false;
         component_host_masks.clear();
         parents_.clear();
         host_geometry_dirty_ = true;
@@ -357,17 +382,9 @@ private:
         return std::acos(std::clamp(dot3(na, nb), -1.0f, 1.0f));
     }
 
-    void build_triangle_metadata() {
-        triangle_open_masks.assign(triangles.size(), 0u);
+    void update_pseudo_normals() {
         pseudo_normals.assign(vertices.size(), Float4{});
-        std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> edges;
-        edges.reserve(triangles.size() * 3u);
-        auto edge_key = [](uint32_t a, uint32_t b) {
-            if (a > b) std::swap(a, b);
-            return (static_cast<uint64_t>(a) << 32u) | b;
-        };
-        for (uint32_t t = 0; t < triangles.size(); ++t) {
-            const Uint4 tri = triangles[t];
+        for (const Uint4& tri : triangles) {
             const Float4 a = vertices[tri.x];
             const Float4 b = vertices[tri.y];
             const Float4 c = vertices[tri.z];
@@ -386,11 +403,24 @@ private:
                 pseudo_normals[v].y += normal.y * weight;
                 pseudo_normals[v].z += normal.z * weight;
             }
+        }
+        for (Float4& normal : pseudo_normals) normal = normalize3(normal);
+    }
+
+    void build_triangle_metadata() {
+        triangle_open_masks.assign(triangles.size(), 0u);
+        std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> edges;
+        edges.reserve(triangles.size() * 3u);
+        auto edge_key = [](uint32_t a, uint32_t b) {
+            if (a > b) std::swap(a, b);
+            return (static_cast<uint64_t>(a) << 32u) | b;
+        };
+        for (uint32_t t = 0; t < triangles.size(); ++t) {
+            const Uint4 tri = triangles[t];
             edges[edge_key(tri.x, tri.y)].push_back({t, 1u});
             edges[edge_key(tri.y, tri.z)].push_back({t, 2u});
             edges[edge_key(tri.z, tri.x)].push_back({t, 4u});
         }
-        for (Float4& normal : pseudo_normals) normal = normalize3(normal);
         std::vector<std::vector<uint32_t>> adjacency(triangles.size());
         for (const auto& [key, uses] : edges) {
             (void)key;
@@ -417,10 +447,15 @@ private:
             visited[seed] = 1u;
             std::vector<uint32_t> component;
             bool closed = true;
+            double signed_volume6 = 0.0;
+            const Float4 origin = vertices[triangles[seed].x];
             while (!stack.empty()) {
                 const uint32_t t = stack.back();
                 stack.pop_back();
                 component.push_back(t);
+                const Uint4 tri = triangles[t];
+                signed_volume6 += dot3(sub3(vertices[tri.x], origin),
+                                      cross3(sub3(vertices[tri.y], origin), sub3(vertices[tri.z], origin)));
                 if ((triangle_open_masks[t] & 15u) != 0u) closed = false;
                 for (uint32_t next : adjacency[t]) {
                     if (!visited[next]) {
@@ -430,7 +465,7 @@ private:
                 }
             }
             for (uint32_t t : component) {
-                component_host_masks[t] = closed ? 1u : 0u;
+                component_host_masks[t] = closed ? (signed_volume6 < 0.0 ? 3u : 1u) : 0u;
                 if (triangles[t].w < colliders.size() && (colliders[triangles[t].w].flags & XPBD_COLLIDER_FLAG_THIN_SHELL) != 0u) {
                     triangle_open_masks[t] |= 128u;
                 }

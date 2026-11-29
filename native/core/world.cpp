@@ -375,8 +375,8 @@ XpbdEntityId XpbdWorld::add_cloth(const XpbdClothDesc& desc, std::string& err) {
 }
 
 XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
-    if (desc.struct_size != sizeof(XpbdHairDesc)) {
-        err = "XpbdHairDesc struct_size mismatch";
+    if (!std::isfinite(desc.linear_damping) || desc.linear_damping < 0.0f || desc.reserved0 != 0) {
+        err = "Invalid XpbdHairDesc linear_damping or reserved field";
         return 0;
     }
     if (!cloth_hair_module_) {
@@ -1007,6 +1007,7 @@ XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stat
         }
     }
 
+    if (!rhi_diagnostic) shared_bvh_.finish_frame();
     frame_index_++;
 
     if (out_stats) {
@@ -1269,7 +1270,19 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_hair(XpbdWorldHandle handle, const XpbdHair
         return 0;
     }
     std::string err;
-    const XpbdEntityId id = w->add_hair(*desc, err);
+    constexpr size_t legacy_size = offsetof(XpbdHairDesc, linear_damping);
+    XpbdHairDesc normalized{};
+    if (desc->struct_size == legacy_size) {
+        // Copy just the old fields; its tail padding was never initialized by the ABI.
+        std::memcpy(&normalized, desc, offsetof(XpbdHairDesc, reserved0));
+        normalized.linear_damping = std::max(0.0f, normalized.constraint_damping);
+    } else if (desc->struct_size == sizeof(XpbdHairDesc)) {
+        normalized = *desc;
+    } else {
+        set_last_error("XpbdHairDesc struct_size mismatch");
+        return 0;
+    }
+    const XpbdEntityId id = w->add_hair(normalized, err);
     if (id == 0) set_last_error(err);
     return id;
 }

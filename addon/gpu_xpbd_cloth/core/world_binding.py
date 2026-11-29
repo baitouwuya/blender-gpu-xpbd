@@ -110,6 +110,7 @@ XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION = 1 << 0
 XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION = 1 << 1
 XPBD_HAIR_FLAG_ENABLE_GROUND = 1 << 2
 XPBD_HAIR_FLAG_ENABLE_TETHER = 1 << 3
+XPBD_HAIR_FLAG_COMPLIANT_PINS = 1 << 4
 
 XPBD_COLLIDER_FLAG_STATIC = 1 << 0
 XPBD_COLLIDER_FLAG_RIGID = 1 << 1
@@ -242,6 +243,8 @@ class XpbdHairDesc(C.Structure):
         ("tether_stiffness", C.c_float),
         ("air_drag", C.c_float),
         ("air_lift", C.c_float),
+        ("reserved0", C.c_uint32),
+        ("linear_damping", C.c_float),
     ]
 
 
@@ -585,7 +588,9 @@ class XpbdTopologyInfo(C.Structure):
 
 assert C.sizeof(XpbdWorldDesc) == 48
 assert C.sizeof(XpbdClothDesc) == 192
-assert C.sizeof(XpbdHairDesc) == 136
+assert XpbdHairDesc.reserved0.offset == 132
+assert XpbdHairDesc.linear_damping.offset == 136
+assert C.sizeof(XpbdHairDesc) == 144
 assert C.sizeof(XpbdFluidEmitterSample) == 32
 assert C.sizeof(XpbdFluidOutflow) == 56
 assert C.sizeof(XpbdFluidDesc) == 136
@@ -1009,6 +1014,7 @@ class XpbdWorldClient:
         tether_stiffness: float = 0.5,
         air_drag: float = 0.0,
         air_lift: float = 0.0,
+        linear_damping: float = 1.35,
     ) -> int:
         h = self._require_open()
         pos = _as_f32(positions_xyz, 3)
@@ -1045,6 +1051,7 @@ class XpbdWorldClient:
         desc.tether_stiffness = float(tether_stiffness)
         desc.air_drag = float(air_drag)
         desc.air_lift = float(air_lift)
+        desc.linear_damping = max(0.0, float(linear_damping))
 
         eid = int(self._lib.xpbd_add_hair(h, C.byref(desc)))
         if eid == 0:

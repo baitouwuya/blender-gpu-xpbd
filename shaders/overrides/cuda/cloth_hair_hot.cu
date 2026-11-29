@@ -12,16 +12,16 @@ struct XpbdCudaClothParams {
     unsigned int render_offset;
     unsigned int flags;
     unsigned int phase_mask;
-    unsigned int reserved0;
+    float velocity_damping;
     float dt;
     float inv_dt;
     float time;
     float compliance;
-    float damping;
-    float friction;
+    float constraint_damping;
+    float pin_target_inv_frame_dt;
     float thickness;
     float ground_z;
-    float ground_friction;
+    float pin_target_fraction;
     float tether_max_scale;
     float tether_stiffness;
     float volume_compliance;
@@ -104,7 +104,7 @@ extern "C" __global__ void cloth_hair_solve_distance_cuda(
     const float denom = w0 + w1 + alpha;
     if (denom <= 1e-12f) return;
     const float lambda = lambdas[c];
-    const float damping = fmaxf(0.0f, props[c].y + params.damping);
+    const float damping = fmaxf(0.0f, props[c].y + params.constraint_damping);
     const float d_lambda = (-C - alpha * lambda) / (denom + damping * params.inv_dt);
     lambdas[c] = lambda + d_lambda;
     float3 correction = xpbd_ch_mul(delta, inv_length * d_lambda);
@@ -132,7 +132,7 @@ extern "C" __global__ void cloth_hair_solve_bend_cuda(
     const float4* props,
     const unsigned int* flags,
     float* lambdas,
-    const float4* pin_targets
+    const float4* start_positions
 ) {
     const unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= params.constraint_count) return;
@@ -169,7 +169,12 @@ extern "C" __global__ void cloth_hair_solve_bend_cuda(
         const float alpha = fmaxf(0.0f, props[c].x) * params.inv_dt * params.inv_dt;
         if (denom + alpha <= 1e-12f) return;
         const float lambda = lambdas[c];
-        const float d_lambda = (-C - alpha * lambda) / (denom + alpha);
+        const float gamma = 1.4f * sqrtf(alpha / denom);
+        const float4 old0 = start_positions[ids.x], old1 = start_positions[ids.y], old2 = start_positions[ids.z];
+        const float rate_step = xpbd_ch_dot(g0, make_float3(p0.x - old0.x, p0.y - old0.y, p0.z - old0.z))
+                              + xpbd_ch_dot(g1, make_float3(p1.x - old1.x, p1.y - old1.y, p1.z - old1.z))
+                              + xpbd_ch_dot(g2, make_float3(p2.x - old2.x, p2.y - old2.y, p2.z - old2.z));
+        const float d_lambda = (-C - alpha * lambda - gamma * rate_step) / ((1.0f + gamma) * denom + alpha);
         lambdas[c] = lambda + d_lambda;
         if (w0 > 0.0f) {
             const float3 d = xpbd_ch_mul(g0, w0 * d_lambda);
@@ -268,6 +273,7 @@ extern "C" __global__ void cloth_hair_solve_pins_lra_cuda(
     const unsigned int i = params.particle_offset + tid;
     const float4 target = pin_targets[i];
     const float weight = fminf(1.0f, fmaxf(0.0f, target.w));
+    if (params.phase_mask == 2u && (params.flags & 16u) != 0u && weight < 0.999f) return;
     if (weight <= 0.0f) return;
     float4 p = predicted[i];
     if ((params.flags & 32u) != 0u || weight >= 0.999f) {

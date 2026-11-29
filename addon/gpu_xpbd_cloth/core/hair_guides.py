@@ -12,6 +12,7 @@ import numpy as np
 DEFAULT_MAX_GUIDES = 1280
 DEFAULT_GUIDE_POINTS = 12
 ATTR_HAIR_BIND_U = "xpbd_bind_u"
+ATTR_COHERENT_GROUP = "xpbd_coherent_group"
 MAX_PROXY_GUIDES = 32768  # Modifier and N-panel limit.
 LOCK_ATTRIBUTES = (
     "groom_group_id", "groom_id", "clump_id",
@@ -31,6 +32,7 @@ class HairGuideSource:
     bind_u: Optional[np.ndarray] = None
     arc_u: Optional[np.ndarray] = None  # Blender Spline Parameter at the control points.
     arc_cyclic: Optional[np.ndarray] = None
+    coherent_groups: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +63,17 @@ class HairGuideBinding:
     spine_smoothing: float
     root_pin_points: int
     uses_external_source: bool = False
+    clearance_offset_local: Optional[np.ndarray] = None
+
+    def with_bind_clearance(self, local, world):
+        """Replace the rest spine and keep its rigid reference offset for animated pins."""
+        from dataclasses import replace
+
+        refs = _guide_root_references(world, self.guide_points)
+        digest = hashlib.blake2b(world.tobytes(), digest_size=16).hexdigest()
+        return replace(self, guide_base_local=local, guide_rest_world=world, ref_root_vert=refs,
+                       clearance_offset_local=local - self.guide_base_local,
+                       signature=f"{self.signature}:{digest}")
 
 
 def sample_guide_local_from_curves_points(curves_local_pts, src_i0, src_i1, src_alpha, out=None):
@@ -400,6 +413,7 @@ def build_hair_guide_binding(
     spine_smoothing: float = 0.0,
     arc_u: Optional[np.ndarray] = None,
     arc_cyclic: Optional[np.ndarray] = None,
+    coherent_groups: Optional[np.ndarray] = None,
 ) -> HairGuideBinding:
     """Plan fixed-width guide slots; gather indices address the chosen donor domain.
 
@@ -438,6 +452,18 @@ def build_hair_guide_binding(
             raise ValueError("Target and external donor lock columns must match.")
         keys = np.concatenate((target_keys, source_keys), axis=0)
         authored = _authored_rows(donors.guide_mask, len(source_offsets) - 1)
+    # Positive group IDs share one donor and one guide frame across lock IDs.
+    # Group zero keeps the ordinary up-to-three-donor skinning contract.
+    if coherent_groups is not None:
+        target_groups = _lock_columns(coherent_groups, n).reshape(n)
+        if donors is None:
+            group_keys = target_groups
+        else:
+            if donors.coherent_groups is None:
+                raise ValueError("External guides must provide the groom's coherent group labels.")
+            donor_groups = _lock_columns(donors.coherent_groups, len(source_offsets) - 1).ravel()
+            group_keys = np.concatenate((target_groups, donor_groups))
+        keys = np.column_stack((group_keys, np.where(group_keys[:, None] > 0, 0, keys)))
     matrix = np.asarray(matrix_world, dtype=np.float32)
     linear = np.ascontiguousarray(matrix[:3, :3].T)
     identity = np.array_equal(linear, np.eye(3, dtype=np.float32))
@@ -458,6 +484,8 @@ def build_hair_guide_binding(
     available = np.bincount(source_locks[usable], minlength=len(unique))
     required = np.flatnonzero(sizes)
     capacity = available[required]
+    coherent = unique[required, 0] > 0 if coherent_groups is not None else np.zeros(len(required), bool)
+    capacity[coherent] = np.minimum(capacity[coherent], 1)
     if np.any(capacity == 0):
         missing = unique[required[capacity == 0][0]].tolist()
         raise ValueError(f"No complete, nonzero-length hair guide donor spanning [0, 1] for target lock {missing}.")
@@ -470,7 +498,7 @@ def build_hair_guide_binding(
         authored[producer[producer >= 0]] = True
     preferred = np.bincount(source_locks[authored & usable], minlength=len(unique))[required]
     counts = np.ones_like(capacity)
-    extra = np.maximum(preferred - counts, 0)
+    extra = np.maximum(np.minimum(preferred, capacity) - counts, 0)
     _allocate_counts(counts, extra, preferred, min(m - len(required), int(extra.sum())))
     _allocate_counts(counts, capacity - counts, sizes[required], m - int(counts.sum()))
 
@@ -493,9 +521,15 @@ def build_hair_guide_binding(
     slots = np.r_[0, np.cumsum(counts)]
     selected = np.empty(m, dtype=np.int32)
     groups = []
-    for group, start, end in zip(required, slots[:-1], slots[1:]):
+    for group, start, end, single in zip(required, slots[:-1], slots[1:], coherent, strict=True):
         ids = source_members[source_bounds[group]:source_bounds[group + 1]]
-        selected[start:end] = ids[_farthest(source_features[ids], end - start, authored[ids])]
+        if single:
+            # Use the donor closest to the robust center of the bundle's rest paths.
+            paths = source_features[ids]
+            distance = np.sum((paths - np.median(paths, axis=0))**2, axis=1)
+            selected[start] = ids[np.argmin(distance)]
+        else:
+            selected[start:end] = ids[_farthest(source_features[ids], end - start, authored[ids])]
         groups.append((members[bounds[group]:bounds[group + 1]], start, end))
     guide_ids, weights = _nearest_guides(target_features, directions, source_features[selected], sd[selected], groups)
     if donors is None:

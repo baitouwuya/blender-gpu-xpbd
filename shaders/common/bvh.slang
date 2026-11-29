@@ -58,7 +58,7 @@ float3 xpbd_closest_point_triangle(float3 p, float3 a, float3 b, float3 c, out f
     return a + ab * v + ac * w;
 }
 
-bool xpbd_bvh_closest(
+bool xpbd_bvh_closest_at_pose(
     float3 query,
     float max_distance,
     StructuredBuffer<float4> bounds,
@@ -72,6 +72,10 @@ bool xpbd_bvh_closest(
     StructuredBuffer<float4> pseudo_normals,
     StructuredBuffer<uint> component_host_masks,
     uint node_count,
+    StructuredBuffer<float4> previous_normals,
+    float pose,
+    float inv_frame_dt,
+    bool solid_contact,
     out XpbdBvhHit hit
 ) {
     hit.triangle = 0xFFFFFFFFu;
@@ -98,41 +102,48 @@ bool xpbd_bvh_closest(
         uint4 top = topology[node];
         if (top.z != 0xFFFFFFFFu) {
             uint4 tri = triangles[top.z];
-            float3 a = vertices[tri.x].xyz;
-            float3 b = vertices[tri.y].xyz;
-            float3 c = vertices[tri.z].xyz;
+            float3 va = vertices[tri.x].xyz;
+            float3 vb = vertices[tri.y].xyz;
+            float3 vc = vertices[tri.z].xyz;
+            float3 pa = previous_vertices[tri.x].xyz;
+            float3 pb = previous_vertices[tri.y].xyz;
+            float3 pc = previous_vertices[tri.z].xyz;
+            float3 a = lerp(pa, va, pose);
+            float3 b = lerp(pb, vb, pose);
+            float3 c = lerp(pc, vc, pose);
             float3 bary;
             float3 q = xpbd_closest_point_triangle(query, a, b, c, bary);
             float3 d = query - q;
             float d2 = dot(d, d);
             if (d2 < best_sq) {
                 float3 face_n = normalize(cross(b - a, c - a) + float3(1e-20, 0.0, 0.0));
-                float3 smooth_n = normalize(
-                    bary.x * pseudo_normals[tri.x].xyz +
-                    bary.y * pseudo_normals[tri.y].xyz +
-                    bary.z * pseudo_normals[tri.z].xyz +
-                    float3(1e-20, 0.0, 0.0)
-                );
+                float3 na = lerp(previous_normals[tri.x].xyz, pseudo_normals[tri.x].xyz, pose);
+                float3 nb = lerp(previous_normals[tri.y].xyz, pseudo_normals[tri.y].xyz, pose);
+                float3 nc = lerp(previous_normals[tri.z].xyz, pseudo_normals[tri.z].xyz, pose);
+                float3 blended_n = bary.x * na + bary.y * nb + bary.z * nc;
+                float3 smooth_n = dot(blended_n, blended_n) > 1e-12 ? normalize(blended_n) : face_n;
                 float signed_side = dot(query - q, smooth_n);
                 float3 n = abs(signed_side) > 1e-7 ? (signed_side >= 0.0 ? smooth_n : -smooth_n) : face_n;
-                float3 pa = previous_vertices[tri.x].xyz;
-                float3 pb = previous_vertices[tri.y].xyz;
-                float3 pc = previous_vertices[tri.z].xyz;
                 float3 previous_q = pa * bary.x + pb * bary.y + pc * bary.z;
+                float3 current_q = va * bary.x + vb * bary.y + vc * bary.z;
                 float3 observed_velocity =
                     bary.x * surface_velocity[tri.x].xyz +
                     bary.y * surface_velocity[tri.y].xyz +
                     bary.z * surface_velocity[tri.z].xyz;
                 uint open_mask = triangle_open_masks[top.z];
                 uint component_mask = component_host_masks[top.z];
+                if (solid_contact && (component_mask & 1u) != 0u && (open_mask & 128u) == 0u) {
+                    // Closed surfaces always resolve toward the exterior.
+                    n = (component_mask & 2u) != 0u ? -smooth_n : smooth_n;
+                }
                 hit.triangle = top.z;
                 hit.collider = tri.w;
                 hit.distance = sqrt(max(0.0, d2));
                 hit.point = q;
                 hit.normal = n;
-                hit.surface_velocity = observed_velocity;
-                if (length(observed_velocity) < 1e-12) {
-                    hit.surface_velocity = q - previous_q;
+                hit.surface_velocity = inv_frame_dt > 0.0 ? (current_q - previous_q) * inv_frame_dt : observed_velocity;
+                if (inv_frame_dt <= 0.0 && length(observed_velocity) < 1e-12) {
+                    hit.surface_velocity = current_q - previous_q;
                 }
                 hit.open_mask = open_mask | (component_mask << 16u);
                 float4 props = collider_props[tri.w];
@@ -148,4 +159,25 @@ bool xpbd_bvh_closest(
         }
     }
     return found;
+}
+
+bool xpbd_bvh_closest(
+    float3 query,
+    float max_distance,
+    StructuredBuffer<float4> bounds,
+    StructuredBuffer<uint4> topology,
+    StructuredBuffer<uint4> triangles,
+    StructuredBuffer<float4> vertices,
+    StructuredBuffer<float4> previous_vertices,
+    StructuredBuffer<float4> surface_velocity,
+    StructuredBuffer<float4> collider_props,
+    StructuredBuffer<uint> triangle_open_masks,
+    StructuredBuffer<float4> pseudo_normals,
+    StructuredBuffer<uint> component_host_masks,
+    uint node_count,
+    out XpbdBvhHit hit
+) {
+    return xpbd_bvh_closest_at_pose(query, max_distance, bounds, topology, triangles, vertices,
+        previous_vertices, surface_velocity, collider_props, triangle_open_masks, pseudo_normals,
+        component_host_masks, node_count, pseudo_normals, 1.0, 0.0, false, hit);
 }

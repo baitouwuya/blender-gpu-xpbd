@@ -23,6 +23,7 @@ from gpu_xpbd_cloth.core.extractor import (  # noqa: E402
     transform_points,
 )
 from gpu_xpbd_cloth.core.hair_guides import (  # noqa: E402
+    ATTR_COHERENT_GROUP,
     ATTR_HAIR_BIND_U,
     build_hair_guide_binding,
     sample_guide_local_from_curves_points,
@@ -453,6 +454,39 @@ def test_external_and_invalidation():
     print("[PASS] external donor lock namespace, authored stations, smooth pins, and cache invalidation")
 
 
+def test_coherent_groups():
+    u = np.linspace(0, 1, 17, dtype=np.float32)
+    guides = np.zeros((3, len(u), 3), dtype=np.float32)
+    guides[:, :, 0] = np.array([-.015, .02, .10])[:, None]
+    guides[:, :, 2] = -.23 * u
+    donor = new_curves("Braid guide candidates", guides, u, locks=[3, 4, 9])
+    attr(donor.data, ATTR_COHERENT_GROUP, "INT", "CURVE", [1, 1, 0])
+
+    fibers = guides.copy()
+    fibers[:2, :, 0] = .01 * np.cos(4 * np.pi * u)[None] * np.array([[1.0], [-1.0]])
+    fibers[:2, :, 1] = .01 * np.sin(4 * np.pi * u)[None] * np.array([[1.0], [-1.0]])
+    target = new_curves("Cross-lock braid fibers", fibers, u, locks=[3, 4, 9])
+    attr(target.data, ATTR_COHERENT_GROUP, "INT", "CURVE", [1, 1, 0])
+    binding = dynamics(target, guide_points=17, pins=2)
+    target.gpuxpbd.guide_curves_object = donor
+    data = extract(target)
+    gb = data.guide_binding
+    assert gb.uses_external_source and gb.num_guides == 2
+    assert gb.curve_g0[0] == gb.curve_g0[1] != gb.curve_g0[2]
+    np.testing.assert_array_equal(gb.curve_w0, [1, 1, 1])
+    np.testing.assert_array_equal(gb.curve_w1 + gb.curve_w2, [0, 0, 0])
+    carrier = attach(target, binding, data)
+    assert_positions(read_positions(target), fibers.reshape(-1, 3), "coherent bind pose")
+    live = data.rest_world_pos.copy().reshape(-1, gb.guide_points, 3)
+    live[gb.curve_g0[0] // gb.guide_points, :, 1] += .08 * u**2
+    gn.update_gn_carrier_frame(carrier, live.reshape(-1, 3))
+    deformed = read_positions(target).reshape(fibers.shape)
+    np.testing.assert_allclose(np.linalg.norm(deformed[0] - deformed[1], axis=-1), .02, atol=1e-5)
+    assert np.linalg.norm((deformed - fibers)[0, -1]) > .06
+    assert_positions(deformed[2], fibers[2], "loose lock independent of braid motion")
+    print("[PASS] one external guide across braid locks, fixed cross-section under bending")
+
+
 def test_schema_migration():
     assert gn.HAIR_GN_SCHEMA_VERSION == 11 and gn.ATTR_HAIR_BIND_U == ATTR_HAIR_BIND_U
     roots = np.linspace(-.04, .04, 65, dtype=np.float32)
@@ -554,6 +588,7 @@ def main():
     test_coil_animated_surface()
     test_dense_dome()
     test_external_and_invalidation()
+    test_coherent_groups()
     test_schema_migration()
     print("=== ALL BLENDER 5.3 HAIR GUIDE PROXY TESTS PASSED ===")
 

@@ -139,6 +139,8 @@ class XpbdHairDesc(ctypes.Structure):
         ("tether_stiffness", ctypes.c_float),
         ("air_drag", ctypes.c_float),
         ("air_lift", ctypes.c_float),
+        ("reserved0", ctypes.c_uint32),
+        ("linear_damping", ctypes.c_float),
     ]
 
 
@@ -454,7 +456,7 @@ def test_abi_and_runtime_deps(lib: ctypes.CDLL) -> None:
     expected_sizes = {
         XpbdWorldDesc: 48,
         XpbdClothDesc: 192,
-        XpbdHairDesc: 136,
+        XpbdHairDesc: 144,
         XpbdFluidEmitterSample: 32,
         XpbdFluidOutflow: 56,
         XpbdFluidDesc: 136,

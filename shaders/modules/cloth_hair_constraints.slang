@@ -7,7 +7,7 @@
 [[vk::binding(3, 0)]] StructuredBuffer<float4> constraint_props;
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> constraint_flags;
 [[vk::binding(5, 0)]] RWStructuredBuffer<float> constraint_lambdas;
-[[vk::binding(6, 0)]] StructuredBuffer<float4> pin_targets;
+[[vk::binding(6, 0)]] StructuredBuffer<float4> particle_reference;
 
 bool cloth_hair_constraint_active(uint flags) {
     return (flags & 1u) != 0u && (flags & 4u) == 0u;
@@ -36,7 +36,7 @@ void cloth_hair_solve_distance(uint3 dispatch_id : SV_DispatchThreadID) {
     float denom = w0 + w1 + alpha;
     if (denom <= 1e-12) return;
     float lambda = constraint_lambdas[c];
-    float damping = max(0.0, constraint_props[c].y + cloth_hair_params.damping);
+    float damping = max(0.0, constraint_props[c].y + cloth_hair_params.constraint_damping);
     float d_lambda = (-C - alpha * lambda) / (denom + damping * cloth_hair_params.inv_dt);
     constraint_lambdas[c] = lambda + d_lambda;
     float3 correction = delta / length_delta * d_lambda;
@@ -79,7 +79,13 @@ void cloth_hair_solve_bend(uint3 dispatch_id : SV_DispatchThreadID) {
         float alpha = max(0.0, constraint_props[c].x) * cloth_hair_params.inv_dt * cloth_hair_params.inv_dt;
         if (denom + alpha <= 1e-12) return;
         float lambda = constraint_lambdas[c];
-        float d_lambda = (-C - alpha * lambda) / (denom + alpha);
+        // Damp the bend rate measured from the immutable start of this substep.
+        // gamma = 2*zeta*sqrt(alpha / effective_inverse_mass), with zeta = 0.7.
+        float gamma = 1.4 * sqrt(alpha / denom);
+        float rate_step = dot(g0, p0.xyz - particle_reference[ids.x].xyz)
+                        + dot(g1, p1.xyz - particle_reference[ids.y].xyz)
+                        + dot(g2, p2.xyz - particle_reference[ids.z].xyz);
+        float d_lambda = (-C - alpha * lambda - gamma * rate_step) / ((1.0 + gamma) * denom + alpha);
         constraint_lambdas[c] = lambda + d_lambda;
         if (w0 > 0.0) particle_predicted[ids.x] = float4(p0.xyz + g0 * (w0 * d_lambda), p0.w);
         if (w1 > 0.0) particle_predicted[ids.y] = float4(p1.xyz + g1 * (w1 * d_lambda), p1.w);
@@ -140,8 +146,10 @@ void cloth_hair_solve_pins_lra(uint3 dispatch_id : SV_DispatchThreadID) {
     uint local_index = dispatch_id.x;
     if (local_index >= cloth_hair_params.particle_count) return;
     uint i = cloth_hair_params.particle_offset + local_index;
-    float4 target = pin_targets[i];
+    float4 target = particle_reference[i];
     float weight = saturate(target.w);
+    if (cloth_hair_params.phase_mask == 2u &&
+        (cloth_hair_params.flags & XPBD_HAIR_COMPLIANT_PIN) != 0u && weight < 0.999f) return;
     if (weight <= 0.0) return;
     float4 p = particle_predicted[i];
     if ((cloth_hair_params.flags & 32u) != 0u || weight >= 0.999) {

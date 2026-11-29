@@ -32,6 +32,7 @@ from .extractor import (
     extract_vertex_group_weights,
     is_rna_alive,
     sample_cloth_skinned_world_positions,
+    sample_cloth_skinned_world_positions_ex,
     suspend_post_cloth_state,
     transform_points,
     world_to_local_points,
@@ -82,6 +83,7 @@ from .world_binding import (
     XPBD_HAIR_FLAG_ENABLE_GROUND,
     XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION,
     XPBD_HAIR_FLAG_ENABLE_TETHER,
+    XPBD_HAIR_FLAG_COMPLIANT_PINS,
     XPBD_HAIR_COSSERAT_FLAG_ENABLE,
     XPBD_HAIR_COSSERAT_FLAG_USE_INITIAL_ORIENTATIONS,
     XPBD_HAIR_COSSERAT_FLAG_USE_REST_DARBOUX,
@@ -321,29 +323,6 @@ def _compute_world_fluid_bounds(
     return lo, size
 
 
-def _extract_hair_curves(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    ev = obj.evaluated_get(depsgraph)
-    curves = ev.data
-    n_pts = len(curves.points)
-    if n_pts < 2:
-        raise ValueError(f"Hair object '{obj.name}' has fewer than 2 curve points")
-    raw = np.empty(n_pts * 3, dtype=np.float32)
-    curves.points.foreach_get("position", raw)
-    local_pts = raw.reshape((n_pts, 3))
-    world_pts = transform_points(local_pts, ev.matrix_world)
-
-    offsets = [0]
-    pin_weights = np.zeros(n_pts, dtype=np.float32)
-    pin_roots = max(1, int(obj.gpuxpbd.hair_root_pin_points))
-    for curve in curves.curves:
-        beg = int(curve.first_point_index)
-        cnt = int(curve.points_length)
-        for k in range(min(pin_roots, cnt)):
-            pin_weights[beg + k] = 1.0
-        offsets.append(beg + cnt)
-    return world_pts, local_pts.copy(), np.asarray(offsets, dtype=np.uint32), pin_weights
-
-
 def _extract_collider_mesh_world(obj: bpy.types.Object, depsgraph: bpy.types.Depsgraph) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     ev = obj.evaluated_get(depsgraph)
     me = ev.to_mesh()
@@ -479,17 +458,13 @@ class _ClothRecord:
 class _HairRecord:
     obj: bpy.types.Object
     entity_id: int
-    rest_local_pos: np.ndarray
-    peak_wetness: Optional[np.ndarray] = None
-    last_world_pos: Optional[np.ndarray] = None
-    stability: Optional[StabilityMonitor] = None
-    stability_report: Optional[BakeStabilityReport] = None
-    gn_binding: Optional[object] = None
-    gn_carrier: Optional[bpy.types.Object] = None
+    mesh_data: ClothMeshData
+    gn_binding: object
+    gn_carrier: bpy.types.Object
+    pin_targets: np.ndarray
+    last_mw: np.ndarray
     writer: Optional[Pc2StreamWriter] = None
     pc2_path: Optional[Path] = None
-    guide_binding: Optional[object] = None
-    hair_stage: Optional[object] = None
 
 
 @dataclass
@@ -799,7 +774,23 @@ class XPBDWorldSession:
                 fluid_capacity = init_n
 
         est_cloth_pts = sum(len(o.data.vertices) for o in roster["CLOTH"])
-        est_hair_pts = sum(len(o.data.points) for o in roster["HAIR"])
+        from ..geonodes import (
+            ensure_curves_cache_modifier, ensure_gn_carrier_object, find_hair_stage,
+            resolve_gn_cloth_settings, retire_hair_cache, update_gn_carrier_frame,
+        )
+
+        # Extract the same post-modifier guide proxy used by GN timeline
+        # playback, before sizing the world buffers or publishing carriers.
+        hair_inputs = []
+        for obj in roster["HAIR"]:
+            binding = find_hair_stage(obj)
+            if binding is None:
+                ensure_curves_cache_modifier(obj)
+                binding = find_hair_stage(obj)
+            if binding is None:
+                raise RuntimeError(f"Could not create a Hair Dynamics boundary for '{obj.name}'")
+            hair_inputs.append((obj, binding, extract_cloth_topology(obj, depsgraph)))
+        est_hair_pts = sum(len(data.rest_world_pos) for _, _, data in hair_inputs)
         est_soft_pts = sum(len(o.data.vertices) for o in roster["SOFT_BODY"])
         est_cloth_pts += est_hair_pts + est_soft_pts
         init_cap = max(256, est_cloth_pts + fluid_capacity)
@@ -1105,36 +1096,45 @@ class XPBDWorldSession:
             self.cloths.append(rec)
             self._cloth_by_obj_ptr[obj.as_pointer()] = rec
 
-        # 3. Register Hair Curves
-        for h_idx, obj in enumerate(roster["HAIR"]):
+        # 3. Register Hair Curves, using the guide proxy when requested.
+        for h_idx, (obj, binding, data) in enumerate(hair_inputs):
             cfg = obj.gpuxpbd
-            world_pts, local_pts, offsets, pin_w = _extract_hair_curves(obj, depsgraph)
-            hflags = 0
-            if cfg.enable_self_collision:
+            settings = resolve_gn_cloth_settings(binding, data.gn_raw_stretch, data.gn_raw_bend,
+                data.gn_raw_friction, data.gn_raw_radius, data.gn_raw_mass, data.gn_raw_shrink)
+            world_pts = data.rest_world_pos
+            pin_w = data.pin_weights
+            gb = data.guide_binding
+            offsets = np.arange(0, len(world_pts) + gb.guide_points, gb.guide_points,
+                                dtype=np.uint32) if gb is not None else None
+            hflags = XPBD_HAIR_FLAG_COMPLIANT_PINS
+            if settings.enable_self_collision:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION
-            if cfg.enable_body_collision:
+            if settings.enable_body_collision:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION
-            if cfg.enable_ground:
+            if settings.enable_ground:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_GROUND
-            if cfg.enable_tether:
+            if settings.enable_tether:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_TETHER
+            segments = np.ascontiguousarray(data.triangles[:, :2], dtype=np.uint32) if offsets is None else None
             eid = self.client.add_hair(
-                positions_xyz=world_pts,
-                strand_offsets=offsets,
-                pin_weights=pin_w,
-                flags=hflags,
-                material_id=100 + h_idx,
-                root_stiffness=float(cfg.hair_root_stiffness),
-                shape_retention=float(cfg.hair_shape_retention),
-                tip_taper=float(cfg.hair_tip_taper),
-                self_collision_radius=float(cfg.cloth_thickness),
-                friction=float(cfg.body_friction),
-                thickness=float(cfg.cloth_thickness),
-                constraint_damping=float(cfg.constraint_damping),
-                tether_max_scale=float(cfg.tether_max_scale),
-                tether_stiffness=float(cfg.tether_stiffness),
+                positions_xyz=world_pts, strand_offsets=offsets, segment_indices=segments,
+                pin_weights=pin_w, flags=hflags, material_id=100 + h_idx,
+                root_stiffness=float(settings.hair_root_stiffness),
+                shape_retention=float(settings.hair_shape_retention),
+                tip_taper=float(settings.hair_tip_taper),
+                self_collision_radius=float(settings.cloth_thickness),
+                friction=float(settings.friction), thickness=float(settings.cloth_thickness),
+                linear_damping=float(settings.damping),
+                constraint_damping=float(settings.constraint_damping),
+                tether_max_scale=float(settings.tether_max_scale),
+                tether_stiffness=float(settings.tether_stiffness),
+                air_drag=float(settings.air_drag) if settings.enable_wind else 0.0,
+                air_lift=float(settings.air_lift) if settings.enable_wind else 0.0,
             )
             if bool(getattr(cfg, "hair_enable_cosserat", False)) and (self.phase3_caps & XPBD_CAP_COSSERAT_HAIR):
+                if offsets is None:
+                    breaks = np.flatnonzero(np.diff(segments[:, 0]) != 1) + 1
+                    offsets = np.concatenate(([0], segments[breaks, 0], [len(world_pts)])).astype(np.uint32)
                 cos_state = compute_cosserat_initial_state(world_pts, offsets)
                 cos_cfg = XpbdHairCosseratConfig()
                 cos_cfg.flags = (
@@ -1157,14 +1157,23 @@ class XPBDWorldSession:
                 cos_state.orientations_xyzw = orient_flat.reshape((-1, 4))
                 cos_state.rest_darboux_xyz = rest_flat.reshape((-1, 3))
                 self._cosserat.append(_CosseratRecord(entity_id=eid, state=cos_state))
-            self.hairs.append(
-                _HairRecord(
-                    obj=obj,
-                    entity_id=eid,
-                    rest_local_pos=local_pts,
-                    peak_wetness=np.zeros(world_pts.shape[0], dtype=np.float32),
-                )
-            )
+            retire_hair_cache(binding)
+            carrier = ensure_gn_carrier_object(self.scene, obj, world_pts, data.triangles,
+                                               binding, gb, data.hair_stage)
+            update_gn_carrier_frame(carrier, world_pts)
+            binding.ensure_cache_active(True)
+            pins = np.empty((len(world_pts), 4), dtype=np.float32)
+            pins[:, :3] = world_pts
+            pins[:, 3] = pin_w
+            cfg.stat_sim_verts = len(world_pts)
+            record = _HairRecord(obj, eid, data, binding, carrier, pins,
+                                 np.asarray(obj.matrix_world, dtype=np.float32).copy())
+            self.hairs.append(record)
+            if self.mode == "BAKE":
+                path = cfg.custom_cache_path.strip()
+                record.pc2_path = Path(bpy.path.abspath(path)) if path else default_cache_path_for_object(obj)
+                record.writer = Pc2StreamWriter(record.pc2_path, len(world_pts), self.first)
+                record.writer.append_frame(world_pts)
 
         # 4. Register Fluid Domain
         if has_fluid and fluid_pts_world is not None:
@@ -1299,6 +1308,19 @@ class XPBDWorldSession:
                 targets[:, :3] = skinned
                 targets[:, 3] = rec.mesh_data.pin_weights
                 self.client.update_pins(rec.entity_id, targets)
+
+        for rec in self.hairs:
+            if not is_rna_alive(rec.obj):
+                continue
+            data = rec.mesh_data
+            pin_positions, moved = sample_cloth_skinned_world_positions_ex(
+                rec.obj, depsgraph, data.base_local_pos, data.has_pre_deformers,
+                out=np.ascontiguousarray(rec.pin_targets[:, :3]), last_mw=rec.last_mw,
+                guide_binding=data.guide_binding, hair_stage=data.hair_stage,
+            )
+            if moved:
+                rec.pin_targets[:, :3] = pin_positions
+                self.client.update_pins(rec.entity_id, rec.pin_targets)
 
         # Update soft-body pin targets from the evaluated mesh when a pin
         # group is present.  Re-extraction is intentional: animated modifiers
@@ -1474,24 +1496,24 @@ class XPBDWorldSession:
         for srec in self.soft_bodies:
             self._sync_soft_body_output(srec)
 
-        # 2. Sync Hair outputs
-        for hrec in self.hairs:
-            if not is_rna_alive(hrec.obj):
+        # 2. Stream the native hair guide output to its GN carrier.
+        from ..geonodes import update_gn_carrier_frame
+
+        for rec in self.hairs:
+            if not is_rna_alive(rec.obj):
                 continue
-            world_pos = self.client.read_render_positions(hrec.entity_id)
-            local_pos = world_to_local_points(world_pos, hrec.obj.matrix_world)
-            wet = self.client.read_wetness(hrec.entity_id)
-            if wet is not None and wet.size == hrec.rest_local_pos.shape[0]:
-                if hrec.peak_wetness is None:
-                    hrec.peak_wetness = wet.copy()
-                else:
-                    np.maximum(hrec.peak_wetness, wet, out=hrec.peak_wetness)
+            world_pos = self.client.read_render_positions(rec.entity_id)
+            if rec.writer is not None:
+                rec.writer.append_frame(world_pos)
+            else:
+                update_gn_carrier_frame(rec.gn_carrier, world_pos)
+            wet = self.client.read_wetness(rec.entity_id)
+            if wet is not None and wet.size:
                 max_wet = max(max_wet, float(wet.max(initial=0.0)))
-                _set_point_float_attribute(hrec.obj.data, WETNESS_ATTR_NAME, wet)
-            curves = hrec.obj.data
-            if len(curves.points) == local_pos.shape[0]:
-                curves.points.foreach_set("position", local_pos.ravel())
-                hrec.obj.update_tag()
+                # The proxy wetness belongs to the carrier, with the same
+                # ordering as the native guide positions.
+                if wet.size == len(rec.gn_carrier.data.vertices):
+                    _set_point_float_attribute(rec.gn_carrier.data, WETNESS_ATTR_NAME, wet)
 
         # 3. Sync Fluid outputs
         if self.fluid is not None:
@@ -1594,6 +1616,17 @@ class XPBDWorldSession:
                 if rec.peak_wetness is not None:
                     _set_point_float_attribute(rec.obj.data, WETNESS_ATTR_NAME, rec.peak_wetness)
 
+        for rec in self.hairs:
+            if rec.writer is None or rec.pc2_path is None:
+                continue
+            rec.writer.close()
+            rec.writer = None
+            mod = ensure_mesh_cache_modifier(rec.gn_carrier, rec.pc2_path, self.first)
+            if bpy.data.is_saved and bpy.data.filepath and rec.pc2_path.drive == Path(bpy.data.filepath).drive:
+                mod.filepath = bpy.path.relpath(str(rec.pc2_path))
+            rec.gn_binding.ensure_cache_active(True)
+            rec.obj.gpuxpbd.stat_baked_frames = int(self.done)
+
         # 2. Finalize Fluid .pc2 cache + OpenVDB Liquid Display modifier
         if self.fluid is not None:
             frec = self.fluid
@@ -1675,11 +1708,6 @@ class XPBDWorldSession:
                     if len(me.vertices) == rec.rest_local_pos.shape[0]:
                         me.vertices.foreach_set("co", rec.rest_local_pos.ravel())
                         me.update()
-            for hrec in self.hairs:
-                if is_rna_alive(hrec.obj):
-                    curves = hrec.obj.data
-                    if len(curves.points) == hrec.rest_local_pos.shape[0]:
-                        curves.points.foreach_set("position", hrec.rest_local_pos.ravel())
             for srec in self.soft_bodies:
                 if is_rna_alive(srec.obj) and len(srec.obj.data.vertices) == srec.rest_local_pos.shape[0]:
                     srec.obj.data.vertices.foreach_set("co", srec.rest_local_pos.ravel())
@@ -1699,6 +1727,14 @@ class XPBDWorldSession:
                     rec.writer = None
             if self.mode == "BAKE" and not self.published and rec.pc2_path is not None:
                 rec.pc2_path.unlink(missing_ok=True)
+        for rec in self.hairs:
+            if rec.writer is not None:
+                rec.writer.close()
+                rec.writer = None
+            if not self.published and (self.mode == "BAKE" or restore_live):
+                if rec.pc2_path is not None:
+                    rec.pc2_path.unlink(missing_ok=True)
+                rec.gn_binding.ensure_cache_active(False)
         if self.fluid is not None:
             if self.fluid.writer is not None:
                 try:
@@ -1727,6 +1763,14 @@ def free_unified_world_bake(scene: bpy.types.Scene) -> int:
             removed += 1
             continue
         cfg = getattr(obj, "gpuxpbd", None)
+        if cfg is not None and cfg.role == "HAIR":
+            from ..geonodes import find_hair_stage, retire_hair_cache
+
+            binding = find_hair_stage(obj, include_disabled=True)
+            if binding is not None and binding.has_baked_pc2_modifier():
+                retire_hair_cache(binding, delete_file=True)
+                cfg.stat_baked_frames = 0
+                removed += 1
         if cfg is not None and cfg.role == "CLOTH":
             if obj.modifiers.get(CACHE_MODIFIER_NAME) is not None:
                 remove_mesh_cache_modifier(obj, delete_file=True)

@@ -16,6 +16,7 @@
 [[vk::binding(11, 0)]] StructuredBuffer<uint> bvh_open_masks;
 [[vk::binding(12, 0)]] StructuredBuffer<float4> bvh_pseudo_normals;
 [[vk::binding(13, 0)]] StructuredBuffer<uint> bvh_component_masks;
+[[vk::binding(14, 0)]] StructuredBuffer<float4> bvh_previous_normals;
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -31,16 +32,27 @@ void cloth_hair_solve_collision(uint3 dispatch_id : SV_DispatchThreadID) {
     if ((cloth_hair_params.flags & 2u) != 0u && cloth_hair_params.bvh_node_count > 0u) {
         XpbdBvhHit hit;
         float reach = max(1e-6, cloth_hair_params.thickness + 0.001);
-        if (xpbd_bvh_closest(p.xyz, max(0.25, reach * 8.0), bvh_bounds, bvh_topology, bvh_triangles, bvh_vertices, bvh_previous_vertices, bvh_surface_velocity, bvh_props, bvh_open_masks, bvh_pseudo_normals, bvh_component_masks, cloth_hair_params.bvh_node_count, hit)) {
+        bool hair = cloth_hair_params.phase_mask == 2u;
+        float pose = hair ? cloth_hair_params.pin_target_fraction : 1.0;
+        float inv_frame_dt = hair ? cloth_hair_params.pin_target_inv_frame_dt : 0.0;
+        if (xpbd_bvh_closest_at_pose(p.xyz, max(0.25, reach * 8.0), bvh_bounds, bvh_topology,
+                bvh_triangles, bvh_vertices, bvh_previous_vertices, bvh_surface_velocity, bvh_props,
+                bvh_open_masks, bvh_pseudo_normals, bvh_component_masks, cloth_hair_params.bvh_node_count,
+                bvh_previous_normals, pose, inv_frame_dt, hair, hit)) {
             float margin = max(reach, hit.margin + cloth_hair_params.thickness);
             float signed_distance = dot(p.xyz - hit.point, hit.normal);
             if (signed_distance < margin) {
-                p.xyz += hit.normal * min(margin - signed_distance, max(0.05, cloth_hair_params.thickness * 8.0));
+                float correction = min(margin - signed_distance, max(0.05, cloth_hair_params.thickness * 8.0));
+                p.xyz += hit.normal * correction;
+                // Friction acts only at contact. Use the remaining displacement
+                // after earlier iterations and bound it by the normal correction.
+                float3 relative = p.xyz - particle_positions[i].xyz - hit.surface_velocity * cloth_hair_params.dt;
+                float3 tangent = relative - hit.normal * dot(relative, hit.normal);
+                float tangent_length = length(tangent);
+                if (tangent_length > 1e-8) {
+                    p.xyz -= tangent * min(1.0, hit.friction * correction / tangent_length);
+                }
             }
-            float3 v = particle_velocities[i].xyz;
-            float3 relative = v - hit.surface_velocity;
-            float3 tangent = relative - hit.normal * dot(relative, hit.normal);
-            p.xyz -= tangent * saturate(hit.friction * cloth_hair_params.dt);
         }
     }
     particle_predicted[i] = p;

@@ -31,16 +31,16 @@ struct ClothHairParamsHost {
     uint32_t render_offset = 0;
     uint32_t flags = 0;
     uint32_t phase_mask = 0;
-    uint32_t reserved0 = 0;
+    float velocity_damping = 0.0f;
     float dt = 0.0f;
     float inv_dt = 0.0f;
     float time = 0.0f;
     float compliance = 0.0f;
-    float damping = 0.0f;
-    float friction = 0.0f;
+    float constraint_damping = 0.0f;
+    float pin_target_inv_frame_dt = 0.0f;
     float thickness = 0.0035f;
     float ground_z = 0.0f;
-    float ground_friction = 0.0f;
+    float pin_target_fraction = 1.0f;
     float tether_max_scale = 1.0f;
     float tether_stiffness = 0.0f;
     float volume_compliance = -1.0f;
@@ -54,6 +54,8 @@ struct ClothHairParamsHost {
     uint32_t bvh_node_count = 0;
 };
 static_assert(sizeof(ClothHairParamsHost) == 128);
+static_assert(offsetof(ClothHairParamsHost, velocity_damping) == 44);
+static_assert(offsetof(ClothHairParamsHost, constraint_damping) == 64);
 
 struct PreparedClothHair {
     PreparedClothTopology topology;
@@ -109,11 +111,11 @@ struct ClothHairEntityState {
     float bend_compliance = 1e-4f;
     float sew_compliance = 1e-5f;
     float pin_compliance = 1e-5f;
-    float damping = 0.0f;
+    float constraint_damping = 0.0f;
+    float velocity_damping = 0.0f;
     float friction = 0.0f;
     float thickness = 0.0035f;
     float ground_z = 0.0f;
-    float ground_friction = 0.0f;
     float tether_max_scale = 1.0f;
     float tether_stiffness = 0.0f;
     float volume_compliance = -1.0f;
@@ -208,6 +210,7 @@ private:
     rhi::RhiBuffer tear_upload_{};
     rhi::RhiBuffer triangle_indices_{};
     rhi::RhiBuffer vertex_maps_{};
+    rhi::RhiBuffer previous_hair_pins_{}, substep_hair_pins_{};
     rhi::RhiBuffer render_to_sim_{};
     rhi::RhiBuffer render_positions_{};
     rhi::RhiBuffer residual_error_{};
@@ -236,6 +239,7 @@ private:
     uint32_t render_capacity_ = 0;
     uint32_t triangle_capacity_ = 0;
     uint32_t map_capacity_ = 0;
+    uint32_t previous_hair_pin_capacity_ = 0, substep_hair_pin_capacity_ = 0;
     uint32_t residual_sim_capacity_ = 0;
     uint32_t volume_gradient_capacity_ = 0;
     uint32_t field_data_capacity_ = 0;
@@ -245,6 +249,7 @@ private:
     uint32_t self_hash_block_capacity_ = 0;
     float self_hash_inv_cell_size_ = 0.0f;
 
+    bool ensure_hair_pin_buffers(std::string& err);
     bool ensure_module_buffers(std::string& err, uint32_t render_slots = 0);
     bool dispatch_rods(const ClothHairEntityState&, uint32_t kernel, uint32_t color, float dt, std::string&);
     bool initialize_tearing(ClothHairEntityState&, std::string&);

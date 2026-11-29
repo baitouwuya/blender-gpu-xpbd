@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 STATUS_OK = 0
 
 BUFFER_POS = 1
+BUFFER_PREV_POS = 2
+BUFFER_PRED_POS = 3
+BUFFER_VEL = 4
 BUFFER_RENDER_POS = 10
 BUFFER_RESIDUAL_ERROR = 11
 
@@ -117,6 +120,8 @@ class HairDesc(ctypes.Structure):
         ("tether_stiffness", ctypes.c_float),
         ("air_drag", ctypes.c_float),
         ("air_lift", ctypes.c_float),
+        ("reserved0", ctypes.c_uint32),
+        ("linear_damping", ctypes.c_float),
     ]
 
 
@@ -198,6 +203,8 @@ def load_library() -> ctypes.CDLL:
     lib.xpbd_add_cloth.restype = ctypes.c_uint32
     lib.xpbd_add_hair.argtypes = [ctypes.c_uint64, ctypes.POINTER(HairDesc)]
     lib.xpbd_add_hair.restype = ctypes.c_uint32
+    lib.xpbd_update_pins.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32]
+    lib.xpbd_update_pins.restype = ctypes.c_int32
     lib.xpbd_remove_entity.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
     lib.xpbd_remove_entity.restype = ctypes.c_int32
     lib.xpbd_add_collider.argtypes = [ctypes.c_uint64, ctypes.POINTER(ColliderDesc)]
@@ -368,6 +375,7 @@ def make_hair_desc() -> tuple[HairDesc, list[ctypes.Array]]:
     d.tether_stiffness = 0.7
     d.air_drag = 0.1
     d.air_lift = 0.05
+    d.linear_damping = 1.25
     return d, [positions, inverse, offsets, segments, pins, radii]
 
 
@@ -586,6 +594,130 @@ def test_hair(lib: ctypes.CDLL, backend: int) -> None:
         lib.xpbd_world_destroy(world)
 
 
+def test_hair_velocity_decay(lib: ctypes.CDLL, backend: int) -> None:
+    # In rigid translation every distance residual vanishes. Only velocity
+    # damping may change the translation speed, including for a legacy caller.
+    dt, substeps, speed = 1.0 / 30.0, 12, 2.0
+    legacy_size = 136
+    assert ctypes.sizeof(HairDesc) == 144 and HairDesc.linear_damping.offset == legacy_size
+    for constraint, linear, legacy in ((0.03, 1.45, False), (1.45, 0.0, False), (1.45, 0.0, True)):
+        world = create_world(lib, backend, gravity=(0.0, 0.0, 0.0))
+        try:
+            desc, _keep = make_hair_desc()
+            desc.flags = 0
+            desc.inverse_masses = (ctypes.c_float * 6)(*([1.0] * 6))
+            desc.pin_weights = (ctypes.c_float * 6)()
+            desc.velocities_xyz = (ctypes.c_float * 18)(*([speed, 0.0, 0.0] * 6))
+            desc.constraint_damping = constraint
+            desc.linear_damping = linear
+            if legacy:
+                desc.struct_size = legacy_size
+                raw = (ctypes.c_uint64 * (legacy_size // 8)).from_buffer_copy(bytes(desc)[:legacy_size])
+                pointer = ctypes.cast(raw, ctypes.POINTER(HairDesc))
+            else:
+                pointer = ctypes.pointer(desc)
+            entity = lib.xpbd_add_hair(world, pointer)
+            assert entity, last_error(lib)
+            step(lib, world, dt=dt, substeps=substeps)
+            velocities = read_float4(lib, world, entity, BUFFER_VEL)
+            expected = speed * (1.0 - (constraint if legacy else linear) * dt / substeps) ** substeps
+            assert max(math.dist(v[:3], (expected, 0.0, 0.0)) for v in velocities) < 3e-4, (
+                backend, constraint, linear, legacy, expected, velocities,
+            )
+        finally:
+            lib.xpbd_world_destroy(world)
+    print(f"[PASS] backend={backend} independent hair velocity decay and 136-byte descriptor")
+
+
+def test_moving_hair_pin(lib: ctypes.CDLL, backend: int) -> None:
+    world = create_world(lib, backend, gravity=(0.0, 0.0, 0.0))
+    try:
+        plane_z = 0.79
+        add_plane(lib, world, z=plane_z)
+        desc, _keep = make_hair_desc()
+        desc.flags = CLOTH_BODY | CLOTH_HARD_PINS
+        desc.pin_weights = (ctypes.c_float * 6)(0.5, 0, 0, 1, 0, 0)
+        desc.inverse_masses = (ctypes.c_float * 6)(*([1.0] * 6))
+        desc.linear_damping = 0.0
+        entity = lib.xpbd_add_hair(world, ctypes.byref(desc))
+        assert entity, last_error(lib)
+        base_inverse_mass = read_float4(lib, world, entity, BUFFER_POS)[0][3]
+        assert base_inverse_mass > 0.0
+        dt, substeps = 1.0 / 24.0, 12
+        # The left root moves inside the collider. The collider still acts on free
+        # particles. The root must reach the target along a linear substep path.
+        targets = (ctypes.c_float * 24)(*(
+            component for i in range(6)
+            for component in (desc.positions_xyz[3 * i], 0.0,
+                              0.795 if i == 0 else desc.positions_xyz[3 * i + 2],
+                              desc.pin_weights[i])
+        ))
+        assert lib.xpbd_update_pins(world, entity, targets, 6) == STATUS_OK, last_error(lib)
+        step(lib, world, dt=dt, substeps=substeps)
+        pos = read_float4(lib, world, entity, BUFFER_POS)
+        pred = read_float4(lib, world, entity, BUFFER_PRED_POS)
+        prev = read_float4(lib, world, entity, BUFFER_PREV_POS)
+        assert math.dist(pos[0][:3], targets[:3]) < 1e-6, pos[0]
+        assert abs(prev[0][2] - (0.795 + (1.50 - 0.795) / substeps)) < 1e-6, prev[0]
+        assert pred[0][3] == 0.0 and pos[0][3] == base_inverse_mass, (pred[0], pos[0])
+        assert pos[5][2] >= plane_z + 0.02, pos[5]
+        # Releasing the root restores its dynamic inverse mass without a reset.
+        targets[3] = 0.0
+        assert lib.xpbd_update_pins(world, entity, targets, 6) == STATUS_OK, last_error(lib)
+        step(lib, world, dt=dt, substeps=substeps)
+        assert read_float4(lib, world, entity, BUFFER_PRED_POS)[0][3] == base_inverse_mass
+        print(f"[PASS] backend={backend} moving hard hair root, collider and pin release")
+    finally:
+        lib.xpbd_world_destroy(world)
+
+
+def test_hair_swept_collider(lib: ctypes.CDLL, backend: int) -> None:
+    # Inside a watertight collider, collision must resolve to the outside,
+    # independent of source winding. A moving collider must also interact
+    # along its path, including when it starts/ends clear of the strand.
+    points = (ctypes.c_float * 3)(0.0, 0.0, 0.0)
+    indices = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+               1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+    local = [(-.1, -.1, -.1), (.1, -.1, -.1), (.1, .1, -.1), (-.1, .1, -.1),
+             (-.1, -.1, .1), (.1, -.1, .1), (.1, .1, .1), (-.1, .1, .1)]
+
+    def vertices(x, z):
+        return (ctypes.c_float * 24)(*(d for a, b, c in local for d in (a+x, b, c+z)))
+
+    for invert, sweep in ((False, False), (True, False), (False, True)):
+        world = create_world(lib, backend, gravity=(0.0, 0.0, 0.0))
+        try:
+            tris = indices[:]
+            if invert:
+                tris[1::3], tris[2::3] = tris[2::3], tris[1::3]
+            start_x, z = (-.3, -.096) if sweep else (0.0, -.096)
+            body = ColliderDesc()
+            body.struct_size = ctypes.sizeof(body)
+            body.type = 1
+            body.vertex_count = 8
+            body.vertices_xyz = vertices(start_x, z)
+            body.triangle_count = len(tris) // 3
+            body.triangle_indices = (ctypes.c_uint32 * len(tris))(*tris)
+            collider = lib.xpbd_add_collider(world, ctypes.byref(body))
+            assert collider, last_error(lib)
+            desc = HairDesc()
+            desc.struct_size = ctypes.sizeof(HairDesc)
+            desc.flags = CLOTH_BODY
+            desc.point_count = 1
+            desc.positions_xyz = points
+            desc.thickness = 0.001
+            hair = lib.xpbd_add_hair(world, ctypes.byref(desc))
+            assert hair, last_error(lib)
+            if sweep:
+                assert lib.xpbd_update_collider_mesh(world, collider, vertices(.3, z), 8) == STATUS_OK
+            step(lib, world, dt=1.0 / 30.0, substeps=12)
+            pos = read_float4(lib, world, hair, BUFFER_POS)[0]
+            assert pos[2] >= 0.0049, (backend, invert, sweep, pos)
+        finally:
+            lib.xpbd_world_destroy(world)
+    print(f"[PASS] backend={backend} hair contact across animated collider sweep and both closed windings")
+
+
 def test_counting_sort() -> None:
     source = (ROOT / "native" / "core" / "counting_sort_grid.h").read_text(encoding="utf-8")
     assert "bucket_offsets[i + 1u]" in source and "order[write[keys[i]]++]" in source
@@ -760,6 +892,9 @@ def main() -> int:
         test_force_fields(lib, backend)
         test_sewing_weld_scatter_residual(lib, backend)
         test_hair(lib, backend)
+        test_hair_velocity_decay(lib, backend)
+        test_moving_hair_pin(lib, backend)
+        test_hair_swept_collider(lib, backend)
     if sys.platform == "darwin":
         env = os.environ.copy()
         env["MTL_DEBUG_LAYER"] = "1"

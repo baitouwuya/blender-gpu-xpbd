@@ -16,7 +16,7 @@ bool strain(uint c, out float delta) {
     float3 e = predicted[v.y].xyz - predicted[v.x].xyz;
     float l = length(e);
     delta = 0;
-    if (cloth_hair_params.flags == 0) {
+    if ((cloth_hair_params.flags & 1u) == 0u) {
         delta = l - abs(rest[c].x);
         return true;
     }
@@ -57,8 +57,9 @@ groupshared uint ranks[256];
 void cloth_hair_tear_mark(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint base = cloth_hair_params.render_offset, cap = cloth_hair_params.render_count;
     uint begin = cloth_hair_params.constraint_offset, n = cloth_hair_params.constraint_count;
-    uint blocks=base+2+cap, stage=cloth_hair_params.reserved0;
-    if (stage==1) {
+    uint blocks=base+2+cap;
+    uint stage = cloth_hair_params.flags >> 1;
+    if (stage==1u) {
         if (tid.x != 0) return;
         uint count = flags[base];
         flags[base+1]=count;
@@ -72,14 +73,14 @@ void cloth_hair_tear_mark(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         flags[base]=count; return;
     }
     uint c=begin+tid.x;
-    if(stage==0){
+    if(stage==0u){
         if(flags[base]==cap)return;
         if(lane==0)block_total=0;
         GroupMemoryBarrierWithGroupSync();
         if(tid.x<n){
             float d;
             if ((flags[c]&5u)==1u && strain(c,d)) {
-                if (cloth_hair_params.flags==0)d/=max(1e-6,abs(rest[c].x));
+                if ((cloth_hair_params.flags & 1u) == 0u)d/=max(1e-6,abs(rest[c].x));
                 if(abs(d)>cloth_hair_params.thickness){flags[c]|=16u;InterlockedAdd(block_total,1u);}
             }
         }
