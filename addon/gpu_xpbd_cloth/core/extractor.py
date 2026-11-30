@@ -18,14 +18,18 @@ import numpy as np
 from .hair_guides import (
     ATTR_HAIR_BIND_U,
     ATTR_COHERENT_GROUP,
+    ATTR_TIE_GROUP,
+    ATTR_TIE_INDEX,
+    ATTR_TAIL_BIND_U,
+    ATTR_MOTION_LOCK,
+    ATTR_STRUCTURE_ID,
+    ATTR_STRUCTURE_MOUNT,
     GUIDE_MASK_ATTRIBUTES,
     LOCK_ATTRIBUTES,
     HairGuideBinding,
     HairGuideSource,
     build_hair_guide_binding,
     downsample_point_attr_to_guides,
-    sample_guide_local_from_curves_points,
-    smooth_guide_spines,
 )
 from .pc2_io import CACHE_MODIFIER_NAME, LIVE_SHAPEKEY_NAME, POST_CLOTH_MODIFIER_TYPES
 from .phase3_extractor import (
@@ -299,13 +303,18 @@ def _read_point_float_attr(geo_data, attr_name: str, num_verts: int) -> Optional
     return out
 
 
-def _read_hair_bind_u(curves, label):
-    if ATTR_HAIR_BIND_U not in curves.attributes:
+def _read_station_attr(curves, name, label):
+    if name not in curves.attributes:
         return None
-    stations = _read_point_float_attr(curves, ATTR_HAIR_BIND_U, len(curves.points))
+    stations = _read_point_float_attr(curves, name, len(curves.points))
     if stations is None:
-        raise HairGuideTopologyError(f"'{label}': {ATTR_HAIR_BIND_U} must be a POINT FLOAT attribute.")
+        raise HairGuideTopologyError(f"'{label}': {name} must be a POINT FLOAT attribute.")
     return stations
+
+
+def _read_hair_bind_u(curves, label):
+    tail = _read_station_attr(curves, ATTR_TAIL_BIND_U, label)
+    return tail if tail is not None else _read_station_attr(curves, ATTR_HAIR_BIND_U, label)
 
 
 def _read_hair_cyclic(curves):
@@ -358,13 +367,59 @@ def _read_curve_int_attr(curves: bpy.types.Curves, name: str) -> Optional[np.nda
     return values
 
 
+def _read_motion_labels(curves, name):
+    values = _read_curve_int_attr(curves, name)
+    if values is None and name in curves.attributes:
+        raise HairGuideTopologyError(f"'{curves.name}': '{name}' must be a CURVE INT attribute.")
+    return values
+
+
+def _read_tie_fields(curves, offsets):
+    groups = _read_motion_labels(curves, ATTR_TIE_GROUP)
+    index = _read_motion_labels(curves, ATTR_TIE_INDEX)
+    tail = _read_station_attr(curves, ATTR_TAIL_BIND_U, curves.name)
+    if groups is None and index is None and tail is None:
+        return None, None
+    if groups is None or index is None:
+        raise HairGuideTopologyError(f"'{curves.name}': '{ATTR_TIE_GROUP}' and '{ATTR_TIE_INDEX}' are required together.")
+    tied = groups > 0
+    if (np.any(groups < 0) or np.any(index[~tied] != -1) or np.any(index[tied] <= 0) or
+            np.any(index[tied] >= np.diff(offsets)[tied] - 1)):
+        raise HairGuideTopologyError(f"'{curves.name}': invalid gathered-throat labels or collar indices.")
+    if not np.any(tied):
+        if tail is not None:
+            raise HairGuideTopologyError(f"'{curves.name}': {ATTR_TAIL_BIND_U} requires a tied fiber.")
+        return groups, None
+    base = _read_station_attr(curves, ATTR_HAIR_BIND_U, curves.name)
+    hold = _read_point_float_attr(curves, "xpbd_surface_hold", len(curves.points))
+    count = np.diff(offsets)
+    roots = np.repeat(offsets[:-1], count)
+    curve_indices = np.arange(len(roots)) - roots
+    all_tied = np.repeat(tied, count)
+    prefix = all_tied & (curve_indices <= np.repeat(index, count))
+    if (tail is None or base is None or hold is None or not np.all(np.isfinite(hold[all_tied])) or
+            np.any(tail[~all_tied] != base[~all_tied]) or np.any((tail[all_tied] == 0) != prefix[all_tied]) or
+            np.any(hold[prefix] != 1.0)):
+        raise HairGuideTopologyError(f"'{curves.name}': {ATTR_TAIL_BIND_U} must match loose stations and be zero up to each tied collar with unit xpbd_surface_hold.")
+    return groups, hold
+
+
 def _read_hair_locks(curves: bpy.types.Curves) -> Optional[np.ndarray]:
+    motion = _read_motion_labels(curves, ATTR_MOTION_LOCK)
+    if motion is not None:
+        return motion[:, None]
     # Only discrete authored labels define locks. Continuous surface UVs are not group IDs.
     labels = [values for name in LOCK_ATTRIBUTES if (values := _read_curve_int_attr(curves, name)) is not None]
     return np.column_stack(labels) if labels else None
 
 
 def _read_external_hair_locks(target, source):
+    motion = _read_motion_labels(target, ATTR_MOTION_LOCK)
+    donor_motion = _read_motion_labels(source, ATTR_MOTION_LOCK)
+    if motion is not None or donor_motion is not None:
+        if motion is None or donor_motion is None:
+            raise HairGuideTopologyError(f"External Guide Curves must share '{ATTR_MOTION_LOCK}' labels.")
+        return motion[:, None], donor_motion[:, None]
     # Equal column counts do not mean equal namespaces (e.g. clump_id vs groom_id).
     target_labels, source_labels = [], []
     for name in LOCK_ATTRIBUTES:
@@ -395,11 +450,12 @@ def _read_authored_hair_guides(curves: bpy.types.Curves) -> Tuple[Optional[np.nd
 def hair_binding_fields_digest(curves, label):
     """Ordered inputs to proxy selection and station assignment, independent of pose."""
     h = hashlib.blake2b(digest_size=16)
-    bind_u = _read_hair_bind_u(curves, label)
-    fields = [(ATTR_HAIR_BIND_U, bind_u)]
-    if bind_u is None:
+    base = _read_station_attr(curves, ATTR_HAIR_BIND_U, label)
+    tail = _read_station_attr(curves, ATTR_TAIL_BIND_U, label)
+    fields = [(ATTR_HAIR_BIND_U, base), (ATTR_TAIL_BIND_U, tail)]
+    if base is None and tail is None:
         fields.append(("cyclic", _read_hair_cyclic(curves)))
-    fields.extend((name, _read_curve_int_attr(curves, name)) for name in (*LOCK_ATTRIBUTES, ATTR_COHERENT_GROUP))
+    fields.extend((name, _read_curve_int_attr(curves, name)) for name in (*LOCK_ATTRIBUTES, ATTR_COHERENT_GROUP, ATTR_TIE_GROUP, ATTR_TIE_INDEX, ATTR_MOTION_LOCK, ATTR_STRUCTURE_ID, ATTR_STRUCTURE_MOUNT))
     mask, indices = _read_authored_hair_guides(curves)
     fields.extend((("mask", mask), ("indices", indices)))
     for name, values in fields:
@@ -651,7 +707,7 @@ def _can_reuse_rigid_hair_local(obj, binding, donor) -> bool:
     return True
 
 
-def _fit_rigid_proxy_clearance(obj, binding, profile, stage, gb, pins, matrix):
+def _fit_rigid_proxy_clearance(obj, binding, profile, stage, gb, matrix):
     """Match retained guide rest lengths and targets to a co-moving closed body.
 
     A captured guide chord can cut a closed body even when the source spline
@@ -692,19 +748,55 @@ def _fit_rigid_proxy_clearance(obj, binding, profile, stage, gb, pins, matrix):
     body_margin = float(cfg.collider_margin) if cfg.use_collider_override else 0.008
     clearance = float(profile.cloth_thickness) + max(0.001, body_margin)
     points = gb.guide_rest_world.copy()
+
+    def closest(point):
+        co, normal, _, distance = tree.find_nearest(Vector(point))
+        return normal, distance if (Vector(point) - co).dot(normal) >= 0.0 else -distance
+
+    # The guide proxy is a collision cage. Its root controls can be fitted
+    # along with the free controls because the render roots have their own UV
+    # pins. Commit the same corrected positions to rest and the rigid targets.
     moved = False
-    for i in np.flatnonzero(pins < .999):
-        p = Vector(points[i])
-        for _ in range(4):
-            co, normal, _, distance = tree.find_nearest(p)
-            signed = distance if (p - co).dot(normal) >= 0.0 else -distance
-            if signed >= clearance - 1e-6:
+    for i, point in enumerate(points):
+        p = Vector(point)
+        for _ in range(8):
+            normal, distance = closest(p)
+            if distance >= clearance - 1e-6:
                 break
-            p = co + normal * (clearance + 2e-6)
+            p += normal * (clearance - distance + 2e-6)
             moved = True
+        else:
+            raise ValueError(f"Cannot fit hair guide knot {i} outside collider {body.name!r}")
         points[i] = p
+
+    # A chord with two clear knots can still cross a convex cap. Lift both
+    # ends along the closest supporting normal of its penetrating section.
+    for _ in range(8):
+        failures = 0
+        for i, j, _ in gb.guide_seg_tris:
+            p, q = Vector(points[i]), Vector(points[j])
+            d = q - p
+            hit, _, _, t = tree.ray_cast(p, d, d.length)
+            if hit is None:
+                continue
+            failures += 1
+            # Advance to the inside of the first crossing to select the
+            # exit normal on the same side of the body as the entry.
+            t = min(d.length, t + max(1e-6, .5 * clearance))
+            normal, distance = closest(p + d.normalized() * t)
+            shift = normal * (clearance - distance + 2e-6)
+            points[i] = p + shift
+            points[j] = q + shift
+            moved = True
+        if failures == 0:
+            break
+    else:
+        raise ValueError(f"Cannot fit hair guide segments outside collider {body.name!r}")
     if not moved:
         return gb
+    for i, point in enumerate(points):
+        if closest(point)[1] < -1e-6:
+            raise ValueError(f"Hair guide knot {i} overlaps collider {body.name!r} after fitting")
     local = world_to_local_points(points, matrix)
     return gb.with_bind_clearance(local, points)
 
@@ -774,11 +866,7 @@ def _sample_hair_pins(
                 # donor-to-groom conversion. At the bind pose this also agrees in float32.
                 if source != target:
                     local = transform_points(local, target.matrix_world.inverted() @ source.matrix_world)
-                local = smooth_guide_spines(
-                    sample_guide_local_from_curves_points(
-                        local, guide_binding.src_i0, guide_binding.src_i1, guide_binding.src_alpha,
-                    ), guide_binding.guide_points, guide_binding.root_pin_points, guide_binding.spine_smoothing,
-                )
+                local = guide_binding.sample_spines(local)
                 if guide_binding.clearance_offset_local is not None:
                     local += guide_binding.clearance_offset_local
             return transform_points(local, target.matrix_world, out=out), True
@@ -799,6 +887,7 @@ def _build_hair_strand_profile(
     base_mass_mult: Optional[np.ndarray] = None,
     base_thick_mult: Optional[np.ndarray] = None,
     seg_tris: Optional[np.ndarray] = None,
+    tie_groups: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     """Vectorized zero-loop 1D hair strand segment & per-point physical profile builder."""
     lengths = np.maximum(offsets[1:] - offsets[:-1], 0)
@@ -833,16 +922,17 @@ def _build_hair_strand_profile(
         w_shape = (0.35 * (sh_ret ** 1.85)) * taper_profile
         np.maximum(pin_w, np.minimum(w_shape, 0.98).astype(np.float32), out=pin_w)
 
-    if r_pins == 1 and r_stiff > 1e-4:
+    ties = (tie_groups[curve_id] > 0) if tie_groups is not None else False
+    if r_stiff > 1e-4:
         w_r1 = float(min(0.94, 0.94 * (r_stiff ** 1.8)))
-        mask_r1 = (k_along == r_pins) & (l_per_pt > r_pins)
+        mask_r1 = (k_along == r_pins) & (l_per_pt > r_pins) & np.logical_not(ties)
         pin_w[mask_r1] = np.maximum(pin_w[mask_r1], w_r1)
         if r_stiff > 0.25:
             w_r2 = float(min(0.65, 0.28 * (r_stiff ** 2.6)))
-            mask_r2 = (k_along == (r_pins + 1)) & (l_per_pt > (r_pins + 2))
+            mask_r2 = (k_along == (r_pins + 1)) & (l_per_pt > (r_pins + 2)) & np.logical_not(ties)
             pin_w[mask_r2] = np.maximum(pin_w[mask_r2], w_r2)
 
-    kin_mask = (k_along < r_pins) | (l_per_pt <= 1)
+    kin_mask = (k_along < np.where(ties, 2, r_pins)) | (l_per_pt <= 1)
     pin_w[kin_mask] = 1.0
 
     bend_mult = base_bend_mult
@@ -1089,7 +1179,13 @@ def extract_cloth_topology(
             base_local = _read_hair_positions(ev_curves)
             offsets = target_topology.offsets
             mw = ev_obj.matrix_world.copy()
-            proxy = donor is not None or (use_proxy and num_curves > max_guides)
+            ties, donor_hold = _read_tie_fields(ev_curves, offsets)
+            has_ties = ties is not None and np.any(ties > 0)
+            structures = _read_motion_labels(ev_curves, ATTR_STRUCTURE_ID)
+            has_structures = structures is not None and np.any(structures > 0)
+            if (has_ties or has_structures) and not use_proxy and donor is None:
+                raise HairGuideTopologyError(f"'{obj.name}': structured or tied hair requires Guide Proxy.")
+            proxy = donor is not None or (use_proxy and (num_curves > max_guides or has_ties or has_structures))
             source_topology = target_topology
             bind_u = arc_u = arc_cyclic = donor_arc_cyclic = None
             target_fields = source_fields = None
@@ -1111,6 +1207,7 @@ def extract_cloth_topology(
                 ev_donor = evaluated_hair_source(donor, dg)
                 field_curves = ev_donor.data
                 source_topology = _read_hair_topology(field_curves, donor.name)
+                donor_ties, donor_hold = _read_tie_fields(field_curves, source_topology.offsets)
                 locks, donor_locks = _read_external_hair_locks(ev_curves, field_curves)
                 donor_mask, _ = _read_authored_hair_guides(field_curves)
                 donor_bind_u = _read_hair_bind_u(field_curves, donor.name)
@@ -1125,6 +1222,7 @@ def extract_cloth_topology(
                     transform_points(_read_hair_positions(field_curves), relative),
                     source_topology.offsets, donor_locks, donor_mask, bind_u=donor_bind_u,
                     coherent_groups=_read_curve_int_attr(field_curves, ATTR_COHERENT_GROUP),
+                    tie_groups=donor_ties, structure_ids=_read_motion_labels(field_curves, ATTR_STRUCTURE_ID),
                 )
             elif proxy:
                 locks = _read_hair_locks(ev_curves)
@@ -1185,7 +1283,8 @@ def extract_cloth_topology(
                 donor_plan = HairGuideSource(
                     donor_plan.points, donor_plan.offsets, donor_plan.lock_ids, donor_plan.guide_mask,
                     arc_u=_sample_hair_spline_factors(donor, bpy.context.scene, field_count), arc_cyclic=donor_arc_cyclic,
-                    coherent_groups=donor_plan.coherent_groups,
+                    coherent_groups=donor_plan.coherent_groups, tie_groups=donor_plan.tie_groups,
+                    structure_ids=donor_plan.structure_ids,
                 )
 
         gb = None
@@ -1195,10 +1294,16 @@ def extract_cloth_topology(
                 base_local, offsets, mw, max_guides, guide_points, locks,
                 guide_mask=guide_mask, guide_curve_index=guide_index, root_pin_points=int(root_pins), donors=donor_plan,
                 bind_u=bind_u, spine_smoothing=spine_smoothing, arc_u=arc_u, arc_cyclic=arc_cyclic,
-                coherent_groups=groups,
+                coherent_groups=groups, tie_groups=ties, structure_ids=structures,
             )
             mapping = (gb.src_i0, gb.src_i1, gb.src_alpha)
             user_pin = downsample_point_attr_to_guides(user_pin, *mapping)
+            if has_ties:
+                tied = np.repeat(gb.guide_tie_groups > 0, gb.guide_points)
+                nozzle = downsample_point_attr_to_guides(donor_hold, *mapping)
+                if user_pin is None:
+                    user_pin = np.zeros_like(nozzle)
+                user_pin[tied] = np.maximum(user_pin[tied], nozzle[tied])
             raw = tuple(downsample_point_attr_to_guides(field, *mapping) for field in raw)
             base_local, eval_world = gb.guide_base_local, gb.guide_rest_world
             num_verts = gb.num_guides * gb.guide_points
@@ -1220,9 +1325,11 @@ def extract_cloth_topology(
             base_mass_mult=rs.mass_mult if rs is not None else None,
             base_thick_mult=rs.thickness_mult if rs is not None else None,
             seg_tris=gb.guide_seg_tris if gb is not None else None,
+            tie_groups=(np.where(gb.guide_structure_ids > 0, 0, gb.guide_tie_groups)
+                        if gb is not None else None),
         )
         if gb is not None and gn_binding is not None:
-            gb = _fit_rigid_proxy_clearance(obj, gn_binding, profile, hair_stage, gb, pin_weights, mw)
+            gb = _fit_rigid_proxy_clearance(obj, gn_binding, profile, hair_stage, gb, mw)
             base_local, eval_world = gb.guide_base_local, gb.guide_rest_world
         if gb is not None and gb.num_guides > 1 and profile.enable_self_collision:
             t_mult = _cap_guide_radii(eval_world, seg_tris, gb.guide_points, profile.cloth_thickness, t_mult, pin_weights)

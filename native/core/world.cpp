@@ -375,9 +375,18 @@ XpbdEntityId XpbdWorld::add_cloth(const XpbdClothDesc& desc, std::string& err) {
 }
 
 XpbdEntityId XpbdWorld::add_hair(const XpbdHairDesc& desc, std::string& err) {
-    if (!std::isfinite(desc.linear_damping) || desc.linear_damping < 0.0f || desc.reserved0 != 0) {
+    if (!std::isfinite(desc.linear_damping) || desc.linear_damping < 0.0f ||
+        desc.reserved0 != 0 || desc.reserved1 != 0 || desc.reserved2 != 0) {
         err = "Invalid XpbdHairDesc linear_damping or reserved field";
         return 0;
+    }
+    if ((desc.flags & XPBD_HAIR_FLAG_AUTHORED_REST) != 0u) {
+        if ((desc.flags & XPBD_HAIR_FLAG_COMPLIANT_PINS) == 0u || !desc.pin_weights ||
+            !std::all_of(desc.pin_weights, desc.pin_weights + desc.point_count,
+                         [](float weight) { return std::isfinite(weight) && weight > 0.0f && weight <= 1.0f; })) {
+            err = "Authored hair rest requires a positive compliant pin weight on every guide knot";
+            return 0;
+        }
     }
     if (!cloth_hair_module_) {
         err = "Cloth/Hair module is not registered";
@@ -873,7 +882,7 @@ XpbdStatus XpbdWorld::copy_entity_topology_events(
 
 uint32_t XpbdWorld::phase3_capabilities() const {
     return XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY |
-           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR;
+           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR | XPBD_CAP_HAIR_COHESION | XPBD_CAP_HAIR_REST_CHORDS;
 }
 
 XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stats, std::string& err) {
@@ -1191,7 +1200,7 @@ XPBD_WORLD_API uint32_t xpbd_world_abi_version(void) {
 
 XPBD_WORLD_API uint32_t xpbd_world_phase3_capabilities(void) {
     return XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY |
-           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR;
+           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR | XPBD_CAP_HAIR_COHESION | XPBD_CAP_HAIR_REST_CHORDS;
 }
 
 XPBD_WORLD_API const char* xpbd_world_last_error(void) {
@@ -1276,6 +1285,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_hair(XpbdWorldHandle handle, const XpbdHair
         // Copy just the old fields; its tail padding was never initialized by the ABI.
         std::memcpy(&normalized, desc, offsetof(XpbdHairDesc, reserved0));
         normalized.linear_damping = std::max(0.0f, normalized.constraint_damping);
+    } else if (desc->struct_size == offsetof(XpbdHairDesc, cohesion_count)) {
+        // This layout already has linear damping, but reserved1 was padding.
+        std::memcpy(&normalized, desc, offsetof(XpbdHairDesc, reserved1));
     } else if (desc->struct_size == sizeof(XpbdHairDesc)) {
         normalized = *desc;
     } else {

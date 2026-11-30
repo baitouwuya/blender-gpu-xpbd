@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace xpbd::modules {
@@ -342,6 +343,17 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
         err = "Hair requires a non-empty positions_xyz stream";
         return false;
     }
+    const bool rest_chords = (desc.flags & XPBD_HAIR_FLAG_REST_CHORDS) != 0u;
+    if (rest_chords && (!desc.strand_offsets || !desc.strand_count || desc.segment_count)) {
+        err = "Hair rest chords require ordered strand offsets";
+        return false;
+    }
+    if (bool(desc.cohesion_count) != bool(desc.cohesion) ||
+        (desc.cohesion_count && (!desc.strand_offsets || !desc.strand_count ||
+         desc.segment_count || desc.cohesion_count > uint64_t(desc.point_count) * 8u))) {
+        err = "Hair cohesion requires bounded link data and ordered strand topology";
+        return false;
+    }
     std::vector<uint32_t> raw_segments;
     std::vector<int> render_garment_ids(desc.point_count, 0);
     if (desc.strand_count > 0 && desc.strand_offsets) {
@@ -379,6 +391,10 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
         }
     }
     if (raw_segments.empty()) {
+        if (desc.cohesion_count) {
+            err = "Hair cohesion requires strand segments";
+            return false;
+        }
         set_default_topology(out, desc.point_count, desc.positions_xyz, desc.inverse_masses);
         out.has_topology = false;
         fill_sim_velocities(out, desc.velocities_xyz);
@@ -402,6 +418,80 @@ bool ClothHairModule::prepare_hair(const XpbdHairDesc& desc, PreparedClothHair& 
     out.has_topology = true;
     fill_sim_velocities(out, desc.velocities_xyz);
     apply_weight_maps(out, nullptr, &desc);
+    if (rest_chords) {
+        std::vector<std::pair<int, int>> pairs;
+        std::vector<float> lengths, compliance;
+        const auto& mapping = out.topology.render_to_sim;
+        const auto* rest = out.topology.sim_pos.data();
+        for (uint32_t s = 0; s < desc.strand_count; ++s) {
+            const uint32_t first = desc.strand_offsets[s];
+            const uint32_t end = desc.strand_offsets[s + 1];
+            for (uint32_t hop : {2u, 3u}) {
+                for (uint32_t i = first; end - i > hop; ++i) {
+                    const int a = mapping[i], b = mapping[i + hop];
+                    if (a < int(out.topology.sim_pin.size()) && b < int(out.topology.sim_pin.size()) &&
+                        (out.topology.sim_pin[a] > 0.25f || out.topology.sim_pin[b] > 0.25f)) {
+                        continue; // Never lock the free tail's collar pivot hinge to pinned root/collar knots!
+                    }
+                    const float* p = rest + 3ull * a;
+                    const float* q = rest + 3ull * b;
+                    const float chord = std::hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+                    if (chord <= 1e-8f) continue; // A coincident pair has no distance gradient.
+                    float arc = 0.0f;
+                    for (uint32_t k = 0; k < hop; ++k) {
+                        const float* u0 = rest + 3ull * mapping[i + k];
+                        const float* u1 = rest + 3ull * mapping[i + k + 1u];
+                        arc += std::hypot(u1[0] - u0[0], u1[1] - u0[1], u1[2] - u0[2]);
+                    }
+                    // Curvature-adaptive compliance: straight shafts stay completely free to drape under gravity,
+                    // while tight sculpted curls/J-hooks/spirals (bend_frac > 0) hold their local curl shape.
+                    const float bend_frac = std::clamp((1.0f - chord / std::max(arc, 1e-8f) - 0.015f) / 0.065f, 0.0f, 1.0f);
+                    if (bend_frac <= 0.02f) continue;
+                    const float c_soft = (hop == 2u) ? 2.0e-2f : 4.0e-2f;
+                    const float c_curled = (hop == 2u) ? 7.5e-4f : 2.0e-3f;
+                    const float comp = c_soft * std::pow(c_curled / c_soft, bend_frac);
+                    pairs.emplace_back(a, b);
+                    lengths.push_back(chord);
+                    compliance.push_back(comp);
+                }
+            }
+        }
+        build_colored_edges(out.topology.num_sim_verts, pairs, lengths, out.hair_rest_chords, &compliance);
+    }
+    if (desc.cohesion_count) {
+        std::vector<std::pair<int, int>> links;
+        std::vector<float> limits, compliance;
+        std::unordered_set<uint64_t> unique;
+        links.reserve(desc.cohesion_count);
+        limits.reserve(desc.cohesion_count);
+        compliance.reserve(desc.cohesion_count);
+        unique.reserve(desc.cohesion_count);
+        for (uint32_t i = 0; i < desc.cohesion_count; ++i) {
+            const auto& row = desc.cohesion[i];
+            const auto [a, b] = std::minmax(row.first, row.second);
+            if (b >= desc.point_count || render_garment_ids[a] == render_garment_ids[b] ||
+                !std::isfinite(row.compliance) || row.compliance <= 0.0f ||
+                !std::isfinite(row.slack) || row.slack < 0.0f ||
+                !unique.insert((uint64_t(a) << 32) | b).second) {
+                err = "Invalid, duplicate, or intra-strand hair cohesion link";
+                return false;
+            }
+            const int u = out.topology.render_to_sim[a], v = out.topology.render_to_sim[b];
+            const float* p = out.topology.sim_pos.data() + 3ull * u;
+            const float* q = out.topology.sim_pos.data() + 3ull * v;
+            const float limit = std::hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) + row.slack;
+            if (!std::isfinite(limit) || limit <= 0.0f) {
+                err = "Hair cohesion requires a positive finite separation limit";
+                return false;
+            }
+            links.emplace_back(u, v);
+            limits.push_back(limit);
+            compliance.push_back(row.compliance);
+        }
+        // Shares the distance pass, including graph coloring and a barrier per color.
+        // Cohesion must never enter axial stretch, bending, or collision exclusions.
+        build_colored_edges(out.topology.num_sim_verts, links, limits, out.topology.sew_set, &compliance);
+    }
     if (!desc.pin_weights && desc.root_stiffness > 0.0f && !out.topology.sim_pin.empty()) {
         out.topology.sim_pin[0] = std::clamp(desc.root_stiffness, 0.0f, 1.0f);
     }
@@ -536,7 +626,7 @@ bool ClothHairModule::add_entity(
         state.thickness = hair_desc->thickness > 0.0f ? hair_desc->thickness : 0.001f;
         if (hair_desc->self_collision_radius > 0.0f) state.thickness = hair_desc->self_collision_radius;
         state.tether_max_scale = hair_desc->tether_max_scale > 0.0f ? hair_desc->tether_max_scale : 1.0f;
-        state.tether_stiffness = std::max(hair_desc->tether_stiffness, hair_desc->shape_retention);
+        state.tether_stiffness = (state.flags & XPBD_HAIR_FLAG_ENABLE_TETHER) != 0u ? hair_desc->tether_stiffness : 0.0f;
         state.air_drag = hair_desc->air_drag;
         state.air_lift = hair_desc->air_lift;
     }
@@ -563,15 +653,36 @@ bool ClothHairModule::add_entity(
         stretch_props.push_back(core::Float4{compliance, row_damping, 0, 0});
         stretch_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
     }
+    const auto& chords = prepared.hair_rest_chords;
+    const auto axial_count = static_cast<uint32_t>(stretch_indices.size());
+    // A second set of colors shares the distance kernel, with its own
+    // compliance. It never enters the structural or contact topology.
+    for (size_t k = 0; k < chords.rest_lengths.size(); ++k) {
+        const auto u = static_cast<uint32_t>(chords.pairs[k * 2u]);
+        const auto v = static_cast<uint32_t>(chords.pairs[k * 2u + 1u]);
+        const float rest = chords.rest_lengths[k];
+        stretch_indices.push_back({particle_offset + u, particle_offset + v, 0u, 0u});
+        stretch_rest.push_back({rest, 0, rest, 0});
+        stretch_props.push_back({chords.compliance[k], 0, 0, 0});
+        stretch_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
+    }
     for (size_t k = 0; k < prepared.topology.sew_set.pairs.size() / 2u; ++k) {
         const int u = prepared.topology.sew_set.pairs[k * 2u + 0u];
         const int v = prepared.topology.sew_set.pairs[k * 2u + 1u];
         sewing_indices.push_back(core::Uint4{particle_offset + static_cast<uint32_t>(u), particle_offset + static_cast<uint32_t>(v), 0u, 0u});
         sewing_rest.push_back(core::Float4{prepared.topology.sew_set.rest_lengths[k], 0, 0, 0});
-        sewing_props.push_back(core::Float4{state.sew_compliance, row_damping, 0, 0});
-        sewing_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
+        const bool cohesion = hair_desc != nullptr;
+        const float compliance = cohesion ? prepared.topology.sew_set.compliance[k] : state.sew_compliance;
+        sewing_props.push_back(core::Float4{compliance, row_damping, 0, 0});
+        sewing_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE |
+            (cohesion ? core::XPBD_CONSTRAINT_HAIR_COHESION : 0u));
     }
-    for (size_t k = 0; k < prepared.topology.bend_set.quads.size() / 4u; ++k) {
+    // An authored rest groom gets its bending energy from the moving guide
+    // Legacy authored rest uses the soft pin field. Macro spines can add
+    // intrinsic curvature with their independently colored rest chords.
+    const bool authored_rest = hair_desc && (state.flags & XPBD_HAIR_FLAG_AUTHORED_REST) != 0u;
+    const size_t bend_count = authored_rest ? 0 : prepared.topology.bend_set.quads.size() / 4u;
+    for (size_t k = 0; k < bend_count; ++k) {
         const int* q = prepared.topology.bend_set.quads.data() + k * 4u;
         const float* rest = prepared.topology.bend_set.rest_info.data() + k * 2u;
         bend_indices.push_back(core::Uint4{
@@ -582,14 +693,26 @@ bool ClothHairModule::add_entity(
         bend_props.push_back(core::Float4{state.bend_compliance * mult, 0, 0, 0});
         bend_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE);
     }
+    std::vector<uint32_t> lra_colors;
     if (state.tether_stiffness > 0.0f) {
-        for (uint32_t i = 0; i < prepared.topology.tether_anchor.size(); ++i) {
-            const int anchor = prepared.topology.tether_anchor[i];
-            if (anchor < 0 || anchor == static_cast<int>(i) || prepared.topology.tether_dist[i] >= 1e20f) continue;
-            lra_indices.push_back(core::Uint4{particle_offset + i, particle_offset + static_cast<uint32_t>(anchor), 0u, 0u});
-            lra_rest.push_back(core::Float4{prepared.topology.tether_dist[i], 0, 0, 0});
-            lra_props.push_back(core::Float4{std::max(1e-8f, 1.0f - state.tether_stiffness), 0, 0, 0});
-            lra_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE | core::XPBD_CONSTRAINT_TENSION_ONLY);
+        const auto& anchors = prepared.topology.tether_anchor;
+        const auto& distances = prepared.topology.tether_dist;
+        std::vector<int> eligible;
+        for (int i = 0; i < static_cast<int>(anchors.size()); ++i) {
+            if (anchors[i] >= 0 && anchors[i] != i && distances[i] < 1e20f) eligible.push_back(i);
+        }
+        const auto groups = constraint_color_buckets(state.particle_count, eligible, [&](int i) {
+            return std::array{i, anchors[i]};
+        });
+        lra_colors.push_back(0u);
+        for (const auto& group : groups) {
+            for (const int i : group) {
+                lra_indices.push_back({particle_offset + uint32_t(i), particle_offset + uint32_t(anchors[i]), 0u, 0u});
+                lra_rest.push_back({distances[i] * state.tether_max_scale, 0, 0, 0});
+                lra_props.push_back({std::max(1e-8f, 1.0f - state.tether_stiffness), 0, 0, 0});
+                lra_flags.push_back(core::XPBD_CONSTRAINT_ACTIVE | core::XPBD_CONSTRAINT_TENSION_ONLY);
+            }
+            lra_colors.push_back(static_cast<uint32_t>(lra_indices.size()));
         }
     }
     if (prepared.topology.garment_rest_vol.size() > 0 && std::abs(prepared.topology.garment_rest_vol[0]) > 1e-7f && state.volume_compliance >= 0.0f) {
@@ -652,8 +775,15 @@ bool ClothHairModule::add_entity(
         if (!device_->upload_buffer(particles_->vel, static_cast<size_t>(particle_offset) * sizeof(core::Float4), velocity_pack.data(), velocity_pack.size() * sizeof(core::Float4), err)) return false;
     }
     state.stretch.color_offsets.assign(prepared.topology.stretch_set.color_offsets.begin(), prepared.topology.stretch_set.color_offsets.end());
+    if (chords.color_offsets.size() > 1) {
+        if (state.stretch.color_offsets.empty()) state.stretch.color_offsets.push_back(0u);
+        for (size_t i = 1; i < chords.color_offsets.size(); ++i)
+            state.stretch.color_offsets.push_back(axial_count + static_cast<uint32_t>(chords.color_offsets[i]));
+    }
     state.sewing.color_offsets.assign(prepared.topology.sew_set.color_offsets.begin(), prepared.topology.sew_set.color_offsets.end());
-    state.bend.color_offsets.assign(prepared.topology.bend_set.color_offsets.begin(), prepared.topology.bend_set.color_offsets.end());
+    if (state.bend.count)
+        state.bend.color_offsets.assign(prepared.topology.bend_set.color_offsets.begin(), prepared.topology.bend_set.color_offsets.end());
+    state.lra.color_offsets = std::move(lra_colors);
     for (const auto* range : {&state.stretch, &state.sewing, &state.bend}) {
         if (range->count && (range->color_offsets.empty() || range->color_offsets.back() != range->count)) {
             err = "ClothHair: colored dispatch does not cover every constraint";
@@ -676,6 +806,26 @@ bool ClothHairModule::add_entity(
         for (uint32_t i = 0; i < state.particle_count; ++i) {
             state.rest_points.push_back({topo.sim_pos[3ull * i], topo.sim_pos[3ull * i + 1],
                                          topo.sim_pos[3ull * i + 2], topo.inv_mass[i]});
+        }
+        // Sample across all particles with pin_weight > 0 (full 3D groom volume!)
+        std::vector<uint32_t> ref_pts;
+        ref_pts.reserve(256);
+        for (uint32_t i = 0; i < state.particle_count; ++i) {
+            const float pw = i < topo.sim_pin.size() ? topo.sim_pin[i] : 0.0f;
+            if (pw > 0.0f || topo.inv_mass[i] <= 0.0f) ref_pts.push_back(i);
+        }
+        if (!ref_pts.empty()) {
+            const size_t stride = std::max<size_t>(1u, ref_pts.size() / 128u);
+            double cx = 0.0, cy = 0.0, cz = 0.0;
+            for (size_t k = 0; k < ref_pts.size(); k += stride) {
+                const uint32_t pi = ref_pts[k];
+                state.rigid_pin_samples.push_back(pi);
+                cx += state.rest_points[pi].x;
+                cy += state.rest_points[pi].y;
+                cz += state.rest_points[pi].z;
+            }
+            const double inv_n = 1.0 / double(state.rigid_pin_samples.size());
+            state.rest_pin_centroid = {float(cx * inv_n), float(cy * inv_n), float(cz * inv_n)};
         }
         auto add = [&](uint32_t a, uint32_t b) {
             state.segments.emplace_back(topo.render_to_sim[a], topo.render_to_sim[b]);
@@ -764,6 +914,28 @@ ClothHairParamsHost ClothHairModule::make_params(const ClothHairEntityState& ent
     p.gravity_x = ctx.gravity[0];
     p.gravity_y = ctx.gravity[1];
     p.gravity_z = ctx.gravity[2];
+    if (entity.kind == XPBD_ENTITY_HAIR) {
+        const double f = double(p.pin_target_fraction);
+        std::array<double, 4> qa = entity.prev_pin_quat;
+        std::array<double, 4> qb = entity.curr_pin_quat;
+        if (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3] < 0.0) {
+            qb = {-qb[0], -qb[1], -qb[2], -qb[3]};
+        }
+        double qx = qa[0] * (1.0 - f) + qb[0] * f;
+        double qy = qa[1] * (1.0 - f) + qb[1] * f;
+        double qz = qa[2] * (1.0 - f) + qb[2] * f;
+        double qw = qa[3] * (1.0 - f) + qb[3] * f;
+        const double qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (qn > 1e-12) { qx /= qn; qy /= qn; qz /= qn; qw /= qn; } else { qx = qy = qz = 0.0; qw = 1.0; }
+        // Exact unit-quaternion rotation of (-gravity): ||g_preload|| === ||gravity|| always!
+        const double vx = -double(ctx.gravity[0]), vy = -double(ctx.gravity[1]), vz = -double(ctx.gravity[2]);
+        const double tx = 2.0 * (qy * vz - qz * vy);
+        const double ty = 2.0 * (qz * vx - qx * vz);
+        const double tz = 2.0 * (qx * vy - qy * vx);
+        p.volume_compliance = float(vx + qw * tx + (qy * tz - qz * ty));
+        p.volume_scale      = float(vy + qw * ty + (qz * tx - qx * tz));
+        p.pressure          = float(vz + qw * tz + (qx * ty - qy * tx));
+    }
     p.bvh_node_count = shared_bvh_ ? shared_bvh_->node_count() : 0u;
     return p;
 }
@@ -1214,33 +1386,6 @@ bool ClothHairModule::initialize_tearing(ClothHairEntityState& e, std::string& e
         if (tear->checks_connectivity(i) && crosses_components(*tear, i)) tear->pending_checks.push_back(i);
     }
 
-    // Stretch, sewing and bend already have valid graph colors. Their
-    // overflow tails were unscheduled before the first tear. LRA's original
-    // single range also isn't a graph color (tethers can share an anchor).
-    // Establish these missing colors once, keeping the pre-tear schedule.
-    std::vector<uint32_t> used;
-    for (size_t set = 0; set < ranges.size(); ++set) {
-        const auto& range = *ranges[set];
-        if (!range.count) continue;
-        const uint32_t begin = set == ClothTearState::Lra ? 0u : range.color_offsets.back();
-        if (begin == range.count) continue;
-        used.assign(e.particle_count, UINT32_MAX);
-        auto& colors = tear->first_tear_colors[set];
-        colors = set == ClothTearState::Lra ? std::vector<uint32_t>{0u} : range.color_offsets;
-        uint32_t color = 0;
-        for (uint32_t i = begin; i < range.count; ++i) {
-            const auto row = tear->row_offsets[set] + i;
-            if (!active_tear_row(tear->flags[row])) continue;
-            const auto v = endpoints(tear->indices[row]);
-            const auto end = v.begin() + tear->arity(row);
-            if (std::any_of(v.begin(), end, [&](uint32_t p) { return used[p] == color; })) {
-                colors.push_back(i);
-                ++color;
-            }
-            for (auto it = v.begin(); it != end; ++it) used[*it] = color;
-        }
-        colors.push_back(range.count);
-    }
     e.tear = std::move(tear);
     return true;
 }
@@ -1405,6 +1550,72 @@ XpbdStatus ClothHairModule::configure_hair_cosserat(XpbdEntityId id, const XpbdH
 bool ClothHairModule::on_hair_pin_targets(XpbdEntityId id, const float* targets, uint32_t count,
                                           std::string& err) {
     auto& e = entities_.at(id);
+    if (e.rigid_pin_samples.size() >= 4u && targets) {
+        double cx = 0.0, cy = 0.0, cz = 0.0;
+        size_t valid_n = 0;
+        for (uint32_t pi : e.rigid_pin_samples) {
+            if (pi < count) {
+                cx += targets[4ull * pi + 0];
+                cy += targets[4ull * pi + 1];
+                cz += targets[4ull * pi + 2];
+                ++valid_n;
+            }
+        }
+        if (valid_n >= 4u) {
+            const double mcx = cx / double(valid_n);
+            const double mcy = cy / double(valid_n);
+            const double mcz = cz / double(valid_n);
+            double h[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+            for (uint32_t pi : e.rigid_pin_samples) {
+                if (pi >= count) continue;
+                const double qv[3] = {targets[4ull * pi + 0] - mcx, targets[4ull * pi + 1] - mcy, targets[4ull * pi + 2] - mcz};
+                const double pv[3] = {double(e.rest_points[pi].x) - e.rest_pin_centroid[0],
+                                      double(e.rest_points[pi].y) - e.rest_pin_centroid[1],
+                                      double(e.rest_points[pi].z) - e.rest_pin_centroid[2]};
+                for (int r_i = 0; r_i < 3; ++r_i)
+                    for (int c_i = 0; c_i < 3; ++c_i)
+                        h[r_i][c_i] += qv[r_i] * pv[c_i];
+            }
+            // Mueller et al. (2016) unconditionally stable unit-quaternion rotation extraction (zero matrix inversion!)
+            std::array<double, 4> q = e.curr_pin_quat;
+            for (int iter = 0; iter < 16; ++iter) {
+                const double x = q[0], y = q[1], z = q[2], w = q[3];
+                const double r[3][3] = {
+                    {1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),       2.0 * (x * z + y * w)},
+                    {2.0 * (x * y + z * w),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)},
+                    {2.0 * (x * z - y * w),       2.0 * (y * z + x * w),       1.0 - 2.0 * (x * x + y * y)},
+                };
+                // Columns of R and H: omega = (sum_j r_j x h_j) / (|sum_j r_j . h_j| + 1e-9)
+                double ox = 0.0, oy = 0.0, oz = 0.0, dot_sum = 0.0;
+                for (int c_i = 0; c_i < 3; ++c_i) {
+                    const double rx = r[0][c_i], ry = r[1][c_i], rz = r[2][c_i];
+                    const double hx = h[0][c_i], hy = h[1][c_i], hz = h[2][c_i];
+                    ox += ry * hz - rz * hy;
+                    oy += rz * hx - rx * hz;
+                    oz += rx * hy - ry * hx;
+                    dot_sum += rx * hx + ry * hy + rz * hz;
+                }
+                const double denom = std::abs(dot_sum) + 1e-9;
+                ox /= denom; oy /= denom; oz /= denom;
+                const double w_len = std::sqrt(ox * ox + oy * oy + oz * oz);
+                if (w_len < 1e-8) break;
+                const double half = 0.5 * w_len;
+                const double s = std::sin(half) / w_len;
+                const double c_ang = std::cos(half);
+                const double dx = ox * s, dy = oy * s, dz = oz * s, dw = c_ang;
+                // q <- dq * q
+                const double nx = dw * x + dx * w + dy * z - dz * y;
+                const double ny = dw * y - dx * z + dy * w + dz * x;
+                const double nz = dw * z + dx * y - dy * x + dz * w;
+                const double nw = dw * w - dx * x - dy * y - dz * z;
+                const double nn = std::sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+                if (nn > 1e-12) q = {nx / nn, ny / nn, nz / nn, nw / nn};
+            }
+            if (std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]) && std::isfinite(q[3])) {
+                e.curr_pin_quat = q;
+            }
+        }
+    }
     if (!e.rods_enabled) {
         return true;
     }
@@ -1961,13 +2172,6 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
     // Splitting only replaces a vertex by disjoint subsets of its old
     // incidences. If two rows shared an endpoint after splitting, they
     // already shared its parent before it. Existing graph colors stay valid.
-    const auto ranges = tear_ranges(e);
-    for (size_t i = 0; i < ranges.size(); ++i) {
-        if (!t.first_tear_colors[i].empty()) {
-            ranges[i]->color_offsets = std::move(t.first_tear_colors[i]);
-            t.first_tear_colors[i].clear();
-        }
-    }
     e.broken_count += broken_delta;
     e.events = std::move(events);
     return true;
@@ -1976,6 +2180,7 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
 bool ClothHairModule::on_frame_post_submit(WorldContext& ctx) {
     for (auto id : entity_order_) {
         auto& e = entities_.at(id);
+        e.prev_pin_quat = e.curr_pin_quat;
         if (!e.tear_budget) {
             continue;
         }

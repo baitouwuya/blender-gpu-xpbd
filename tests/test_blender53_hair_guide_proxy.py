@@ -25,7 +25,11 @@ from gpu_xpbd_cloth.core.extractor import (  # noqa: E402
 from gpu_xpbd_cloth.core.hair_guides import (  # noqa: E402
     ATTR_COHERENT_GROUP,
     ATTR_HAIR_BIND_U,
+    ATTR_STRUCTURE_ID,
+    ATTR_STRUCTURE_MOUNT,
+    HairGuideSource,
     build_hair_guide_binding,
+    hair_cohesion_links,
     sample_guide_local_from_curves_points,
 )
 
@@ -471,20 +475,119 @@ def test_coherent_groups():
     target.gpuxpbd.guide_curves_object = donor
     data = extract(target)
     gb = data.guide_binding
-    assert gb.uses_external_source and gb.num_guides == 2
-    assert gb.curve_g0[0] == gb.curve_g0[1] != gb.curve_g0[2]
-    np.testing.assert_array_equal(gb.curve_w0, [1, 1, 1])
-    np.testing.assert_array_equal(gb.curve_w1 + gb.curve_w2, [0, 0, 0])
+    assert gb.uses_external_source and gb.num_guides == 3
+    np.testing.assert_array_equal(gb.guide_coherent_groups[gb.curve_g0 // gb.guide_points], [1, 1, 0])
+    assert hair_cohesion_links(gb) is not None
     carrier = attach(target, binding, data)
     assert_positions(read_positions(target), fibers.reshape(-1, 3), "coherent bind pose")
     live = data.rest_world_pos.copy().reshape(-1, gb.guide_points, 3)
-    live[gb.curve_g0[0] // gb.guide_points, :, 1] += .08 * u**2
+    plait_slots = np.flatnonzero(gb.guide_coherent_groups == 1)
+    live[plait_slots, :, 1] += .08 * u[None, :]**2
     gn.update_gn_carrier_frame(carrier, live.reshape(-1, 3))
     deformed = read_positions(target).reshape(fibers.shape)
-    np.testing.assert_allclose(np.linalg.norm(deformed[0] - deformed[1], axis=-1), .02, atol=1e-5)
+    np.testing.assert_allclose(np.linalg.norm(deformed[0] - deformed[1], axis=-1), .02, atol=1e-4)
     assert np.linalg.norm((deformed - fibers)[0, -1]) > .06
     assert_positions(deformed[2], fibers[2], "loose lock independent of braid motion")
-    print("[PASS] one external guide across braid locks, fixed cross-section under bending")
+    print("[PASS] multi-guide coherent plait partitions, cohesion links, and preserved cross-section under bending")
+
+
+def test_tied_partitions_and_links():
+    n, k = 8, 12
+    group = np.repeat([0, 1, 2, 3], 2).astype(np.int32)
+    lock = np.zeros(n, dtype=np.int32)
+    offsets = np.arange(n + 1) * k
+    u = np.tile(np.linspace(0., 1., k, dtype=np.float32), (n, 1))
+    u[group > 0] = np.maximum(0., (u[group > 0] - u[0, 3]) / (1. - u[0, 3]))
+    p = np.zeros((n, k, 3), dtype=np.float32)
+    p[:, :, 0] = np.linspace(0., .6, k)
+    p[:, :, 1] = np.arange(n)[:, None] * .009
+    p[:, :, 2] = -np.linspace(0., 1., k)**2
+    pts = p.reshape(-1, 3)
+    keep = group != 3
+    source = HairGuideSource(p[keep].reshape(-1, 3), np.arange(keep.sum() + 1) * k,
+                             lock_ids=lock[keep], bind_u=u[keep].ravel(), tie_groups=group[keep])
+    with np.testing.assert_raises_regex(ValueError, 'No complete'):
+        build_hair_guide_binding(pts, offsets, np.eye(4), n, k, lock, bind_u=u.ravel(),
+                                 tie_groups=group, donors=source)
+    gb = build_hair_guide_binding(pts, offsets, np.eye(4), n, k, lock, bind_u=u.ravel(), tie_groups=group)
+    for slot in (gb.curve_g0, gb.curve_g1, gb.curve_g2):
+        np.testing.assert_array_equal(gb.guide_tie_groups[slot // k], group)
+    src_first = gb.src_i0[::k] - offsets[gb.guide_curve_indices]
+    np.testing.assert_array_equal(src_first, np.where(gb.guide_tie_groups > 0, 3, 0))
+    pairs, compliance, slack = hair_cohesion_links(gb)
+    np.testing.assert_array_equal(gb.guide_tie_groups[pairs[:, 0] // k], gb.guide_tie_groups[pairs[:, 1] // k])
+    assert np.all(gb.guide_tie_groups[pairs.ravel() // k] > 0)
+    assert np.all((pairs % k > 0) & (pairs % k < k - 1))
+    assert compliance.max() > 4 * compliance.min() and slack.max() > slack.min()
+    assert np.bincount(pairs.ravel()).max() <= 4
+    print('[PASS] tied donor partitions, actual collar samples and compliant guide graph')
+
+
+def test_structure_spine_gather():
+    """Partial wraps contribute only inside their interval and share the full spine."""
+    k = 8
+    offsets = np.arange(7, dtype=np.int32) * k
+    station = np.tile(np.linspace(0, 1, k, dtype=np.float32), (6, 1))
+    station[:3, :2] = 0
+    station[1] *= .62
+    points = np.zeros((6, k, 3), dtype=np.float32)
+    points[..., 0] = np.linspace(0, 1, k)
+    points[..., 1] = np.array([-.02, .02, 12, 0, .03, .4])[:, None]
+    points[3:, :, 2] = -1
+    points[5, :, 2] = -1.1
+    labels = np.array([1, 1, 0, 0, 0, 0], np.int32)
+    structures = np.array([1, 1, 1, 2, 2, 3], np.int32)
+    locks = np.arange(6, dtype=np.int32)
+    source = HairGuideSource(points.reshape(-1, 3), offsets, lock_ids=locks,
+                            bind_u=station.ravel(), tie_groups=labels, structure_ids=structures)
+    gb = build_hair_guide_binding(source.points, offsets, np.eye(4), 6, k, locks, donors=source,
+                                  bind_u=station.ravel(), tie_groups=labels, structure_ids=structures)
+    assert gb.num_guides == 3
+    assert hair_cohesion_links(gb) is None
+    np.testing.assert_array_equal(gb.guide_structure_ids[gb.curve_g0 // k], structures)
+    np.testing.assert_array_equal(gb.curve_w0, 1)
+    np.testing.assert_array_equal(gb.curve_w1 + gb.curve_w2, 0)
+    np.testing.assert_array_equal(gb.guide_base_local, gb.sample_spines(source.points))
+    spine = gb.guide_base_local.reshape(3, k, 3)[0]
+    np.testing.assert_allclose(spine[0], (1 / 7, 0, 0), atol=1e-7)
+    np.testing.assert_allclose(spine[-1], (1, -.02, 0), atol=1e-7)
+    transform = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]], dtype=np.float32)
+    translation = np.array([5., -2., 3.], dtype=np.float32)
+    moved = gb.sample_spines(source.points @ transform + translation)
+    np.testing.assert_allclose(moved, gb.guide_base_local @ transform + translation, atol=1e-6)
+    print('[PASS] sculpted spines, shared frames, partial wraps, and affine pin sampling')
+
+
+def test_sculpted_transport_and_hold():
+    u = np.linspace(0, 1, 41, dtype=np.float32)
+    fibers = np.zeros((3, len(u), 3), dtype=np.float32)
+    fibers[:2, :, 0] = np.array([1., -1.])[:, None] * .012 * np.cos(4 * np.pi * u)
+    fibers[:2, :, 1] = np.array([1., -1.])[:, None] * .012 * np.sin(4 * np.pi * u)
+    fibers[2, :, 1] = .12
+    fibers[:, :, 2] = -.60 * u
+    target = new_curves("Sculpted wraps and held coil", fibers, u, locks=[1, 2, 3])
+    attr(target.data, ATTR_STRUCTURE_ID, "INT", "CURVE", [1, 1, 2])
+    attr(target.data, ATTR_STRUCTURE_MOUNT, "INT", "CURVE", [5, 5, -1])
+    hold = np.zeros(fibers.shape[:2], dtype=np.float32)
+    hold[:2, :3] = 1.
+    hold[2] = 1.
+    attr(target.data, "xpbd_surface_hold", "FLOAT", "POINT", hold)
+    binding = dynamics(target, guide_points=17, pins=2)
+    binding.set_value("Guide Proxy", True)
+    data = extract(target)
+    carrier = attach(target, binding, data)
+    assert_positions(read_positions(target), fibers.reshape(-1, 3), "sculpted bind")
+    rotation = Matrix.Rotation(.96, 4, 'Y')
+    live = transform_points(data.rest_world_pos, rotation)
+    gn.update_gn_carrier_frame(carrier, live)
+    posed = read_positions(target).reshape(fibers.shape)
+    rigid = transform_points(fibers[:2].reshape(-1, 3), rotation).reshape(fibers[:2].shape)
+    assert_positions(posed[:2, :6].reshape(-1, 3), fibers[:2, :6].reshape(-1, 3), "sculpted collar")
+    assert_positions(posed[:2, -12:].reshape(-1, 3), rigid[:, -12:].reshape(-1, 3), "rigid sculpted detail")
+    assert_positions(posed[2], fibers[2], "fully held coil")
+    stretch = np.linalg.norm(np.diff(posed, axis=1), axis=-1) / np.linalg.norm(np.diff(fibers, axis=1), axis=-1)
+    assert stretch.max() <= 1.4001, stretch.max()
+    print("[PASS] shared sculpted rotation, sampled collar, bounded release, and fully held coil")
 
 
 def test_schema_migration():
@@ -589,6 +692,9 @@ def main():
     test_dense_dome()
     test_external_and_invalidation()
     test_coherent_groups()
+    test_tied_partitions_and_links()
+    test_structure_spine_gather()
+    test_sculpted_transport_and_hold()
     test_schema_migration()
     print("=== ALL BLENDER 5.3 HAIR GUIDE PROXY TESTS PASSED ===")
 

@@ -105,7 +105,9 @@ extern "C" __global__ void cloth_hair_solve_distance_cuda(
     if (denom <= 1e-12f) return;
     const float lambda = lambdas[c];
     const float damping = fmaxf(0.0f, props[c].y + params.constraint_damping);
-    const float d_lambda = (-C - alpha * lambda) / (denom + damping * params.inv_dt);
+    float d_lambda = (-C - alpha * lambda) / (denom + damping * params.inv_dt);
+    // Upper-bound XPBD uses a non-positive multiplier and releases it in slack.
+    if ((f & 16u) != 0u) d_lambda = fminf(0.0f, lambda + d_lambda) - lambda;
     lambdas[c] = lambda + d_lambda;
     float3 correction = xpbd_ch_mul(delta, inv_length * d_lambda);
     const float max_correction = fmaxf(0.05f, params.thickness * 8.0f);
@@ -149,23 +151,21 @@ extern "C" __global__ void cloth_hair_solve_bend_cuda(
     const float w2 = fmaxf(0.0f, p2.w);
     if (ids.z == ids.w) {
         if (w0 + w1 + w2 <= 0.0f) return;
-        const float r0 = rest[c].x;
-        const float r1 = rest[c].y;
-        const float3 chord = xpbd_ch_sub(make_float3(p1.x, p1.y, p1.z), make_float3(p0.x, p0.y, p0.z));
-        const float3 q = xpbd_ch_sub(xpbd_ch_sub(make_float3(p2.x, p2.y, p2.z), make_float3(p0.x, p0.y, p0.z)), xpbd_ch_mul(chord, r0));
-        const float qlen_sq = xpbd_ch_dot(q, q);
-        if (qlen_sq <= 1e-16f) {
-            lambdas[c] = 0.0f;
-            return;
-        }
-        const float inv_qlen = rsqrtf(qlen_sq);
-        const float qlen = qlen_sq * inv_qlen;
-        const float3 n = xpbd_ch_mul(q, inv_qlen);
-        const float C = qlen - r1;
-        const float3 g0 = xpbd_ch_mul(n, r0 - 1.0f);
-        const float3 g1 = xpbd_ch_mul(n, -r0);
-        const float3 g2 = n;
+        const float3 edge0 = make_float3(p2.x - p0.x, p2.y - p0.y, p2.z - p0.z);
+        const float3 edge1 = make_float3(p1.x - p2.x, p1.y - p2.y, p1.z - p2.z);
+        const float l0 = sqrtf(xpbd_ch_dot(edge0, edge0)), l1 = sqrtf(xpbd_ch_dot(edge1, edge1));
+        if (fminf(l0, l1) < 1e-7f) return;
+        const float3 t0 = xpbd_ch_mul(edge0, 1.0f / l0), t1 = xpbd_ch_mul(edge1, 1.0f / l1);
+        const float3 turn = xpbd_ch_sub(t0, t1);
+        const float magnitude = sqrtf(xpbd_ch_dot(turn, turn) + 1e-8f);
+        const float3 n = xpbd_ch_mul(turn, 1.0f / magnitude);
+        const float scale = rest[c].y;
+        const float C = scale * (magnitude - rest[c].x);
+        const float3 g0 = xpbd_ch_mul(xpbd_ch_sub(n, xpbd_ch_mul(t0, xpbd_ch_dot(t0, n))), -scale / l0);
+        const float3 g1 = xpbd_ch_mul(xpbd_ch_sub(n, xpbd_ch_mul(t1, xpbd_ch_dot(t1, n))), -scale / l1);
+        const float3 g2 = xpbd_ch_mul(xpbd_ch_add(g0, g1), -1.0f);
         const float denom = w0 * xpbd_ch_dot(g0, g0) + w1 * xpbd_ch_dot(g1, g1) + w2 * xpbd_ch_dot(g2, g2);
+        if (denom <= 1e-12f) return;
         const float alpha = fmaxf(0.0f, props[c].x) * params.inv_dt * params.inv_dt;
         if (denom + alpha <= 1e-12f) return;
         const float lambda = lambdas[c];

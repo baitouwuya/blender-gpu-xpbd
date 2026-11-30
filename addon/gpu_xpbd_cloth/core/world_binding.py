@@ -20,6 +20,8 @@ XPBD_CAP_RIGID_JOINTS = 1 << 1
 XPBD_CAP_CLOTH_PLASTICITY = 1 << 2
 XPBD_CAP_CLOTH_TEARING = 1 << 3
 XPBD_CAP_COSSERAT_HAIR = 1 << 4
+XPBD_CAP_HAIR_COHESION = 1 << 5
+XPBD_CAP_HAIR_REST_CHORDS = 1 << 6
 
 XPBD_STATUS_OK = 0
 XPBD_STATUS_INVALID_ARGUMENT = -1
@@ -111,6 +113,8 @@ XPBD_HAIR_FLAG_ENABLE_BODY_COLLISION = 1 << 1
 XPBD_HAIR_FLAG_ENABLE_GROUND = 1 << 2
 XPBD_HAIR_FLAG_ENABLE_TETHER = 1 << 3
 XPBD_HAIR_FLAG_COMPLIANT_PINS = 1 << 4
+XPBD_HAIR_FLAG_AUTHORED_REST = 1 << 6
+XPBD_HAIR_FLAG_REST_CHORDS = 1 << 7
 
 XPBD_COLLIDER_FLAG_STATIC = 1 << 0
 XPBD_COLLIDER_FLAG_RIGID = 1 << 1
@@ -217,6 +221,13 @@ class XpbdClothDesc(C.Structure):
     ]
 
 
+class XpbdHairCohesion(C.Structure):
+    _fields_ = [("first", C.c_uint32), ("second", C.c_uint32), ("compliance", C.c_float), ("slack", C.c_float)]
+
+
+HAIR_COHESION_DTYPE = np.dtype([("first", "<u4"), ("second", "<u4"), ("compliance", "<f4"), ("slack", "<f4")])
+
+
 class XpbdHairDesc(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint32),
@@ -245,6 +256,10 @@ class XpbdHairDesc(C.Structure):
         ("air_lift", C.c_float),
         ("reserved0", C.c_uint32),
         ("linear_damping", C.c_float),
+        ("reserved1", C.c_uint32),
+        ("cohesion_count", C.c_uint32),
+        ("reserved2", C.c_uint32),
+        ("cohesion", C.POINTER(XpbdHairCohesion)),
     ]
 
 
@@ -590,7 +605,10 @@ assert C.sizeof(XpbdWorldDesc) == 48
 assert C.sizeof(XpbdClothDesc) == 192
 assert XpbdHairDesc.reserved0.offset == 132
 assert XpbdHairDesc.linear_damping.offset == 136
-assert C.sizeof(XpbdHairDesc) == 144
+assert C.sizeof(XpbdHairCohesion) == HAIR_COHESION_DTYPE.itemsize == 16
+assert XpbdHairCohesion.compliance.offset == 8 and XpbdHairCohesion.slack.offset == 12
+assert XpbdHairDesc.cohesion_count.offset == 144 and XpbdHairDesc.cohesion.offset == 152
+assert C.sizeof(XpbdHairDesc) == 160
 assert C.sizeof(XpbdFluidEmitterSample) == 32
 assert C.sizeof(XpbdFluidOutflow) == 56
 assert C.sizeof(XpbdFluidDesc) == 136
@@ -1015,6 +1033,7 @@ class XpbdWorldClient:
         air_drag: float = 0.0,
         air_lift: float = 0.0,
         linear_damping: float = 1.35,
+        cohesion: Optional[np.ndarray] = None,
     ) -> int:
         h = self._require_open()
         pos = _as_f32(positions_xyz, 3)
@@ -1026,8 +1045,23 @@ class XpbdWorldClient:
         rad = _as_f32(radii)
         pw = _as_f32(pin_weights)
 
+        caps = self.phase3_capabilities()
+        if flags & XPBD_HAIR_FLAG_REST_CHORDS and not caps & XPBD_CAP_HAIR_REST_CHORDS:
+            raise RuntimeError("The native XPBD library must be rebuilt for hair rest chords.")
+        has_cohesion_abi = bool(caps & XPBD_CAP_HAIR_COHESION)
         desc = XpbdHairDesc()
-        desc.struct_size = C.sizeof(XpbdHairDesc)
+        desc.struct_size = C.sizeof(XpbdHairDesc) if has_cohesion_abi else XpbdHairDesc.cohesion_count.offset
+        if cohesion is not None:
+            if cohesion.dtype != HAIR_COHESION_DTYPE or cohesion.ndim != 1:
+                raise ValueError("Hair cohesion requires a one-dimensional HAIR_COHESION_DTYPE array.")
+            if cohesion.size:
+                if not has_cohesion_abi:
+                    raise RuntimeError("The native XPBD library must be rebuilt for hair cohesion.")
+                links = np.ascontiguousarray(cohesion)
+                if len(links) > min(8 * len(pos), np.iinfo(np.uint32).max):
+                    raise ValueError("Too many hair cohesion links for this particle stream.")
+                desc.cohesion_count = len(links)
+                desc.cohesion = links.ctypes.data_as(C.POINTER(XpbdHairCohesion))
         desc.flags = int(flags)
         desc.point_count = int(pos.shape[0])
         desc.material_id = int(material_id)

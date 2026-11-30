@@ -66,6 +66,8 @@ kernel void cloth_hair_solve_distance_override(
     float lambda = lambdas[c];
     float damping = max(0.0f, props[c].y + params->constraint_damping);
     float d_lambda = (-C - alpha * lambda) / (denom + damping * params->inv_dt);
+    // Upper-bound XPBD uses a non-positive multiplier and releases it in slack.
+    if ((f & 16u) != 0u) d_lambda = min(0.0f, lambda + d_lambda) - lambda;
     lambdas[c] = lambda + d_lambda;
     float3 correction = delta / length_delta * d_lambda;
     float max_correction = max(0.05f, params->thickness * 8.0f);

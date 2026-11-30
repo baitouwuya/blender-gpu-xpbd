@@ -58,6 +58,7 @@ static_assert(offsetof(ClothHairParamsHost, velocity_damping) == 44);
 static_assert(offsetof(ClothHairParamsHost, constraint_damping) == 64);
 
 struct PreparedClothHair {
+    ColoredEdgeSet hair_rest_chords;
     PreparedClothTopology topology;
     std::vector<float> sim_velocities;
     std::vector<float> render_positions;
@@ -79,7 +80,6 @@ struct ClothTearState {
     uint32_t bank_offset = 0;
     std::vector<core::Uint4> indices; // entity-local particle IDs
     std::vector<uint32_t> flags;
-    std::array<std::vector<uint32_t>, SetCount> first_tear_colors;
     std::vector<std::vector<uint32_t>> incident_rows;
     std::vector<std::vector<size_t>> render_corners;
     std::vector<uint8_t> queued_rows;
@@ -134,6 +134,10 @@ struct ClothHairEntityState {
     bool rods_enabled = false;
     std::vector<core::cloth3::Edge> segments;
     std::vector<core::Float4> rest_points;
+    std::vector<uint32_t> rigid_pin_samples;
+    std::array<float, 3> rest_pin_centroid{0.0f, 0.0f, 0.0f};
+    std::array<double, 4> prev_pin_quat{0.0, 0.0, 0.0, 1.0}; // xyzw unit quaternion
+    std::array<double, 4> curr_pin_quat{0.0, 0.0, 0.0, 1.0};
     std::vector<core::cloth3::RootFrame> root_frames;
     std::vector<core::cloth3::Face> render_faces;
     std::unique_ptr<ClothTearState> tear;

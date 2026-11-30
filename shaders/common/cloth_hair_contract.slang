@@ -2,6 +2,8 @@
 // Keep every field 4-byte aligned; no bare float3 is allowed here.
 
 static const uint XPBD_HAIR_COMPLIANT_PIN = 16u;
+static const uint XPBD_HAIR_AUTHORED_REST = 64u;
+static const uint XPBD_HAIR_REST_CHORDS = 128u;
 
 struct XpbdClothHairParams {
     uint particle_count;

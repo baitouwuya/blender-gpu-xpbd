@@ -629,6 +629,87 @@ def test_hair_velocity_decay(lib: ctypes.CDLL, backend: int) -> None:
     print(f"[PASS] backend={backend} independent hair velocity decay and 136-byte descriptor")
 
 
+class HairCohesionRow(ctypes.Structure):
+    _fields_ = [("first", ctypes.c_uint32), ("second", ctypes.c_uint32),
+                ("compliance", ctypes.c_float), ("slack", ctypes.c_float)]
+
+
+class HairCohesionDesc(ctypes.Structure):
+    _fields_ = HairDesc._fields_ + [("reserved1", ctypes.c_uint32), ("cohesion_count", ctypes.c_uint32),
+        ("reserved2", ctypes.c_uint32), ("cohesion", ctypes.POINTER(HairCohesionRow))]
+
+
+def test_hair_rest_chords(lib: ctypes.CDLL, backend: int) -> None:
+    """Exercise the ordered topology and the multi-hop solve without pose targets."""
+    rest_chords = 1 << 7
+    count = 8
+    shape = [(0.20 * math.sin(.4 * i), 0., .20 * math.cos(.4 * i)) for i in range(count)]
+    world = create_world(lib, backend, gravity=(0., 0., 0.))
+    try:
+        desc = HairDesc()
+        desc.struct_size = ctypes.sizeof(desc)  # Pre-cohesion descriptor remains supported.
+        desc.flags = rest_chords
+        desc.point_count = count
+        desc.positions_xyz = (ctypes.c_float * (3 * count))(*(component for p in shape for component in p))
+        assert lib.xpbd_add_hair(world, ctypes.byref(desc)) == 0
+        assert 'ordered strand offsets' in last_error(lib)
+        desc.strand_count = 1
+        desc.strand_offsets = (ctypes.c_uint32 * 2)(0, count)
+        desc.velocities_xyz = (ctypes.c_float * (3 * count))(*([.12, .06, -.04] * count))
+        entity = lib.xpbd_add_hair(world, ctypes.byref(desc))
+        assert entity, last_error(lib)
+        for _ in range(12):
+            step(lib, world, substeps=4, iterations=6)
+        solved = read_float4(lib, world, entity, BUFFER_POS)
+        for i, (x, y, z) in enumerate(shape):
+            assert math.dist(solved[i][:3], (x + .024, y + .012, z - .008)) < 3e-5
+        for hop in (2, 3):
+            for i in range(count - hop):
+                assert abs(math.dist(solved[i][:3], solved[i + hop][:3]) - math.dist(shape[i], shape[i + hop])) < 3e-5
+        print(f"[PASS] backend={backend} ordered rest chords with free rigid transport and legacy descriptor")
+    finally:
+        lib.xpbd_world_destroy(world)
+
+
+def test_hair_cohesion(lib: ctypes.CDLL, backend: int) -> None:
+    assert ctypes.sizeof(HairCohesionDesc) == 160 and HairCohesionDesc.cohesion.offset == 152
+    separations = []
+    # Test compression on the same geometry to check that slack never pushes guides apart.
+    for direction in (1.0, -1.0):
+        pair = []
+        for linked in (False, True):
+            world = create_world(lib, backend, gravity=(0.0, 0.0, 0.0))
+            try:
+                d = HairCohesionDesc()
+                d.struct_size = ctypes.sizeof(d)
+                d.point_count = 8
+                d.strand_count = 2
+                d.strand_offsets = (ctypes.c_uint32 * 3)(0, 4, 8)
+                d.positions_xyz = (ctypes.c_float * 24)(*[v for x in (0.0, .25) for j in range(4)
+                                                         for v in (x, 0.0, .1 * j)])
+                d.velocities_xyz = (ctypes.c_float * 24)(*([-direction, 0., 0.] * 4 + [direction, 0., 0.] * 4))
+                d.inverse_masses = (ctypes.c_float * 8)(*([1.] * 8))
+                rows = (HairCohesionRow * 3)(*[HairCohesionRow(j, j + 4, 1e-6, .01) for j in range(3)])
+                pointer = ctypes.cast(ctypes.pointer(d), ctypes.POINTER(HairDesc))
+                if linked:
+                    d.cohesion_count, d.cohesion = len(rows), rows
+                    rows[0].second = 1
+                    assert lib.xpbd_add_hair(world, pointer) == 0 and 'intra-strand' in last_error(lib)
+                    rows[0].second = 4
+                entity = lib.xpbd_add_hair(world, pointer)
+                assert entity, last_error(lib)
+                step(lib, world, dt=1.0 / 30, substeps=6)
+                p = read_float4(lib, world, entity, BUFFER_POS)
+                pair.append(math.dist(p[1][:3], p[5][:3]))
+            finally:
+                lib.xpbd_world_destroy(world)
+        separations.append(pair)
+    (free, bound), (free_slack, bound_slack) = separations
+    assert free > .30 and .24 < bound < .28, (backend, separations)
+    assert abs(free_slack - bound_slack) < 1e-5, (backend, separations)
+    print(f"[PASS] backend={backend} tension-only colored hair cohesion and descriptor validation")
+
+
 def test_moving_hair_pin(lib: ctypes.CDLL, backend: int) -> None:
     world = create_world(lib, backend, gravity=(0.0, 0.0, 0.0))
     try:
@@ -893,6 +974,8 @@ def main() -> int:
         test_sewing_weld_scatter_residual(lib, backend)
         test_hair(lib, backend)
         test_hair_velocity_decay(lib, backend)
+        test_hair_cohesion(lib, backend)
+        test_hair_rest_chords(lib, backend)
         test_moving_hair_pin(lib, backend)
         test_hair_swept_collider(lib, backend)
     if sys.platform == "darwin":

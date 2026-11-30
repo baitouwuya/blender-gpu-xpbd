@@ -60,23 +60,20 @@ kernel void cloth_hair_solve_bend_override(
     float w2 = max(0.0f, p2.w);
     if (ids.z == ids.w) {
         if (w0 + w1 + w2 <= 0.0f) return;
-        float r0 = rest[c].x;
-        float r1 = rest[c].y;
-        float3 chord = p1.xyz - p0.xyz;
-        float3 q = (p2.xyz - p0.xyz) - chord * r0;
-        float qlen_sq = dot(q, q);
-        if (qlen_sq <= 1e-16f) {
-            lambdas[c] = 0.0f;
-            return;
-        }
-        float inv_qlen = rsqrt(qlen_sq);
-        float qlen = qlen_sq * inv_qlen;
-        float3 n = q * inv_qlen;
-        float C = qlen - r1;
-        float3 g0 = n * (r0 - 1.0f);
-        float3 g1 = n * (-r0);
-        float3 g2 = n;
+        float3 edge0 = p2.xyz - p0.xyz, edge1 = p1.xyz - p2.xyz;
+        float l0 = length(edge0), l1 = length(edge1);
+        if (min(l0, l1) < 1e-7f) return;
+        float3 t0 = edge0 / l0, t1 = edge1 / l1;
+        float3 turn = t0 - t1;
+        float magnitude = sqrt(dot(turn, turn) + 1e-8f);
+        float3 n = turn / magnitude;
+        float scale = rest[c].y;
+        float C = scale * (magnitude - rest[c].x);
+        float3 g0 = -(n - t0 * dot(t0, n)) * (scale / l0);
+        float3 g1 = -(n - t1 * dot(t1, n)) * (scale / l1);
+        float3 g2 = -g0 - g1;
         float denom = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
+        if (denom <= 1e-12f) return;
         float alpha = max(0.0f, props[c].x) * params->inv_dt * params->inv_dt;
         if (denom + alpha <= 1e-12f) return;
         float lambda = lambdas[c];

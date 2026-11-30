@@ -37,6 +37,7 @@ from .extractor import (
     transform_points,
     world_to_local_points,
 )
+from .hair_guides import HairBundleStabilizer, hair_cohesion_links
 from .fluid_scene import (
     DISPLAY_MODIFIER,
     FLUID_INACTIVE_Z,
@@ -55,6 +56,9 @@ from .pc2_io import (
     remove_mesh_cache_modifier,
 )
 from .world_binding import (
+    HAIR_COHESION_DTYPE,
+    XPBD_CAP_HAIR_COHESION,
+    XPBD_CAP_HAIR_REST_CHORDS,
     BACKEND_ENUM_TO_NAME,
     XPBD_CAP_CLOTH_PLASTICITY,
     XPBD_CAP_CLOTH_TEARING,
@@ -84,6 +88,8 @@ from .world_binding import (
     XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION,
     XPBD_HAIR_FLAG_ENABLE_TETHER,
     XPBD_HAIR_FLAG_COMPLIANT_PINS,
+    XPBD_HAIR_FLAG_AUTHORED_REST,
+    XPBD_HAIR_FLAG_REST_CHORDS,
     XPBD_HAIR_COSSERAT_FLAG_ENABLE,
     XPBD_HAIR_COSSERAT_FLAG_USE_INITIAL_ORIENTATIONS,
     XPBD_HAIR_COSSERAT_FLAG_USE_REST_DARBOUX,
@@ -465,6 +471,11 @@ class _HairRecord:
     last_mw: np.ndarray
     writer: Optional[Pc2StreamWriter] = None
     pc2_path: Optional[Path] = None
+    bake_fast_suspended: bool = False
+    bake_driver_obj: Optional[bpy.types.Object] = None
+    bake_driver_to_obj_mw: Optional[np.ndarray] = None
+    bake_static_mw: Optional[np.ndarray] = None
+    stabilizer: Optional[HairBundleStabilizer] = None
 
 
 @dataclass
@@ -1106,7 +1117,46 @@ class XPBDWorldSession:
             gb = data.guide_binding
             offsets = np.arange(0, len(world_pts) + gb.guide_points, gb.guide_points,
                                 dtype=np.uint32) if gb is not None else None
-            hflags = XPBD_HAIR_FLAG_COMPLIANT_PINS
+            pendulum_mode = bool(gb is not None and float(settings.hair_shape_retention) >= 0.55)
+            if pendulum_mode:
+                # Real-gravity pendulum hair regime (proven on 5M XPBD baseline):
+                # - Keeps real downward gravity active at all times (never cancels to 0G on upright spins)
+                # - Uses standalone XPBD_HAIR_FLAG_REST_CHORDS + native dihedral bending to preserve curls/plaits
+                # - Avoids frame_velocity centrifugal tip-speed injection so hair swings tangentially & hangs down.
+                hflags = XPBD_HAIR_FLAG_REST_CHORDS if (self.phase3_caps & XPBD_CAP_HAIR_REST_CHORDS) else 0
+                m_g, k_g = int(gb.num_guides), int(gb.guide_points)
+                pin_gk = np.asarray(pin_w, dtype=np.float32).reshape(m_g, k_g)
+                pts_gk = np.asarray(world_pts, dtype=np.float32).reshape(m_g, k_g, 3)
+                out_pin = np.zeros_like(pin_gk)
+                ties_arr = gb.guide_tie_groups if gb.guide_tie_groups is not None else np.zeros(m_g, dtype=np.int32)
+                r_pins_base = max(2, int(gb.root_pin_points))
+                for gi in range(m_g):
+                    k_min = 2 if ties_arr[gi] > 0 else r_pins_base
+                    k_cap = min(k_g - 1, k_min - 1)
+                    while k_cap + 1 < k_g and float(pin_gk[gi, k_cap + 1]) >= 0.85:
+                        k_cap += 1
+                    if k_cap >= k_g - 3:
+                        out_pin[gi, :] = 1.0
+                        continue
+                    out_pin[gi, :k_cap + 1] = 1.0
+                    l_arc = max(float(np.linalg.norm(np.diff(pts_gk[gi, k_cap:], axis=0), axis=1).sum()), 1e-4)
+                    bang_keep = float(np.clip(0.18 / max(l_arc, 0.09), 1.0, 1.85))
+                    n_free = k_g - (k_cap + 1)
+                    if n_free >= 1:
+                        out_pin[gi, k_cap + 1] = min(0.090, 0.030 * bang_keep)
+                    if n_free >= 2:
+                        out_pin[gi, k_cap + 2] = min(0.028, 0.0088 * bang_keep)
+                    if n_free >= 3:
+                        out_pin[gi, k_cap + 3:] = np.linspace(0.0017, 0.00060, n_free - 2, dtype=np.float32) * bang_keep
+                pin_w = np.ascontiguousarray(out_pin.ravel(), dtype=np.float32)
+            else:
+                hflags = XPBD_HAIR_FLAG_COMPLIANT_PINS
+                if "scalp_gather_end" in obj.data.attributes and settings.hair_shape_retention > 0:
+                    hflags |= XPBD_HAIR_FLAG_AUTHORED_REST
+                if gb is not None and ("scalp_gather_end" in obj.data.attributes or gb.structure_gather is not None):
+                    if not self.phase3_caps & XPBD_CAP_HAIR_REST_CHORDS:
+                        raise RuntimeError("The native XPBD library must be rebuilt for sculpted hair spines.")
+                    hflags |= XPBD_HAIR_FLAG_REST_CHORDS
             if settings.enable_self_collision:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_SELF_COLLISION
             if settings.enable_body_collision:
@@ -1116,20 +1166,34 @@ class XPBDWorldSession:
             if settings.enable_tether:
                 hflags |= XPBD_HAIR_FLAG_ENABLE_TETHER
             segments = np.ascontiguousarray(data.triangles[:, :2], dtype=np.uint32) if offsets is None else None
+            cohesion = None
+            links = hair_cohesion_links(gb) if gb is not None else None
+            if links is not None:
+                if not self.phase3_caps & XPBD_CAP_HAIR_COHESION:
+                    raise RuntimeError("The native XPBD library must be rebuilt for tied hair.")
+                pairs, compliance, slack = links
+                cohesion = np.empty(len(pairs), dtype=HAIR_COHESION_DTYPE)
+                cohesion["first"], cohesion["second"] = pairs.T
+                cohesion["compliance"], cohesion["slack"] = compliance, slack
+            eff_tether_max = 1.06 if pendulum_mode else float(settings.tether_max_scale)
+            eff_tether_stiff = 0.90 if pendulum_mode else float(settings.tether_stiffness)
+            eff_air_drag = max(0.28, float(settings.air_drag)) if pendulum_mode else (float(settings.air_drag) if settings.enable_wind else 0.0)
+            eff_air_lift = 0.03 if pendulum_mode else (float(settings.air_lift) if settings.enable_wind else 0.0)
+            eff_root_stiff = min(0.58, float(settings.hair_root_stiffness)) if pendulum_mode else float(settings.hair_root_stiffness)
             eid = self.client.add_hair(
-                positions_xyz=world_pts, strand_offsets=offsets, segment_indices=segments,
+                positions_xyz=world_pts, strand_offsets=offsets, segment_indices=segments, cohesion=cohesion,
                 pin_weights=pin_w, flags=hflags, material_id=100 + h_idx,
-                root_stiffness=float(settings.hair_root_stiffness),
+                root_stiffness=eff_root_stiff,
                 shape_retention=float(settings.hair_shape_retention),
                 tip_taper=float(settings.hair_tip_taper),
                 self_collision_radius=float(settings.cloth_thickness),
                 friction=float(settings.friction), thickness=float(settings.cloth_thickness),
                 linear_damping=float(settings.damping),
                 constraint_damping=float(settings.constraint_damping),
-                tether_max_scale=float(settings.tether_max_scale),
-                tether_stiffness=float(settings.tether_stiffness),
-                air_drag=float(settings.air_drag) if settings.enable_wind else 0.0,
-                air_lift=float(settings.air_lift) if settings.enable_wind else 0.0,
+                tether_max_scale=eff_tether_max,
+                tether_stiffness=eff_tether_stiff,
+                air_drag=eff_air_drag,
+                air_lift=eff_air_lift,
             )
             if bool(getattr(cfg, "hair_enable_cosserat", False)) and (self.phase3_caps & XPBD_CAP_COSSERAT_HAIR):
                 if offsets is None:
@@ -1166,14 +1230,15 @@ class XPBDWorldSession:
             pins[:, :3] = world_pts
             pins[:, 3] = pin_w
             cfg.stat_sim_verts = len(world_pts)
+            stabilizer = HairBundleStabilizer.from_binding(gb, data.base_local_pos, pin_w) if gb is not None else None
             record = _HairRecord(obj, eid, data, binding, carrier, pins,
-                                 np.asarray(obj.matrix_world, dtype=np.float32).copy())
+                                 np.asarray(obj.matrix_world, dtype=np.float32).copy(),
+                                 stabilizer=stabilizer)
             self.hairs.append(record)
             if self.mode == "BAKE":
                 path = cfg.custom_cache_path.strip()
                 record.pc2_path = Path(bpy.path.abspath(path)) if path else default_cache_path_for_object(obj)
                 record.writer = Pc2StreamWriter(record.pc2_path, len(world_pts), self.first)
-                record.writer.append_frame(world_pts)
 
         # 4. Register Fluid Domain
         if has_fluid and fluid_pts_world is not None:
@@ -1274,7 +1339,85 @@ class XPBDWorldSession:
         fields = _extract_force_fields(self.scene, depsgraph)
         self.client.set_force_fields(fields)
         self.client.set_coupling_matrix(self._build_coupling_config())
+        self._initialize_hair_rest(fields)
         self.done = 1
+
+    def _restore_bake_hair_viewport(self) -> None:
+        saved = getattr(self, "_bake_saved_hair_hide_vp", None)
+        if not saved:
+            return
+        self._bake_saved_hair_hide_vp = []
+        from .. import geonodes as _gn
+        try:
+            for rec in self.hairs:
+                rec.bake_fast_suspended = False
+            for ob, orig_hv in saved:
+                if is_rna_alive(ob):
+                    ob.hide_viewport = orig_hv
+        finally:
+            if getattr(self, "_bake_hair_depth_held", False):
+                self._bake_hair_depth_held = False
+                _gn._HAIR_SAMPLE_DEPTH = max(0, _gn._HAIR_SAMPLE_DEPTH - 1)
+
+    def _initialize_hair_rest(self, fields) -> None:
+        # Co-rotating rest-equilibrium preload R_pins(t) * (-g_world) holds the
+        # authored groom in exact 0 m/s^2 equilibrium at upright rest without
+        # distorting short side locks via a blind multi-second pre-roll.
+        for rec in self.hairs:
+            if rec.writer is not None:
+                rec.writer.append_frame(rec.mesh_data.rest_world_pos)
+
+        if self.mode == "BAKE" and self.hairs:
+            from .. import geonodes as _gn
+            dg = bpy.context.evaluated_depsgraph_get()
+            saved: list[Tuple[bpy.types.Object, bool]] = []
+            seen_ptrs: set[int] = set()
+
+            def _save_hv(ob: bpy.types.Object, new_hv: bool) -> None:
+                ptr = ob.as_pointer()
+                if ptr not in seen_ptrs:
+                    seen_ptrs.add(ptr)
+                    saved.append((ob, bool(ob.hide_viewport)))
+                ob.hide_viewport = new_hv
+
+            any_suspended = False
+            _gn._HAIR_SAMPLE_DEPTH += 1
+            self._bake_hair_depth_held = True
+            try:
+                for rec in self.hairs:
+                    st = rec.mesh_data.hair_stage
+                    if (
+                        st is None
+                        or not st.rigid_local_ok
+                        or rec.obj.animation_data is not None
+                        or len(rec.obj.constraints) > 0
+                        or (st.donor is not None and (st.donor.animation_data is not None or len(st.donor.constraints) > 0))
+                    ):
+                        continue
+                    if rec.obj.parent is None:
+                        rec.bake_static_mw = np.asarray(rec.obj.evaluated_get(dg).matrix_world, dtype=np.float32).copy()
+                    elif rec.obj.parent_type == "OBJECT" and rec.obj.parent.type != "CURVES":
+                        drv = rec.obj.parent
+                        _save_hv(drv, False)
+                        dg_drv = bpy.context.evaluated_depsgraph_get()
+                        drv_mw = drv.evaluated_get(dg_drv).matrix_world
+                        obj_mw = rec.obj.evaluated_get(dg_drv).matrix_world
+                        rec.bake_driver_obj = drv
+                        rec.bake_driver_to_obj_mw = np.asarray(drv_mw.inverted() @ obj_mw, dtype=np.float32)
+                    else:
+                        continue
+                    _save_hv(rec.obj, True)
+                    if st.donor is not None and st.donor.type == "CURVES":
+                        _save_hv(st.donor, True)
+                    rec.bake_fast_suspended = True
+                    any_suspended = True
+                self._bake_saved_hair_hide_vp = saved
+                if not any_suspended:
+                    self._restore_bake_hair_viewport()
+            except Exception:
+                self._bake_saved_hair_hide_vp = saved
+                self._restore_bake_hair_viewport()
+                raise
 
     def _sync_inputs_for_frame(self, depsgraph: bpy.types.Depsgraph) -> None:
         assert self.client is not None
@@ -1313,6 +1456,18 @@ class XPBDWorldSession:
             if not is_rna_alive(rec.obj):
                 continue
             data = rec.mesh_data
+            if rec.bake_fast_suspended:
+                if rec.bake_driver_obj is not None and is_rna_alive(rec.bake_driver_obj) and rec.bake_driver_to_obj_mw is not None:
+                    drv_mw = np.asarray(rec.bake_driver_obj.evaluated_get(depsgraph).matrix_world, dtype=np.float32)
+                    cur_mw = drv_mw @ rec.bake_driver_to_obj_mw
+                else:
+                    cur_mw = rec.bake_static_mw
+                if cur_mw is not None and not np.array_equal(cur_mw, rec.last_mw):
+                    rec.last_mw[:] = cur_mw
+                    pin_positions = transform_points(data.base_local_pos, cur_mw, out=np.ascontiguousarray(rec.pin_targets[:, :3]))
+                    rec.pin_targets[:, :3] = pin_positions
+                    self.client.update_pins(rec.entity_id, rec.pin_targets)
+                continue
             pin_positions, moved = sample_cloth_skinned_world_positions_ex(
                 rec.obj, depsgraph, data.base_local_pos, data.has_pre_deformers,
                 out=np.ascontiguousarray(rec.pin_targets[:, :3]), last_mw=rec.last_mw,
@@ -1503,6 +1658,8 @@ class XPBDWorldSession:
             if not is_rna_alive(rec.obj):
                 continue
             world_pos = self.client.read_render_positions(rec.entity_id)
+            if rec.stabilizer is not None:
+                world_pos = rec.stabilizer.stabilize(world_pos, rec.pin_targets[:, :3], rec.last_mw)
             if rec.writer is not None:
                 rec.writer.append_frame(world_pos)
             else:
@@ -1584,6 +1741,7 @@ class XPBDWorldSession:
         self.done += 1
 
     def publish_bake(self) -> None:
+        self._restore_bake_hair_viewport()
         if self.mode != "BAKE" or self.published:
             return
 
@@ -1701,6 +1859,7 @@ class XPBDWorldSession:
         self.published = True
 
     def close(self, restore_live: bool = False) -> None:
+        self._restore_bake_hair_viewport()
         if restore_live and self.mode == "LIVE":
             for rec in self.cloths:
                 if is_rna_alive(rec.obj):

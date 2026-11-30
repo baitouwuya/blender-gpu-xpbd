@@ -52,6 +52,7 @@ inline void gpuxpbd_parallel_for_range(size_t total, size_t min_grain, const Fn&
 struct ColoredEdgeSet {
     std::vector<int> pairs;          // 2 * C: (u, v)
     std::vector<float> rest_lengths; // C (released from CPU after GPU upload)
+    std::vector<float> compliance;   // C for explicitly parameterized edge rows
     std::vector<int> color_offsets;  // num_colors + 1
     int total_constraints = 0;
 
@@ -114,7 +115,8 @@ inline void build_colored_edges(
     int num_verts,
     const std::vector<std::pair<int, int>>& raw_edges,
     const std::vector<float>& raw_lengths,
-    ColoredEdgeSet& out
+    ColoredEdgeSet& out,
+    const std::vector<float>* compliance = nullptr
 ) {
     int C = static_cast<int>(raw_edges.size());
     out = ColoredEdgeSet{};
@@ -153,6 +155,7 @@ inline void build_colored_edges(
 
     out.pairs.reserve(static_cast<size_t>(C) * 2);
     out.rest_lengths.reserve(static_cast<size_t>(C));
+    if (compliance) out.compliance.reserve(static_cast<size_t>(C));
     out.color_offsets.push_back(0);
 
     for (const auto& bucket : buckets) {
@@ -161,6 +164,7 @@ inline void build_colored_edges(
             out.pairs.push_back(raw_edges[cid].first);
             out.pairs.push_back(raw_edges[cid].second);
             out.rest_lengths.push_back(raw_lengths[cid]);
+            if (compliance) out.compliance.push_back((*compliance)[cid]);
         }
         out.color_offsets.push_back(static_cast<int>(out.rest_lengths.size()));
     }
@@ -744,7 +748,7 @@ inline bool prepare_cloth_topology(
         float a2 = std::sqrt(n2x * n2x + n2y * n2y + n2z * n2z);
 
         const bool strand = out.garment_is_strand[out.sim_garment_id[a]] != 0;
-        // For osculating planes, use the smaller altitude (bounded by the shared
+        // Use the smaller altitude (bounded by the shared
         // edge) so a long outer segment cannot dominate the shorter plane's gradient.
         float h;
         if (strand) {
@@ -925,7 +929,6 @@ inline bool prepare_cloth_topology(
         }
     }
 
-    std::vector<uint8_t> strand_has_rest_plane(strand_neighbors.size(), 0);
     for (int v = 0; v < static_cast<int>(strand_neighbors.size()); ++v) {
         const auto [u, w] = strand_neighbors[v];
         if (w < 0 || has_structural_edge(u, w)) continue; // A three-edge loop is already rigid in stretch.
@@ -945,13 +948,12 @@ inline bool prepare_cloth_topology(
             const float d = a[k] - b[k];
             bend2 += d * d;
         }
-        const float d0 = bend2 > 1e-12f ? (t * len1) * std::sqrt(bend2) : 0.0f;
-        dihedral_hinges.push_back(RawDihedralHinge{lo, hi, v, v, t, d0});
+        // Store the turn of the unit tangents and the dual edge length.
+        // An altitude couples bending to the stretch already solved on both edges.
+        const float turn = std::sqrt(bend2 + 1e-8f);
+        dihedral_hinges.push_back(RawDihedralHinge{lo, hi, v, v, turn, 2.0f * t * len1});
 
-        const float nx = a[1] * b[2] - a[2] * b[1];
-        const float ny = a[2] * b[0] - a[0] * b[2];
-        const float nz = a[0] * b[1] - a[1] * b[0];
-        strand_has_rest_plane[v] = nx * nx + ny * ny + nz * nz > 1e-4f; // |sin(turn)| > 0.01
+
     }
 
     auto resolve_quad_rung = [&](int u, int v, int opp, int& out_qu, int& out_qv) -> bool {
@@ -990,17 +992,10 @@ inline bool prepare_cloth_topology(
         stretch_edges.emplace_back(u, v);
         stretch_lengths.push_back(strand && len < strand_min_length ? 0.0f : len);
 
-        if (strand) {
-            if (strand_has_rest_plane[u] && strand_has_rest_plane[v]) {
-                const auto [u0, u1] = strand_neighbors[u];
-                const auto [v0, v1] = strand_neighbors[v];
-                RawDihedralHinge torsion{};
-                if (make_canonical_hinge(u, v, u0 == v ? u1 : u0, v0 == u ? v1 : v0, 1.0f, torsion)) {
-                    dihedral_hinges.push_back(torsion);
-                }
-            }
-            continue;
-        }
+        // A centerline has no material twist director. Osculating-plane
+        // dihedrals are ill-conditioned near inflections. Twist belongs to
+        // the framed Cosserat rod model rather than these stretch/bend rows.
+        if (strand) continue;
 
         if (ue.opp0 >= 0 && ue.opp1 >= 0 && len > 1e-6f) {
             if (is_diag_edge[e_idx]) {
@@ -1059,7 +1054,6 @@ inline bool prepare_cloth_topology(
         std::vector<int>().swap(shear_hi);
         std::vector<uint8_t>().swap(is_diag_edge);
         std::vector<std::array<int, 2>>().swap(strand_neighbors);
-        std::vector<uint8_t>().swap(strand_has_rest_plane);
     }
 
     // Canonical O(V + C) bucket sort of stretch_edges and dihedral_hinges so constraint coloring

@@ -31,6 +31,8 @@ enum {
     XPBD_CAP_CLOTH_PLASTICITY = 1u << 2,
     XPBD_CAP_CLOTH_TEARING = 1u << 3,
     XPBD_CAP_COSSERAT_HAIR = 1u << 4,
+    XPBD_CAP_HAIR_COHESION = 1u << 5,
+    XPBD_CAP_HAIR_REST_CHORDS = 1u << 6,
 };
 
 typedef uint64_t XpbdWorldHandle;
@@ -145,6 +147,11 @@ enum {
     XPBD_HAIR_FLAG_ENABLE_GROUND = 1u << 2,
     XPBD_HAIR_FLAG_ENABLE_TETHER = 1u << 3,
     XPBD_HAIR_FLAG_COMPLIANT_PINS = 1u << 4,
+    // Use gravity support and a strain-dependent spring for a sculpted groom.
+    XPBD_HAIR_FLAG_AUTHORED_REST = 1u << 6,
+    // Preserve intrinsic curvature with two- and three-edge rest chords.
+    // Requires ordered strand_offsets and uses no pin targets.
+    XPBD_HAIR_FLAG_REST_CHORDS = 1u << 7,
 };
 
 enum {
@@ -247,6 +254,15 @@ typedef struct XpbdClothDesc {
     float air_lift;
 } XpbdClothDesc;
 
+/* An isotropic, tension-only link between particles on distinct strands.
+ * Its limit is the distance at registration plus slack in world units. */
+typedef struct XpbdHairCohesion {
+    uint32_t first;
+    uint32_t second;
+    float compliance;
+    float slack;
+} XpbdHairCohesion;
+
 typedef struct XpbdHairDesc {
     uint32_t struct_size;
     uint32_t flags;
@@ -274,6 +290,10 @@ typedef struct XpbdHairDesc {
     float air_lift;
     uint32_t reserved0; // Former tail padding. Zero for the extended descriptor.
     float linear_damping; // Velocity decay rate (1/s). Legacy 136-byte descriptors use constraint_damping.
+    uint32_t reserved1; // Former tail padding of the 144-byte descriptor.
+    uint32_t cohesion_count;
+    uint32_t reserved2;
+    const XpbdHairCohesion* cohesion; // cohesion_count rows, copied by xpbd_add_hair.
 } XpbdHairDesc;
 
 typedef struct XpbdFluidEmitterSample {
@@ -685,7 +705,12 @@ static_assert(sizeof(XpbdWorldDesc) == 48);
 static_assert(sizeof(XpbdClothDesc) == 192);
 static_assert(offsetof(XpbdHairDesc, reserved0) == 132);
 static_assert(offsetof(XpbdHairDesc, linear_damping) == 136);
-static_assert(sizeof(XpbdHairDesc) == 144);
+static_assert(sizeof(XpbdHairCohesion) == 16);
+static_assert(offsetof(XpbdHairCohesion, compliance) == 8);
+static_assert(offsetof(XpbdHairCohesion, slack) == 12);
+static_assert(offsetof(XpbdHairDesc, cohesion_count) == 144);
+static_assert(offsetof(XpbdHairDesc, cohesion) == 152);
+static_assert(sizeof(XpbdHairDesc) == 160);
 static_assert(sizeof(XpbdFluidEmitterSample) == 32);
 static_assert(sizeof(XpbdFluidOutflow) == 56);
 static_assert(sizeof(XpbdFluidDesc) == 136);

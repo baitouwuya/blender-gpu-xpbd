@@ -38,6 +38,8 @@ void cloth_hair_solve_distance(uint3 dispatch_id : SV_DispatchThreadID) {
     float lambda = constraint_lambdas[c];
     float damping = max(0.0, constraint_props[c].y + cloth_hair_params.constraint_damping);
     float d_lambda = (-C - alpha * lambda) / (denom + damping * cloth_hair_params.inv_dt);
+    // Upper-bound XPBD uses a non-positive multiplier and releases it in slack.
+    if ((flags & 16u) != 0u) d_lambda = min(0.0, lambda + d_lambda) - lambda;
     constraint_lambdas[c] = lambda + d_lambda;
     float3 correction = delta / length_delta * d_lambda;
     float max_correction = max(0.05, cloth_hair_params.thickness * 8.0);
@@ -61,21 +63,21 @@ void cloth_hair_solve_bend(uint3 dispatch_id : SV_DispatchThreadID) {
     float w0 = max(0.0, p0.w), w1 = max(0.0, p1.w), w2 = max(0.0, p2.w);
     if (ids.z == ids.w) {
         if (w0 + w1 + w2 <= 0.0) return;
-        float r0 = constraint_rest[c].x;
-        float r1 = constraint_rest[c].y;
-        float3 chord = p1.xyz - p0.xyz;
-        float3 q = (p2.xyz - p0.xyz) - chord * r0;
-        float qlen = length(q);
-        if (qlen <= 1e-8) {
-            constraint_lambdas[c] = 0.0;
-            return;
-        }
-        float3 n = q / qlen;
-        float C = qlen - r1;
-        float3 g0 = n * (r0 - 1.0);
-        float3 g1 = n * (-r0);
-        float3 g2 = n;
+        float3 edge0 = p2.xyz - p0.xyz, edge1 = p1.xyz - p2.xyz;
+        float l0 = length(edge0), l1 = length(edge1);
+        if (min(l0, l1) < 1e-7) return;
+        float3 t0 = edge0 / l0, t1 = edge1 / l1;
+        float3 turn = t0 - t1;
+        float magnitude = sqrt(dot(turn, turn) + 1e-8);
+        float3 n = turn / magnitude;
+        float scale = constraint_rest[c].y;
+        float C = scale * (magnitude - constraint_rest[c].x);
+        // Project the derivative into each unit tangent's normal plane.
+        float3 g0 = -(n - t0 * dot(t0, n)) * (scale / l0);
+        float3 g1 = -(n - t1 * dot(t1, n)) * (scale / l1);
+        float3 g2 = -g0 - g1;
         float denom = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
+        if (denom <= 1e-12) return;
         float alpha = max(0.0, constraint_props[c].x) * cloth_hair_params.inv_dt * cloth_hair_params.inv_dt;
         if (denom + alpha <= 1e-12) return;
         float lambda = constraint_lambdas[c];

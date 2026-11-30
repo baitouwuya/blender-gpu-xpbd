@@ -71,6 +71,7 @@ enum ConstraintFlags : uint32_t {
     XPBD_CONSTRAINT_TENSION_ONLY = 1u << 1,
     XPBD_CONSTRAINT_BROKEN = 1u << 2,
     XPBD_CONSTRAINT_PLASTIC = 1u << 3,
+    XPBD_CONSTRAINT_HAIR_COHESION = 1u << 4,
 };
 
 inline uint32_t next_grown_capacity(uint32_t current, uint32_t required, uint32_t floor_cap) {

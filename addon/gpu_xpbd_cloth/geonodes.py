@@ -48,7 +48,7 @@ from .core.world_binding import (
     XpbdForceField,
     XpbdWorldClient,
 )
-from .core.hair_guides import ATTR_COHERENT_GROUP, ATTR_HAIR_BIND_U, DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
+from .core.hair_guides import ATTR_COHERENT_GROUP, ATTR_HAIR_BIND_U, ATTR_STRUCTURE_ID, ATTR_STRUCTURE_MOUNT, ATTR_TAIL_BIND_U, DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
 from .core.extractor import (
     HairGuideTopologyError, HairStageContract, _read_hair_topology, evaluated_hair_source, hair_binding_fields_digest,
 )
@@ -977,7 +977,7 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     """Shared direct-cache and guide-skinning graph for both Curves modifiers."""
     ng = bpy.data.node_groups.get((NG_HAIR_CARRIER_DEFORM, None))
     if (ng is not None and ng.get("gpuxpbd_schema") == HAIR_GN_SCHEMA_VERSION
-            and ng.get("gpuxpbd_skin_revision") == 6):
+            and ng.get("gpuxpbd_skin_revision") == 29):
         return ng
     if ng is None:
         ng = bpy.data.node_groups.new(NG_HAIR_CARRIER_DEFORM, "GeometryNodeTree")
@@ -1124,7 +1124,7 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
 
     def axis_angle(axis, angle):
         nd = node("FunctionNodeAxisAngleToRotation")
-        wire(nd.inputs["Axis"], axis)
+        wire(nd.inputs["Axis"], vector("NORMALIZE", axis))
         wire(nd.inputs["Angle"], angle)
         return nd.outputs["Rotation"]
 
@@ -1173,7 +1173,9 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     wire(reference_info.inputs["Object"], gin.outputs[HAIR_BIND_REFERENCE])
     reference_geo = reference_info.outputs["Geometry"]
     frozen_u = sample(reference_geo, "FLOAT", render_u, idx)
-    bind_u, has_bind_u = named("FLOAT", ATTR_HAIR_BIND_U, exists=True)
+    scalp_u, has_bind_u = named("FLOAT", ATTR_HAIR_BIND_U, exists=True)
+    tail_u, has_tail_u = named("FLOAT", ATTR_TAIL_BIND_U, exists=True)
+    bind_u = switch("FLOAT", has_tail_u, scalp_u, tail_u)
     expected_bind_u = sample(car_geo, "BOOLEAN", expected_bind_u, 0)
     spline_factor = node("GeometryNodeSplineParameter").outputs["Factor"]
 
@@ -1360,6 +1362,23 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     kin_geo, (arc_axis, arc_angle) = capture(kin_geo, "POINT", ("VECTOR", "Arc Axis", vector("SCALE", v, sign)),
                                             ("FLOAT", "Arc Angle", theta))
 
+    stage("Measure the structure's macroscopic swing", 3900)
+    # Estimate a director from the body of the spine. Averaging also defines
+    # a usable director for a hook whose endpoint doubles back toward the root.
+    def macro_axis(field):
+        samples = [sample(pos_geo, "FLOAT_VECTOR", field,
+                          integer("ADD", root, math_node("ROUND", math_node("MULTIPLY", last, fraction), None)))
+                   for fraction in (0.5, 0.75, 1.0)]
+        center = vector("SCALE", vector("ADD", vector("ADD", samples[0], samples[1]), samples[2]), 1.0 / 3.0)
+        return vector("SUBTRACT", center, sample(pos_geo, "FLOAT_VECTOR", field, root))
+
+    axis_in, axis_live = macro_axis(p_in), macro_axis(p_live)
+    macro_in = align(frame_in, axis_in)
+    macro_live = align(rotate(macro_in, root_rot), axis_live)
+    macro_rotation = switch("ROTATION", both(has_direction(axis_in), has_direction(axis_live)),
+                            root_rot, rotate(inverse(macro_in), macro_live))
+    kin_geo, (macro_rotation,) = capture(kin_geo, "POINT", ("ROTATION", "Structure Rotation", macro_rotation))
+
     stage("Curve bindings and point parameter", 4450)
     bind_pos = switch("VECTOR", world_skin, pos, sample(reference_geo, "FLOAT_VECTOR", pos, idx))
     cp = node("GeometryNodePointsOfCurve")
@@ -1383,7 +1402,11 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     offset = None
     surface_hold, has_surface_hold = named("FLOAT", "xpbd_surface_hold", exists=True)
     coherent_group = named("INT", ATTR_COHERENT_GROUP)
-    has_coherent_group = compare("INT", "GREATER_THAN", coherent_group, 0)
+    has_structure = compare("INT", "GREATER_THAN", named("INT", ATTR_STRUCTURE_ID), 0)
+    has_coherent_group = either(has_structure, compare("INT", "GREATER_THAN", coherent_group, 0))
+    # Use the same frozen partition that determined guide assignment in the bake.
+    has_tie = sample(car_geo, "BOOLEAN", named("BOOLEAN", "_gpuxpbd_tied_fiber"),
+                     point_of_curve.outputs["Curve Index"], "FACE")
     for g in range(3):
         stage(f"Interpolate guide {g + 1}", 5500 + g * 1050)
         base, weight = donors[g * 2:g * 2 + 2]
@@ -1399,9 +1422,10 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
         # Use the same affine interpolation for rest and solved centers.
         # This preserves rigid motion exactly and cannot overshoot the solver knots.
         d = lerp(d0, d1, mix)
-        r = rotate(sample(kin_geo, "QUATERNION", rotation, a),
-                   axis_angle(sample(kin_geo, "FLOAT_VECTOR", arc_axis, a),
-                              math_node("MULTIPLY", mix, sample(kin_geo, "FLOAT", arc_angle, a))))
+        r_interp = rotate(sample(kin_geo, "QUATERNION", rotation, a),
+                          axis_angle(sample(kin_geo, "FLOAT_VECTOR", arc_axis, a),
+                                     math_node("MULTIPLY", mix, sample(kin_geo, "FLOAT", arc_angle, a))))
+        r = switch("ROTATION", has_structure, r_interp, sample(kin_geo, "QUATERNION", macro_rotation, base))
         rel = vector("SUBTRACT", bind_pos, p)
         # Blend displacements, not absolute positions: the rest state writes a zero offset.
         root_r = sample(kin_geo, "QUATERNION", rotation, base)
@@ -1409,16 +1433,19 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
         leverage = math_node("DIVIDE", vector("LENGTH", rel), span)
         local_confidence = node("ShaderNodeMapRange", interpolation_type="SMOOTHSTEP", clamp=True)
         wire(local_confidence.inputs["Value"], leverage)
-        wire(local_confidence.inputs["From Min"], 1.15)
-        wire(local_confidence.inputs["From Max"], 2.8)
+        wire(local_confidence.inputs["From Min"], 3.8)
+        wire(local_confidence.inputs["From Max"], 7.5)
         wire(local_confidence.inputs["To Min"], 1.0)
         wire(local_confidence.inputs["To Max"], 0.0)
-        # A point well outside a donor's section should follow its broad
-        # motion, with less leverage from the local bend. Rigid motion has
-        # the same rotation at both ends of this blend.
-        offset_pos = lerp(rotate_vector(rel, root_r), rotate_vector(rel, r), local_confidence.outputs["Result"])
-        use_leverage_blend = both(has_surface_hold, negate(has_coherent_group))
-        rotated = vector("SUBTRACT", switch("VECTOR", use_leverage_blend, rotate_vector(rel, r), offset_pos), rel)
+        # Decompose rest offset into near ribbon cross-section (<= 3.2 cm, rotated by local guide r)
+        # and excess outlier lever arm (> 3.2 cm, rotated by rigid skull root_r so distant children
+        # neither shear outward on turns nor seesaw upward above the crown under gravity settle).
+        rel_len = math_node("MAXIMUM", 1e-6, vector("LENGTH", rel))
+        near_scale = math_node("MINIMUM", 1.0, math_node("DIVIDE", 0.028, rel_len))
+        rel_near = vector("SCALE", rel, near_scale)
+        rel_far = vector("SUBTRACT", rel, rel_near)
+        rot_total = vector("ADD", rotate_vector(rel_near, r), rotate_vector(rel_far, root_r))
+        rotated = vector("SUBTRACT", rot_total, rel)
         weighted = vector("SCALE", vector("ADD", d, rotated), weight)
         offset = weighted if offset is None else vector("ADD", offset, weighted)
 
@@ -1443,9 +1470,6 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     wire(root_weight.inputs["To Max"], 0.0)
     fixed = vector("ADD", local_pos, vector("SCALE", root_displacement, root_weight.outputs["Result"]))
     anchored = lerp(fixed, pos, clamp_station(surface_hold))
-    # Integrate edge directions in each attached fiber's own length metric.
-    # Guide transport provides the direction, while the authored strand owns
-    # the edge lengths. This also covers sub-millimeter knots at braid ties.
     stage("Length-preserving surface attachment", 9275)
     curve_of_point = point_of_curve.outputs["Curve Index"]
     prev = integer("MAXIMUM", root_index, integer("SUBTRACT", idx, 1))
@@ -1459,13 +1483,30 @@ def _build_hair_carrier_deform_subgraph() -> bpy.types.NodeTree:
     wire(accum.inputs["Value"], vector("SCALE", direction, rest_length))
     wire(accum.inputs["Group ID"], curve_of_point)
     integrated = vector("ADD", sample(skin_geo, "FLOAT_VECTOR", pos, root_index), accum.outputs["Leading"])
-    skinned = set_position(skin_geo, "Position", switch("VECTOR", has_surface_hold, local_pos, integrated))
+    # Sculpted single-spine structures (ATTR_STRUCTURE_ID > 0) hold their collar up to ATTR_STRUCTURE_MOUNT
+    # and release smoothly into the shared structure transport frame within a bounded transition span.
+    mount_idx = named("INT", ATTR_STRUCTURE_MOUNT)
+    has_mount = compare("INT", "GREATER_EQUAL", mount_idx, 0)
+    local_pt_idx = integer("SUBTRACT", idx, root_index)
+    past_mount = math_node("SUBTRACT", local_pt_idx, mount_idx)
+    mount_prog = node("ShaderNodeMapRange", interpolation_type="LINEAR", clamp=True)
+    wire(mount_prog.inputs["Value"], past_mount)
+    wire(mount_prog.inputs["From Min"], 0.0)
+    wire(mount_prog.inputs["From Max"], 24.0)
+    wire(mount_prog.inputs["To Min"], 0.0)
+    wire(mount_prog.inputs["To Max"], 1.0)
+    mount_release = math_node("SUBTRACT", 1.0, math_node("POWER", mount_prog.outputs["Result"], 0.55))
+    eff_mount = switch("FLOAT", has_mount, 0.0, mount_release)
+    sculpt_hold = math_node("MAXIMUM", clamp_station(surface_hold), eff_mount)
+    sculpt_skinned = lerp(local_pos, pos, sculpt_hold)
+    standard_skinned = switch("VECTOR", has_surface_hold, local_pos, integrated)
+    skinned = set_position(skin_geo, "Position", switch("VECTOR", has_structure, standard_skinned, sculpt_skinned))
     gout = node("NodeGroupOutput")
     captured = _store_hair_bind_stations(ng, rest_geo, rest_u)
     uncached = switch("GEOMETRY", gin.outputs[HAIR_CAPTURE_STATIONS], rest_geo, captured)
     wire(gout.inputs["Geometry"], switch("GEOMETRY", proxy, switch("GEOMETRY", direct, uncached, direct_geo), skinned))
     wire(gout.inputs["Residual Error"], switch("FLOAT", proxy, switch("FLOAT", direct, 1.0, direct_ratio), proxy_ratio))
-    ng["gpuxpbd_skin_revision"] = 6
+    ng["gpuxpbd_skin_revision"] = 29
     ng["gpuxpbd_schema"] = HAIR_GN_SCHEMA_VERSION
     return ng
 
@@ -3274,6 +3315,12 @@ def ensure_gn_carrier_object(
             new_mesh.attributes.new(ATTR_RENDER_HAS_BIND_U, "BOOLEAN", "POINT").data.foreach_set(
                 "value", np.full(nv, gb.render_has_bind_u, dtype=bool),
             )
+            if gb.guide_tie_groups is not None and np.any(gb.guide_tie_groups > 0):
+                tied = gb.guide_tie_groups[gb.curve_g0 // gb.guide_points] > 0
+                # Proxy faces share the render curve ordering, including the existing padding.
+                values = np.zeros(len(new_mesh.polygons), dtype=bool)
+                values[:len(tied)] = tied
+                new_mesh.attributes.new("_gpuxpbd_tied_fiber", "BOOLEAN", "FACE").data.foreach_set("value", values)
             new_mesh["gpuxpbd_guide_sig"] = signature
             new_mesh["gpuxpbd_target_binding_fields"] = hair_stage.target_fields
             new_mesh["gpuxpbd_source_binding_fields"] = hair_stage.source_fields
