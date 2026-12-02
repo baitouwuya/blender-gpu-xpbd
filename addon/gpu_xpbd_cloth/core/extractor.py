@@ -312,9 +312,9 @@ def _read_station_attr(curves, name, label):
     return stations
 
 
-def _read_hair_bind_u(curves, label):
-    tail = _read_station_attr(curves, ATTR_TAIL_BIND_U, label)
-    return tail if tail is not None else _read_station_attr(curves, ATTR_HAIR_BIND_U, label)
+def _read_hair_station_fields(curves, label):
+    return (_read_station_attr(curves, ATTR_HAIR_BIND_U, label),
+            _read_station_attr(curves, ATTR_TAIL_BIND_U, label))
 
 
 def _read_hair_cyclic(curves):
@@ -379,7 +379,7 @@ def _read_tie_fields(curves, offsets):
     index = _read_motion_labels(curves, ATTR_TIE_INDEX)
     tail = _read_station_attr(curves, ATTR_TAIL_BIND_U, curves.name)
     if groups is None and index is None and tail is None:
-        return None, None
+        return None, None, (None, None)
     if groups is None or index is None:
         raise HairGuideTopologyError(f"'{curves.name}': '{ATTR_TIE_GROUP}' and '{ATTR_TIE_INDEX}' are required together.")
     tied = groups > 0
@@ -389,19 +389,28 @@ def _read_tie_fields(curves, offsets):
     if not np.any(tied):
         if tail is not None:
             raise HairGuideTopologyError(f"'{curves.name}': {ATTR_TAIL_BIND_U} requires a tied fiber.")
-        return groups, None
+        return groups, None, (None, None)
     base = _read_station_attr(curves, ATTR_HAIR_BIND_U, curves.name)
     hold = _read_point_float_attr(curves, "xpbd_surface_hold", len(curves.points))
-    count = np.diff(offsets)
-    roots = np.repeat(offsets[:-1], count)
-    curve_indices = np.arange(len(roots)) - roots
-    all_tied = np.repeat(tied, count)
-    prefix = all_tied & (curve_indices <= np.repeat(index, count))
-    if (tail is None or base is None or hold is None or not np.all(np.isfinite(hold[all_tied])) or
-            np.any(tail[~all_tied] != base[~all_tied]) or np.any((tail[all_tied] == 0) != prefix[all_tied]) or
-            np.any(hold[prefix] != 1.0)):
-        raise HairGuideTopologyError(f"'{curves.name}': {ATTR_TAIL_BIND_U} must match loose stations and be zero up to each tied collar with unit xpbd_surface_hold.")
-    return groups, hold
+    error = (f"'{curves.name}': {ATTR_TAIL_BIND_U} must match loose stations and be zero up to each tied "
+             "collar with unit xpbd_surface_hold.")
+    if tail is None or base is None or hold is None:
+        raise HairGuideTopologyError(error)
+    # Keep the expanded masks and station comparisons bounded on high-resolution
+    # grooms. The absolute collar index serves loose rows too (root - 1).
+    collars = offsets[:-1] + index
+    start = 0
+    while start < len(groups):
+        stop = max(start + 1, np.searchsorted(offsets, offsets[start] + 1_000_000, side="right") - 1)
+        a, b = offsets[start], offsets[stop]
+        count = np.diff(offsets[start:stop + 1])
+        all_tied = np.repeat(tied[start:stop], count)
+        prefix = np.arange(a, b, dtype=np.int32) <= np.repeat(collars[start:stop], count)
+        if (np.any(all_tied & ~np.isfinite(hold[a:b])) or np.any(~all_tied & (tail[a:b] != base[a:b])) or
+                np.any(all_tied & ((tail[a:b] == 0) != prefix)) or np.any(prefix & (hold[a:b] != 1.0))):
+            raise HairGuideTopologyError(error)
+        start = stop
+    return groups, hold, (base, tail)
 
 
 def _read_hair_locks(curves: bpy.types.Curves) -> Optional[np.ndarray]:
@@ -447,11 +456,10 @@ def _read_authored_hair_guides(curves: bpy.types.Curves) -> Tuple[Optional[np.nd
     return mask, _read_curve_int_attr(curves, "guide_curve_index")
 
 
-def hair_binding_fields_digest(curves, label):
+def hair_binding_fields_digest(curves, label, *, stations=None):
     """Ordered inputs to proxy selection and station assignment, independent of pose."""
     h = hashlib.blake2b(digest_size=16)
-    base = _read_station_attr(curves, ATTR_HAIR_BIND_U, label)
-    tail = _read_station_attr(curves, ATTR_TAIL_BIND_U, label)
+    base, tail = (_read_hair_station_fields(curves, label) if stations is None else stations)
     fields = [(ATTR_HAIR_BIND_U, base), (ATTR_TAIL_BIND_U, tail)]
     if base is None and tail is None:
         fields.append(("cyclic", _read_hair_cyclic(curves)))
@@ -461,7 +469,7 @@ def hair_binding_fields_digest(curves, label):
     for name, values in fields:
         if values is not None:
             h.update(name.encode() + b"\0")
-            h.update(values.tobytes())
+            h.update(np.ascontiguousarray(values))
     return h.hexdigest()
 
 
@@ -525,13 +533,22 @@ def _hair_point_ids(curves, name):
     return ids
 
 
+def _has_unique_hair_ids(ids):
+    # Seeded IDs usually stay in order. For arbitrary IDs, use a packed int32
+    # sort instead of inserting millions of integers into np.unique's hash table.
+    if np.all(ids[1:] > ids[:-1]):
+        return True
+    ordered = np.sort(ids)
+    return not np.any(ordered[1:] == ordered[:-1])
+
+
 def _seed_hair_point_ids(curves):
     from ..geonodes import HAIR_POINT_ID
 
     if not curves.is_editable or not len(curves.points):
         return
     ids = _hair_point_ids(curves, HAIR_POINT_ID)
-    if ids is not None and len(np.unique(ids)) == len(ids):
+    if ids is not None and _has_unique_hair_ids(ids):
         return
     attr = curves.attributes.get(HAIR_POINT_ID)
     if ids is None and attr is not None:
@@ -556,11 +573,11 @@ def _read_hair_topology(curves, label, expected=None, *, id_attr=None):
     curves.curve_offset_data.foreach_get('value', offsets)
     # Duplicate Hair Curves can regenerate unique native IDs from input order. Keep
     # the copied authored IDs as lineage even when duplicate children share them.
-    def read_ids(name):
+    def read_contract_ids(name):
         return _hair_point_ids(curves, name), _hair_point_ids(curves, HAIR_POINT_ID) if name == 'id' else None
 
     if expected is not None:
-        ids, lineage = read_ids(expected.id_attr)
+        ids, lineage = read_contract_ids(expected.id_attr)
         if (not np.array_equal(offsets, expected.offsets) or not np.array_equal(ids, expected.point_ids)
                 or not np.array_equal(lineage, expected.lineage)):
             raise HairGuideTopologyError(f"'{label}': hair curve order or topology changed; reset or rebake the groom.")
@@ -568,19 +585,23 @@ def _read_hair_topology(curves, label, expected=None, *, id_attr=None):
     if offsets[0] != 0 or offsets[-1] != npoints or np.any(np.diff(offsets) <= 0):
         raise HairGuideTopologyError(f"'{label}' has invalid hair curve offsets.")
     if id_attr is not None:
-        ids, lineage = read_ids(id_attr)
+        ids, lineage = read_contract_ids(id_attr)
         if ids is None:
             raise HairGuideTopologyError(f"'{label}': hair point IDs were removed; reset or rebake the groom.")
         return HairCurveTopology(offsets, ids, id_attr, lineage)
-    for name in (HAIR_POINT_ID, 'id'):
-        ids, lineage = read_ids(name)
-        if ids is not None and len(np.unique(ids)) == npoints:
-            return HairCurveTopology(offsets, ids, name, lineage)
+    lineage = _hair_point_ids(curves, HAIR_POINT_ID)
+    if lineage is not None:
+        # Repeated roots prove that some seeded IDs were copied by a curve
+        # duplicator. Skip sorting the full point domain in that common case.
+        if _has_unique_hair_ids(lineage[offsets[:-1]]) and _has_unique_hair_ids(lineage):
+            return HairCurveTopology(offsets, lineage, HAIR_POINT_ID)
+    ids = _hair_point_ids(curves, 'id')
+    if ids is not None and _has_unique_hair_ids(ids):
+        return HairCurveTopology(offsets, ids, 'id', lineage)
     # Custom GN modifiers can propagate seeded HAIR_POINT_ID across sibling clones
-    # without generating 'id'.
-    ids, lineage = read_ids(HAIR_POINT_ID)
-    if ids is not None and np.any(ids != 0):
-        return HairCurveTopology(offsets, ids, HAIR_POINT_ID, lineage)
+    # without generating 'id'. Preserve that ordered lineage for validation.
+    if lineage is not None and np.any(lineage != 0):
+        return HairCurveTopology(offsets, lineage, HAIR_POINT_ID)
     raise HairGuideTopologyError(
         f"'{label}' has no unique POINT IDs at the simulation input. Place dynamics before topology generation "
         "or provide a stable, unique POINT INT 'id' on the evaluated curves."
@@ -590,7 +611,7 @@ def _read_hair_topology(curves, label, expected=None, *, id_attr=None):
 def _read_hair_positions(curves, scratch=None):
     size = len(curves.points) * 3
     buf = scratch[:size] if scratch is not None and scratch.size >= size else np.empty(size, dtype=np.float32)
-    curves.points.foreach_get('position', buf)
+    curves.position_data.foreach_get('vector', buf)
     return buf.reshape(-1, 3)
 
 
@@ -707,27 +728,32 @@ def _can_reuse_rigid_hair_local(obj, binding, donor) -> bool:
     return True
 
 
-def _fit_rigid_proxy_clearance(obj, binding, profile, stage, gb, matrix):
+def _rigid_proxy_collider(obj, binding, depsgraph):
+    """Find the co-moving rigid collider in the already evaluated rest graph."""
+    if not binding.get_value("Surface Collision", True):
+        return None
+    body = binding.get_value("Body Collider") or obj.gpuxpbd.collider_object
+    if (body is None or body.parent is None or body.parent != obj.parent
+            or body.parent_type != 'OBJECT' or obj.parent_type != 'OBJECT'
+            or body.animation_data is not None or obj.animation_data is not None
+            or body.constraints or obj.constraints or not _is_rigid_collider_object(body)):
+        return None
+    return body, body.evaluated_get(depsgraph)
+
+
+def _fit_rigid_proxy_clearance(collider, profile, gb, matrix):
     """Match retained guide rest lengths and targets to a co-moving closed body.
 
     A captured guide chord can cut a closed body even when the source spline
     clears it. Resolve that conflict at bind time. The render strands still
     use their own rest coordinates and UV anchors.
     """
-    if not stage.rigid_local_ok or not profile.enable_body_collision:
+    if collider is None or not profile.enable_body_collision:
         return gb
-    body = binding.get_value("Body Collider") or obj.gpuxpbd.collider_object
-    if (body is None or body.parent is None or body.parent != obj.parent
-            or body.parent_type != 'OBJECT' or obj.parent_type != 'OBJECT'
-            or body.animation_data is not None or obj.animation_data is not None
-            or body.constraints or obj.constraints or not _is_rigid_collider_object(body)):
-        return gb
-
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
 
-    dg = bpy.context.evaluated_depsgraph_get()
-    evaluated = body.evaluated_get(dg)
+    body, evaluated = collider
     mesh = evaluated.data
     mesh.calc_loop_triangles()
     tri = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
@@ -736,14 +762,21 @@ def _fit_rigid_proxy_clearance(obj, binding, profile, stage, gb, matrix):
     # Open or inconsistently oriented surfaces do not define a bind interior.
     if not len(tri):
         return gb
-    edges = np.stack((tri, np.roll(tri, -1, axis=1)), axis=2).reshape(-1, 2)
-    _, groups, counts = np.unique(np.sort(edges, axis=1), axis=0, return_inverse=True, return_counts=True)
-    if np.any(counts != 2) or np.any(np.bincount(groups, weights=edges[:, 0] < edges[:, 1]) != 1):
+    u, v = tri.ravel(), tri[:, [1, 2, 0]].ravel()
+    edge_keys = np.minimum(u, v).astype(np.int64) * len(mesh.vertices) + np.maximum(u, v)
+    order = np.argsort(edge_keys)
+    keys = edge_keys[order]
+    orientation = (u < v)[order]
+    if (len(keys) % 2 or np.any(keys[::2] != keys[1::2]) or np.any(keys[1:-1:2] == keys[2::2])
+            or np.any(orientation[::2] == orientation[1::2])):
         return gb
-    vertices = [evaluated.matrix_world @ v.co for v in mesh.vertices]
-    if sum(vertices[a].dot(vertices[b].cross(vertices[c])) for a, b, c in tri) <= 0:
+    local = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+    mesh.vertices.foreach_get("co", local.ravel())
+    vertices = transform_points(local, evaluated.matrix_world)
+    a, b, c = vertices[tri].astype(np.float64).transpose(1, 0, 2)
+    if np.einsum("ij,ij->", a, np.cross(b, c)) <= 0:
         return gb
-    tree = BVHTree.FromPolygons(vertices, tri.tolist(), all_triangles=True)
+    tree = BVHTree.FromPolygons(vertices.tolist(), tri.tolist(), all_triangles=True)
     cfg = body.gpuxpbd
     body_margin = float(cfg.collider_margin) if cfg.use_collider_override else 0.008
     clearance = float(profile.cloth_thickness) + max(0.001, body_margin)
@@ -1113,6 +1146,42 @@ def _cap_guide_radii(
     return np.maximum(np.float32(0.05), authored * np.maximum(np.float32(0.5), limit))
 
 
+@contextmanager
+def _evaluated_hair_rest(binding, need_stations):
+    from ..geonodes import suspend_gn_post_cloth_for_sample
+
+    obj = binding.obj
+    station_names = (ATTR_TAIL_BIND_U, ATTR_HAIR_BIND_U)
+    authored = any(name in obj.data.attributes for name in station_names)
+    capture = need_stations and not authored
+    if not capture and binding.is_top_level_modifier and not binding.get_value("_Cache Active", False):
+        mods = list(obj.modifiers)
+        downstream = mods[mods.index(binding.modifier) + 1:]
+        if not any(mod.show_viewport or mod.show_render for mod in downstream) and not binding.has_baked_pc2_modifier():
+            # An inactive last-stage boundary already exposes the input groom.
+            # Retagging it just to enter/exit suspension forces density and UV
+            # deform to run again, even though nothing in the stack changed.
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            evaluated = obj.evaluated_get(depsgraph)
+            if (not need_stations or not isinstance(evaluated.data, bpy.types.Curves)
+                    or any(name in evaluated.data.attributes for name in station_names)):
+                yield depsgraph, evaluated
+                return
+            capture = True
+
+    while True:
+        with suspend_gn_post_cloth_for_sample(binding, capture_bind_stations=capture):
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            evaluated = obj.evaluated_get(depsgraph)
+            # An upstream GN modifier can drop an authored attribute. In that
+            # case evaluate again with capture enabled for the implicit arc.
+            if (not need_stations or capture or not isinstance(evaluated.data, bpy.types.Curves)
+                    or any(name in evaluated.data.attributes for name in station_names)):
+                yield depsgraph, evaluated
+                return
+        capture = True
+
+
 def extract_cloth_topology(
     obj: bpy.types.Object,
     depsgraph: bpy.types.Depsgraph,
@@ -1170,16 +1239,14 @@ def extract_cloth_topology(
         if donor is not None:
             _seed_hair_point_ids(donor.data)
 
-        with suspend_gn_post_cloth_for_sample(binding, capture_bind_stations=use_proxy or donor is not None):
-            dg = bpy.context.evaluated_depsgraph_get()
-            ev_obj = obj.evaluated_get(dg)
+        with _evaluated_hair_rest(binding, need_stations=use_proxy or donor is not None) as (dg, ev_obj):
             ev_curves = ev_obj.data
             target_topology = _read_hair_topology(ev_curves, obj.name)
             num_verts, num_curves = target_topology.point_ids.size, target_topology.offsets.size - 1
             base_local = _read_hair_positions(ev_curves)
             offsets = target_topology.offsets
             mw = ev_obj.matrix_world.copy()
-            ties, donor_hold = _read_tie_fields(ev_curves, offsets)
+            ties, donor_hold, target_stations = _read_tie_fields(ev_curves, offsets)
             has_ties = ties is not None and np.any(ties > 0)
             structures = _read_motion_labels(ev_curves, ATTR_STRUCTURE_ID)
             has_structures = structures is not None and np.any(structures > 0)
@@ -1192,13 +1259,15 @@ def extract_cloth_topology(
             if proxy:
                 if binding.cloth_group.get("gpuxpbd_schema") != HAIR_GN_SCHEMA_VERSION:
                     raise HairGuideTopologyError(f"'{obj.name}': upgrade the Hair Dynamics node group before rebinding guide proxies.")
-                bind_u = _read_hair_bind_u(ev_curves, obj.name)
+                if not has_ties:
+                    target_stations = (_read_station_attr(ev_curves, ATTR_HAIR_BIND_U, obj.name), None)
+                bind_u = target_stations[1] if has_ties else target_stations[0]
                 if bind_u is None:
                     arc_cyclic = _read_hair_cyclic(ev_curves)
                     arc_u = _read_point_float_attr(ev_curves, ATTR_RENDER_BIND_U, num_verts)
                     if arc_u is None:
                         raise HairGuideTopologyError(f"'{obj.name}': Hair Dynamics did not capture Spline Parameter on its rest groom.")
-                target_fields = source_fields = hair_binding_fields_digest(ev_curves, obj.name)
+                target_fields = source_fields = hair_binding_fields_digest(ev_curves, obj.name, stations=target_stations)
             donor_plan = None
             field_curves = ev_curves
             guide_mask = guide_index = None
@@ -1207,19 +1276,24 @@ def extract_cloth_topology(
                 ev_donor = evaluated_hair_source(donor, dg)
                 field_curves = ev_donor.data
                 source_topology = _read_hair_topology(field_curves, donor.name)
-                donor_ties, donor_hold = _read_tie_fields(field_curves, source_topology.offsets)
+                donor_ties, donor_hold, donor_stations = _read_tie_fields(field_curves, source_topology.offsets)
+                if donor_hold is None:
+                    donor_stations = (_read_station_attr(field_curves, ATTR_HAIR_BIND_U, donor.name), None)
                 locks, donor_locks = _read_external_hair_locks(ev_curves, field_curves)
                 donor_mask, _ = _read_authored_hair_guides(field_curves)
-                donor_bind_u = _read_hair_bind_u(field_curves, donor.name)
+                donor_bind_u = donor_stations[1] if donor_stations[1] is not None else donor_stations[0]
                 if donor_bind_u is None:
                     donor_arc_cyclic = _read_hair_cyclic(field_curves)
-                source_fields = hair_binding_fields_digest(field_curves, donor.name)
+                source_fields = hair_binding_fields_digest(field_curves, donor.name, stations=donor_stations)
                 try:
                     relative = mw.inverted() @ ev_donor.matrix_world
                 except ValueError as exc:
                     raise HairGuideTopologyError(f"'{obj.name}': External Guide Curves requires an invertible groom transform.") from exc
+                donor_points = _read_hair_positions(field_curves)
+                if not np.array_equal(np.asarray(relative), np.eye(4)):
+                    donor_points = transform_points(donor_points, relative)
                 donor_plan = HairGuideSource(
-                    transform_points(_read_hair_positions(field_curves), relative),
+                    donor_points,
                     source_topology.offsets, donor_locks, donor_mask, bind_u=donor_bind_u,
                     coherent_groups=_read_curve_int_attr(field_curves, ATTR_COHERENT_GROUP),
                     tie_groups=donor_ties, structure_ids=_read_motion_labels(field_curves, ATTR_STRUCTURE_ID),
@@ -1240,10 +1314,12 @@ def extract_cloth_topology(
                     rest_d2g = np.asarray(mw.inverted() @ donor.evaluated_get(dg).matrix_world, dtype=np.float32)
                 except ValueError:
                     rigid_ok = False
+            world_is_local = np.array_equal(np.asarray(mw), np.eye(4))
+            bind_world = (base_local if world_is_local else transform_points(base_local, mw)) if proxy else None
             hair_stage = HairStageContract(
                 key, target_topology, source_topology, donor, obj.data, (donor or obj).data,
-                transform_points(base_local, mw) if proxy else None,
-                bind_local_is_world=donor is None and np.array_equal(np.asarray(mw), np.eye(4)),
+                bind_world,
+                bind_local_is_world=donor is None and world_is_local,
                 target_fields=target_fields, source_fields=source_fields,
                 rigid_local_ok=rigid_ok,
                 upstream_inputs_sig=_upstream_hair_inputs_sig(obj, binding.modifier) if rigid_ok else None,
@@ -1286,6 +1362,9 @@ def extract_cloth_topology(
                     coherent_groups=donor_plan.coherent_groups, tie_groups=donor_plan.tie_groups,
                     structure_ids=donor_plan.structure_ids,
                 )
+            # A spline-factor probe may free evaluated RNA. Capture the body
+            # afterwards and reuse it without evaluating the restored groom.
+            collider = _rigid_proxy_collider(obj, gn_binding, dg) if proxy and rigid_ok and gn_binding else None
 
         gb = None
         if proxy:
@@ -1328,8 +1407,8 @@ def extract_cloth_topology(
             tie_groups=(np.where(gb.guide_structure_ids > 0, 0, gb.guide_tie_groups)
                         if gb is not None else None),
         )
-        if gb is not None and gn_binding is not None:
-            gb = _fit_rigid_proxy_clearance(obj, gn_binding, profile, hair_stage, gb, mw)
+        if collider is not None:
+            gb = _fit_rigid_proxy_clearance(collider, profile, gb, mw)
             base_local, eval_world = gb.guide_base_local, gb.guide_rest_world
         if gb is not None and gb.num_guides > 1 and profile.enable_self_collision:
             t_mult = _cap_guide_radii(eval_world, seg_tris, gb.guide_points, profile.cloth_thickness, t_mult, pin_weights)

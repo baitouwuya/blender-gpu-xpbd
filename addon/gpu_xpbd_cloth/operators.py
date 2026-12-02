@@ -94,7 +94,11 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
 
     _timer = None
     _session: Optional[XPBDWorldSession] = None
+    _scene = None
+    _wm = None
+    _area = None
     _saved_frame: int = 1
+    _frame_prepared: bool = False
     _t0: float = 0.0
 
     @classmethod
@@ -110,153 +114,154 @@ class GPUXPBD_OT_bake_cache(bpy.types.Operator):
             return False
         return not has_active_world_sessions()
 
-    def _finish(self, context, cancelled: bool = False) -> None:
-        wm = context.window_manager
-        if self._timer is not None:
-            wm.event_timer_remove(self._timer)
-            self._timer = None
-        if getattr(context, "area", None) is not None:
-            context.area.header_text_set(None)
-
+    def _begin(self, context) -> bool:
         scene = context.scene
-        scene.gpuxpbd.bake_running = False
-        scene.gpuxpbd.bake_progress_text = ""
-        scene.xpbd_world.bake_running = False
-        scene.xpbd_world.bake_progress_text = ""
+        wcfg = scene.xpbd_world
+        self._first = int(wcfg.bake_frame_start if wcfg.use_custom_frame_range else scene.frame_start)
+        self._last = int(wcfg.bake_frame_end if wcfg.use_custom_frame_range else scene.frame_end)
+        if self._last < self._first:
+            self.report({"ERROR"}, tr_rpt("End frame must be >= Start frame"))
+            return False
 
-        if self._session is not None:
-            sess = self._session
-            self._session = None
-            try:
-                if not cancelled and sess.done >= sess.frames:
-                    sess.publish_bake()
-                    elapsed = max(1e-4, time.perf_counter() - self._t0)
-                    avg_fps = sess.done / elapsed
-                    report_parts = [
-                        tr_rpt("Baked {frames} frames in {sec:.2f}s ({fps:.1f} FPS)").format(
-                            frames=sess.done, sec=elapsed, fps=avg_fps
-                        )
-                    ]
-                    for rec in sess.cloths:
-                        if rec.stability_report is not None:
-                            report_parts.append(rec.stability_report.summary)
-                    self.report({"INFO"}, " | ".join(report_parts))
-                elif cancelled:
-                    self.report({"WARNING"}, tr_rpt("GPU XPBD bake cancelled by user"))
-            finally:
-                sess.close()
-        scene.frame_set(self._saved_frame)
-        if getattr(context, "area", None) is not None:
-            context.area.tag_redraw()
+        self._scene = scene
+        self._wm = context.window_manager
+        self._area = context.area
+        self._saved_frame = int(scene.frame_current)
+        self._frame_prepared = False
+        self._t0 = time.perf_counter()
+        scene.gpuxpbd.bake_running = wcfg.bake_running = True
+        self._wm.progress_begin(0, 100)
+        self._progress(0, tr_iface("Preparing GPU XPBD bake"))
+        return True
 
-    def execute(self, context):
+    def _progress(self, percent, message):
+        self._wm.progress_update(percent)
+        self._scene.gpuxpbd.bake_progress_text = message
+        self._scene.xpbd_world.bake_progress_text = message
+        if is_rna_alive(self._area):
+            self._area.header_text_set(message)
+            self._area.tag_redraw()
+
+    def _prepare_frame(self):
         from .geonodes import close_gn_timeline_session
 
         close_gn_timeline_session()
-        scene = context.scene
-        self._saved_frame = int(scene.frame_current)
-        wcfg = scene.xpbd_world
-        f_start = int(wcfg.bake_frame_start if wcfg.use_custom_frame_range else scene.frame_start)
-        f_end = int(wcfg.bake_frame_end if wcfg.use_custom_frame_range else scene.frame_end)
-        if f_end < f_start:
-            self.report({"ERROR"}, tr_rpt("End frame must be >= Start frame"))
-            return {"CANCELLED"}
+        self._frame_prepared = True
+        self._scene.frame_set(self._first)
+        self._progress(2, tr_iface("Extracting GPU XPBD simulation input"))
 
-        scene.frame_set(f_start)
-        t0 = time.perf_counter()
-        try:
-            sess = XPBDWorldSession(context, mode="BAKE", frame_start=f_start, frame_end=f_end)
-        except Exception as exc:
-            scene.frame_set(self._saved_frame)
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
+    def _step_progress(self, session):
+        message = tr_iface("GPU XPBD Bake: Frame {cur}/{end} ({ms:.1f} ms)").format(
+            cur=session.first + session.done - 1, end=session.last, ms=session._last_step_ms,
+        )
+        self._progress(5 + 90 * session.done / session.frames, message)
 
+    def _publish(self):
+        sess = self._session
+        self._progress(95, tr_iface("Publishing GPU XPBD cache"))
+        sess.publish_bake()
+        self._wm.progress_update(100)
+        elapsed = max(1e-4, time.perf_counter() - self._t0)
+        reports = [tr_rpt("Baked {frames} frames in {sec:.2f}s ({fps:.1f} FPS)").format(
+            frames=sess.done, sec=elapsed, fps=sess.done / elapsed,
+        )]
+        reports.extend(rec.stability_report.summary for rec in sess.cloths if rec.stability_report is not None)
+        self.report({"INFO"}, " | ".join(reports))
+
+    def _finish(self):
+        scene, wm, area = self._scene, self._wm, self._area
+        if scene is None:
+            return
+        self._scene = self._wm = self._area = None
+        sess, self._session = self._session, None
+        if self._timer is not None:
+            wm.event_timer_remove(self._timer)
+            self._timer = None
         try:
-            for f in range(f_start + 1, f_end + 1):
-                scene.frame_set(f)
-                depsgraph = context.evaluated_depsgraph_get()
-                sess.step_frame(depsgraph, frame=f)
-            sess.publish_bake()
-            elapsed = max(1e-4, time.perf_counter() - t0)
-            self.report(
-                {"INFO"},
-                tr_rpt("Baked {frames} frames in {sec:.2f}s ({fps:.1f} FPS)").format(
-                    frames=sess.done, sec=elapsed, fps=sess.done / elapsed
-                ),
-            )
+            if sess is not None:
+                sess.close()
+        finally:
+            wm.progress_end()
+            if is_rna_alive(scene):
+                scene.gpuxpbd.bake_running = scene.xpbd_world.bake_running = False
+                scene.gpuxpbd.bake_progress_text = scene.xpbd_world.bake_progress_text = ""
+                if self._frame_prepared:
+                    scene.frame_set(self._saved_frame)
+            if is_rna_alive(area):
+                area.header_text_set(None)
+                area.tag_redraw()
+
+    def execute(self, context):
+        if not self._begin(context):
+            return {"CANCELLED"}
+        try:
+            self._prepare_frame()
+            self._session = XPBDWorldSession(context, mode="BAKE", frame_start=self._first, frame_end=self._last)
+            sess = self._session
+            self._step_progress(sess)
+            for frame in range(self._first + 1, self._last + 1):
+                self._scene.frame_set(frame)
+                sess.step_frame(context.evaluated_depsgraph_get(), frame=frame)
+                self._step_progress(sess)
+            self._publish()
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         finally:
-            sess.close()
-            scene.frame_set(self._saved_frame)
+            self._finish()
         return {"FINISHED"}
 
     def invoke(self, context, _event):
-        if bpy.app.background:
+        if bpy.app.background or context.window is None:
             return self.execute(context)
-
-        from .geonodes import close_gn_timeline_session
-
-        close_gn_timeline_session()
-        scene = context.scene
-        self._saved_frame = int(scene.frame_current)
-        wcfg = scene.xpbd_world
-        f_start = int(wcfg.bake_frame_start if wcfg.use_custom_frame_range else scene.frame_start)
-        f_end = int(wcfg.bake_frame_end if wcfg.use_custom_frame_range else scene.frame_end)
-        if f_end < f_start:
-            self.report({"ERROR"}, tr_rpt("End frame must be >= Start frame"))
+        if not self._begin(context):
             return {"CANCELLED"}
-
-        scene.frame_set(f_start)
         try:
-            self._session = XPBDWorldSession(context, mode="BAKE", frame_start=f_start, frame_end=f_end)
+            self._timer = self._wm.event_timer_add(0.01, window=context.window)
+            self._wm.modal_handler_add(self)
         except Exception as exc:
-            scene.frame_set(self._saved_frame)
             self.report({"ERROR"}, str(exc))
+            self._finish()
             return {"CANCELLED"}
-
-        self._t0 = time.perf_counter()
-        scene.gpuxpbd.bake_running = True
-        scene.xpbd_world.bake_running = True
-        wm = context.window_manager
-        self._timer = wm.event_timer_add(0.005, window=context.window)
-        wm.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
-    def modal(self, context, event):
-        if event.type == "ESC":
-            self._finish(context, cancelled=True)
-            return {"CANCELLED"}
-        if event.type != "TIMER":
-            return {"PASS_THROUGH"}
-        if self._session is None or not self._session.is_open:
-            self._finish(context, cancelled=True)
-            return {"CANCELLED"}
+    def cancel(self, _context):
+        self._finish()
 
-        sess = self._session
-        scene = context.scene
+    def modal(self, context, event):
+        if event.type == "ESC" or context.scene != self._scene:
+            self._finish()
+            self.report({"WARNING"}, tr_rpt("GPU XPBD bake cancelled by user"))
+            return {"CANCELLED"}
+        if event.type != "TIMER" or getattr(event, "timer", self._timer) != self._timer:
+            return {"PASS_THROUGH"}
         try:
-            if sess.done < sess.frames:
-                cur_f = sess.first + sess.done
-                scene.frame_set(cur_f)
-                depsgraph = context.evaluated_depsgraph_get()
-                sess.step_frame(depsgraph, frame=cur_f)
-                msg = tr_iface("GPU XPBD Bake: Frame {cur}/{end} ({ms:.1f} ms)").format(
-                    cur=cur_f, end=sess.last, ms=sess._last_step_ms
-                )
-                scene.gpuxpbd.bake_progress_text = msg
-                scene.xpbd_world.bake_progress_text = msg
-                if getattr(context, "area", None) is not None:
-                    context.area.header_text_set(msg)
-                    context.area.tag_redraw()
+            # Yield between startup phases so Blender can paint progress and
+            # dispatch cancellation before sampling or constructing the world.
+            if not self._frame_prepared:
+                self._prepare_frame()
                 return {"RUNNING_MODAL"}
+            if self._session is None:
+                self._session = XPBDWorldSession(context, mode="BAKE", frame_start=self._first, frame_end=self._last)
+                self._step_progress(self._session)
+                return {"RUNNING_MODAL"}
+            sess = self._session
+            if not sess.is_open:
+                self._finish()
+                return {"CANCELLED"}
+            if sess.done < sess.frames:
+                frame = sess.first + sess.done
+                self._scene.frame_set(frame)
+                sess.step_frame(context.evaluated_depsgraph_get(), frame=frame)
+                self._step_progress(sess)
+                return {"RUNNING_MODAL"}
+            self._publish()
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
-            self._finish(context, cancelled=True)
+            self._finish()
             return {"CANCELLED"}
 
-        self._finish(context, cancelled=False)
+        self._finish()
         return {"FINISHED"}
 
 

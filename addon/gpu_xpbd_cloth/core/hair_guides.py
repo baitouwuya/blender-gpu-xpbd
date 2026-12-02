@@ -159,58 +159,140 @@ def _farthest(features: np.ndarray, count: int, preferred: np.ndarray) -> np.nda
     np.subtract(features, features.mean(axis=0), out=diff)
     d2 = np.einsum("ij,ij->i", diff, diff)
     i = int(priority[np.argmin(d2[priority])]) if priority.size else int(np.argmin(d2))
+    # On a wide donor lock, points beyond this one-axis radius cannot
+    # improve even the current worst distance. Keep original row order for
+    # the argmax and its deterministic handling of ties.
+    prune = len(features) >= 8192 and count >= 64
+    if prune:
+        axis = int(np.ptp(features, axis=0).argmax())
+        order = np.argsort(features[:, axis], kind="stable")
+        coordinate = features[order, axis].astype(np.float64)
+        sorted_features = features[order]
+        radius = np.inf
     for j in range(count):
         chosen[j] = i
-        np.subtract(features, features[i], out=diff)
-        np.einsum("ij,ij->i", diff, diff, out=distance)
-        np.minimum(nearest, distance, out=nearest)
+        if j + 1 == count:
+            break
+        if prune and np.isfinite(radius):
+            center = float(features[i, axis])
+            lo = coordinate.searchsorted(center - radius, side="left")
+            hi = coordinate.searchsorted(center + radius, side="right")
+            ids = order[lo:hi]
+            delta = diff[:hi - lo]
+            local_dist = distance[:hi - lo]
+            np.subtract(sorted_features[lo:hi], features[i], out=delta)
+            np.einsum("ij,ij->i", delta, delta, out=local_dist)
+            nearest[ids] = np.minimum(nearest[ids], local_dist)
+        else:
+            np.subtract(features, features[i], out=diff)
+            np.einsum("ij,ij->i", diff, diff, out=distance)
+            np.minimum(nearest, distance, out=nearest)
         nearest[i] = -1.0
+        if prune:
+            # Allow for coordinate subtraction and squaring in float32.
+            radius = np.sqrt(max(float(nearest.max()), 0.0)) * (1.0 + 8 * np.finfo(np.float32).eps)
         i = int(priority[np.argmax(nearest[priority])]) if j + 1 < priority.size else int(np.argmax(nearest))
     return chosen
 
 
-def _nearest_guides(features, departure, guide_features, guide_departure, groups):
+def _guide_search_leaves(features, guide_features, members, begin, end):
+    """Partition a wide lock into spatial leaves with the same cuts on both domains."""
+    pending = [(np.arange(begin, end, dtype=np.int32), members)]
+    leaves = []
+    while pending:
+        slots, rows = pending.pop()
+        points = guide_features[slots]
+        if len(slots) <= 32:
+            leaves.append((slots, rows, points.min(axis=0), points.max(axis=0)))
+            continue
+        axis = int(np.ptp(points, axis=0).argmax())
+        mid = len(slots) // 2
+        order = np.argpartition(points[:, axis], mid)
+        left = features[rows, axis] < points[order[mid], axis]
+        pending.append((slots[order[mid:]], rows[~left]))
+        pending.append((slots[order[:mid]], rows[left]))
+    return leaves
+
+
+def _nearest_guides(features, departure, guide_features, guide_departure, groups, single_slots, lock_count):
     norms = np.einsum("ij,ij->i", features, features)
     guide_norms = np.einsum("ij,ij->i", guide_features, guide_features)
     index = np.empty((features.shape[0], 3), dtype=np.int32)
     weights = np.zeros(index.shape, dtype=np.float32)
+    single = single_slots >= 0
+    index[single] = single_slots[single, None]
+    weights[single, 0] = 1.0
+
+    def score(ids, f, d, gnorm):
+        distance = features[ids] @ f
+        distance *= -2.0
+        distance += norms[ids, None]
+        distance += gnorm
+        np.maximum(distance, 0.0, out=distance)
+        # Equal roots can still have opposing departures within a lock.
+        distance += np.float32(4.0) * ((departure[ids] @ d) < 0.0)
+        return distance
+
+    def table(slots):
+        return (np.ascontiguousarray(guide_features[slots].T),
+                np.ascontiguousarray(guide_departure[slots].T), guide_norms[slots])
+
+    def assign(ids, slots, d2, k):
+        if k == 1:
+            closest = slots[d2.argmin(axis=1)]
+            index[ids] = closest[:, None]
+            weights[ids, 0] = 1.0
+            return
+        rows = np.arange(ids.size)
+        for j in range(k):
+            closest = d2.argmin(axis=1)
+            index[ids, j] = slots[closest]
+            weights[ids, j] = 1.0 / (d2[rows, closest] + 1e-10)
+            d2[rows, closest] = np.inf
+        index[ids, k:] = index[ids, :1]  # GN still samples zero-weight slots.
+        w = weights[ids]
+        w /= w.sum(axis=1, keepdims=True)
+        if k == 3:
+            w[:, 1] = np.minimum(w[:, 1], 1.0 - w[:, 0])
+        w[:, k - 1] = 1.0 - w[:, :k - 1].sum(axis=1)
+        weights[ids] = w
+
+    # One donor per fiber on multi-lock grooms keeps each sub-lock coherent.
+    coherent = lock_count >= 32
     for members, begin, end in groups:
-        # Use 1 coherent nearest donor spine per sub-lock on multi-lock grooms so locks stay sharp instead of fanning into fuzz.
-        if end - begin == 1:
-            index[members] = begin
-            weights[members, 0] = 1.0
+        k = 1 if coherent else min(end - begin, 3)
+        if end - begin <= 96 or len(members) < 8192:
+            slots = np.arange(begin, end, dtype=np.int32)
+            candidates = table(slots)
+            block = min(4096, max(1, 2_000_000 // len(slots)))
+            for start in range(0, len(members), block):
+                ids = members[start:start + block]
+                assign(ids, slots, score(ids, *candidates), k)
             continue
-        k = 1 if len(groups) >= 32 else min(end - begin, 3)
-        candidates_f = np.ascontiguousarray(guide_features[begin:end].T)
-        candidates_d = np.ascontiguousarray(guide_departure[begin:end].T)
-        block = min(4096, max(1, 2_000_000 // (end - begin)))
-        for start in range(0, len(members), block):
-            ids = members[start:start + block]
-            d2 = features[ids] @ candidates_f
-            d2 *= -2.0
-            d2 += norms[ids, None]
-            d2 += guide_norms[begin:end]
-            np.maximum(d2, 0.0, out=d2)
-            # Equal roots can still have opposing departures within a lock.
-            d2 += 4.0 * ((departure[ids] @ candidates_d) < 0.0)
-            if k == 1:
-                closest = d2.argmin(axis=1)
-                index[ids] = (begin + closest)[:, None]
-                weights[ids, 0] = 1.0
-                continue
-            rows = np.arange(ids.size)
-            for j in range(k):
-                closest = d2.argmin(axis=1)
-                index[ids, j] = begin + closest
-                weights[ids, j] = 1.0 / (d2[rows, closest] + 1e-10)
-                d2[rows, closest] = np.inf
-            index[ids, k:] = index[ids, :1]  # GN still samples zero-weight slots.
-            w = weights[ids]
-            w /= w.sum(axis=1, keepdims=True)
-            if k == 3:
-                w[:, 1] = np.minimum(w[:, 1], 1.0 - w[:, 0])
-            w[:, k - 1] = 1.0 - w[:, :k - 1].sum(axis=1)
-            weights[ids] = w
+
+        leaves = _guide_search_leaves(features, guide_features, members, begin, end)
+        lower, upper = np.array([leaf[2] for leaf in leaves]), np.array([leaf[3] for leaf in leaves])
+        guide_max_norm = float(guide_norms[begin:end].max())
+        for leaf, (slots, rows, _, _) in enumerate(leaves):
+            initial = table(slots)
+            for start in range(0, len(rows), 512):
+                ids = rows[start:start + 512]
+                points = features[ids]
+                # The kth score in the seed leaf bounds the kth score in the
+                # whole lock, including the nonnegative departure penalty.
+                seed = score(ids, *initial)
+                limit = np.partition(seed, k - 1, axis=1)[:, k - 1].max()
+                delta = np.maximum(np.maximum(lower - points.max(axis=0), points.min(axis=0) - upper), 0.)
+                bound = np.einsum("ij,ij->i", delta, delta)
+                # Include a rounding margin for the float32 dot-product metric.
+                slack = 64 * np.finfo(np.float32).eps * (1.0 + guide_max_norm + float(norms[ids].max()))
+                nearby = np.flatnonzero(bound <= limit + slack)
+                if len(nearby) == 1 and nearby[0] == leaf:
+                    order = np.argsort(slots)
+                    assign(ids, slots[order], seed[:, order], k)
+                else:
+                    selected = np.sort(np.concatenate([leaves[i][0] for i in nearby]))
+                    assign(ids, selected, score(ids, *table(selected)), k)
     return index, weights
 
 
@@ -233,29 +315,29 @@ def _guide_root_references(guide_pos: np.ndarray, k: int) -> np.ndarray:
         preferred = usable & (span2 > 0.25**2 * d2)
         eligible = np.where(preferred.any(axis=1, keepdims=True), preferred, usable)
         best = np.where(eligible, span2, -1).argmax(axis=1)
-        ref[start:end] = np.where(usable.any(axis=1), best * k, ref[start:end])
+        valid = usable.any(axis=1)
+        ref[start:end] = np.where(valid, best * k, ref[start:end])
 
-    # Fallback for collinear roots: always select another guide's pinned root (k * idx),
-    # never an unpinned interior knot j > 0 whose swing would inject false root twist roll!
+        # Try another pinned root even when the roots are nearly collinear.
+        # Reuse the distances while this block of pairwise data is resident.
+        missing = np.flatnonzero(~valid)
+        if missing.size and len(roots) >= 2:
+            distance = d2[missing]
+            span = span2[missing]
+            best = np.where(distance > 0, span + 1e-12 * distance, -1).argmax(axis=1)
+            good = span[np.arange(len(missing)), best] > 1e-16
+            ref[start + missing[good]] = best[good] * k
+
+    # Where no root provides leverage, use the strand's own interior witness.
     missing = np.flatnonzero(ref == np.arange(len(ref)) * k)
-    if missing.size > 0 and len(roots) >= 2:
-        for gi in missing:
-            delta_g = roots - roots[gi]
-            d2_g = np.einsum("ij,ij->i", delta_g, delta_g)
-            d2_g[gi] = -1.0
-            side_g = np.cross(tangent[gi], delta_g)
-            span2_g = np.einsum("ij,ij->i", side_g, side_g)
-            best_other = int(np.where(d2_g > 0, span2_g + 1e-12 * d2_g, -1.0).argmax())
-            if best_other != gi and span2_g[best_other] > 1e-16:
-                ref[gi] = best_other * k
-    still_missing = np.flatnonzero(ref == np.arange(len(ref)) * k)
-    for gi in still_missing:
-        delta_s = strands[gi, 1:] - roots[gi]
-        d2_s = np.einsum("ij,ij->i", delta_s, delta_s)
-        span2_s = np.einsum("ij,ij->i", np.cross(tangent[gi], delta_s), np.cross(tangent[gi], delta_s))
-        usable_s = (span2_s > 0) & (span2_s > 0.01**2 * d2_s)
-        if np.any(usable_s):
-            ref[gi] = gi * k + 1 + int(np.where(usable_s, span2_s, -1.0).argmax())
+    delta = strands[missing, 1:] - roots[missing, None]
+    side = np.cross(tangent[missing, None], delta)
+    span2 = np.einsum("ijk,ijk->ij", side, side)
+    d2 = np.einsum("ijk,ijk->ij", delta, delta)
+    usable = (span2 > 0) & (span2 > 0.01**2 * d2)
+    best = np.where(usable, span2, -1).argmax(axis=1)
+    good = usable.any(axis=1)
+    ref[missing[good]] += 1 + best[good]
     return np.repeat(ref, k)
 
 
@@ -404,13 +486,16 @@ def _curve_stations(points, offsets, bind_u, arc_u, arc_cyclic):
             u[open_tips] = 1.0
     emergence = roots
     if bind_u is not None:
-        # Right boundary of the zero run, including arbitrarily long embedded prefixes.
-        lo, hi = roots, tips
-        while np.any(lo < hi):
-            mid = lo + (hi - lo + 1) // 2
-            zero = u[mid] == 0.0
-            lo, hi = np.where(zero, mid, lo), np.where(zero, hi, mid - 1)
-        emergence = np.where(u[tips] > 0, lo, roots)
+        # Search only the curves that have an embedded prefix and a free tail.
+        embedded = (u[np.minimum(roots + 1, tips)] == 0) & (u[tips] > 0)
+        if np.any(embedded):
+            lo, hi = roots[embedded], tips[embedded]
+            while np.any(lo < hi):
+                mid = lo + (hi - lo + 1) // 2
+                zero = u[mid] == 0.0
+                lo, hi = np.where(zero, mid, lo), np.where(zero, hi, mid - 1)
+            emergence = roots.copy()
+            emergence[embedded] = lo
     return u, emergence, cyclic
 
 
@@ -427,9 +512,30 @@ def _station_gather(stations, roots, tips, distance, cyclic):
     return i0, i1, alpha
 
 
-def _strand_features(points, offsets, arc, stations, roots, cyclic):
+def _free_curve_lengths(points, offsets, roots, active):
+    """Reduce edge lengths directly over each free tail, in bounded point batches."""
+    length = np.zeros(len(roots), dtype=np.float64)
+    start = 0
+    while start < len(roots):
+        stop = max(start + 1, np.searchsorted(offsets, offsets[start] + 1_000_000, side="right") - 1)
+        a, b = offsets[start], offsets[stop]
+        tips = offsets[start + 1:stop + 1] - 1
+        keep = active[start:stop] & (roots[start:stop] < tips)
+        if np.any(keep):
+            edge = np.diff(points[a:b], axis=0)
+            lengths = np.empty(b - a, dtype=np.float32)
+            np.einsum("ij,ij->i", edge, edge, out=lengths[:-1])
+            np.sqrt(lengths[:-1], out=lengths[:-1])
+            lengths[-1] = 0
+            bounds = np.column_stack((roots[start:stop][keep], tips[keep])).ravel() - a
+            length[start:stop][keep] = np.add.reduceat(lengths, bounds, dtype=np.float64)[::2]
+        start = stop
+    return length
+
+
+def _strand_features(points, offsets, stations, roots, cyclic):
     tips = offsets[1:] - 1
-    length = np.where(stations[tips] > 0, arc[tips] - arc[roots], 0)
+    length = _free_curve_lengths(points, offsets, roots, stations[tips] > 0)
     length[cyclic] += np.linalg.norm(points[tips[cyclic]] - points[roots[cyclic]], axis=1)
     sample = _station_gather(stations, roots, tips, (0.25, 0.5, 0.75), cyclic)
     q1, mid, q3 = sample_guide_local_from_curves_points(
@@ -606,15 +712,18 @@ def build_hair_guide_binding(
     identity = np.array_equal(linear, np.eye(3, dtype=np.float32))
     metric_points = points if identity else points @ linear
     metric_source = metric_points if donors is None else (source if identity else source @ linear)
-    arc = _arc_table(metric_points, offsets)
-    source_arc = arc if donors is None else _arc_table(metric_source, source_offsets)
-    geom, directions, length = _strand_features(metric_points, offsets, arc, stations, roots, cyclic)
+    geom, directions, length = _strand_features(metric_points, offsets, stations, roots, cyclic)
     sg, sd, sl = (geom, directions, length) if donors is None else _strand_features(
-        metric_source, source_offsets, source_arc, source_stations, source_roots, source_cyclic,
+        metric_source, source_offsets, source_stations, source_roots, source_cyclic,
     )
     source_tips = source_offsets[1:] - 1
     usable = ((source_stations[source_tips] == 1.0) | source_cyclic) & (sl > 0)
-    unique, inverse = np.unique(keys, axis=0, return_inverse=True)
+    order = np.lexsort(keys.T[::-1])
+    ordered = keys[order]
+    first = np.r_[True, np.any(ordered[1:] != ordered[:-1], axis=1)]
+    unique = ordered[first]
+    inverse = np.empty(len(order), dtype=np.int32)
+    inverse[order] = np.cumsum(first, dtype=np.int32) - 1
     locks = inverse[:n]
     source_locks = locks if donors is None else inverse[n:]
     sizes = np.bincount(locks, minlength=len(unique))
@@ -670,10 +779,17 @@ def build_hair_guide_binding(
     selected = np.empty(m, dtype=np.int32)
     groups = []
     supports = []
+    single_slots_by_lock = np.full(len(unique), -1, dtype=np.int32)
+    single_slots_by_lock[required[counts == 1]] = slots[:-1][counts == 1]
+    # When one eligible source is also the only requested slot, there is no
+    # selection to do. Large catalogs can contain thousands of such locks.
+    direct = (counts == 1) & (available[required] == 1) & ~structure
+    selected[slots[:-1][direct]] = source_members[source_bounds[required[direct]]]
     support_ids = np.flatnonzero(sl > 0)
     support_sorted = support_ids[np.argsort(source_locks[support_ids], kind="stable")]
     support_bounds = np.r_[0, np.cumsum(np.bincount(source_locks[support_ids], minlength=len(unique)))]
-    for group, start, end, single, fit in zip(required, slots[:-1], slots[1:], single_guide, structure, strict=True):
+    for row in np.flatnonzero(~direct):
+        group, start, end, fit = required[row], slots[row], slots[row + 1], structure[row]
         ids = source_members[source_bounds[group]:source_bounds[group + 1]]
         group_members = members[bounds[group]:bounds[group + 1]]
         if fit:
@@ -691,15 +807,17 @@ def build_hair_guide_binding(
                 if len(ids) == 0:
                     raise ValueError("A gathered hair structure needs a complete collar donor.")
             supports.append((start, rows))
-        if single:
+        if fit:
             # Keep a representative for scalar profiles and source lineage.
             paths = source_features[ids]
             distance = np.sum((paths - np.median(paths, axis=0))**2, axis=1)
             selected[start] = ids[np.argmin(distance)]
         else:
             selected[start:end] = ids[_farthest(source_features[ids], end - start, authored[ids])]
-        groups.append((group_members, start, end))
-    guide_ids, weights = _nearest_guides(target_features, directions, source_features[selected], sd[selected], groups)
+        if end > start + 1:
+            groups.append((group_members, start, end))
+    guide_ids, weights = _nearest_guides(target_features, directions, source_features[selected], sd[selected], groups,
+                                         single_slots_by_lock[locks], len(required))
     if donors is None:
         selected_slots = np.full(n, -1, dtype=np.int32)
         selected_slots[selected] = np.arange(m, dtype=np.int32)
