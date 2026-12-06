@@ -12,6 +12,8 @@ static const uint XPBD_FORCE_FORCE = 2u;
 static const uint XPBD_FORCE_VORTEX = 3u;
 static const uint XPBD_FORCE_TURBULENCE = 4u;
 static const uint XPBD_FORCE_HARMONIC = 5u;
+// Hair integrates this mass-specific airflow in its predictor, outside the force sum.
+static const uint XPBD_FORCE_HAIR_WIND = 6u;
 
 float xpbd_hash_noise(int3 cell, uint seed) {
     uint h = uint(cell.x) * 374761393u + uint(cell.y) * 668265263u + uint(cell.z) * 2147483647u + seed;
@@ -53,9 +55,12 @@ float xpbd_force_falloff(float distance, float radius) {
     return saturate(1.0 - distance / radius);
 }
 
+bool xpbd_field_affects_phase(XpbdForceFieldGpu field, uint phase_mask) {
+    return field.mask.y == 0u || (field.mask.y & phase_mask) != 0u;
+}
+
 float3 xpbd_eval_force(XpbdForceFieldGpu field, float3 position, float3 velocity, uint phase_mask, float time) {
-    uint mask = field.mask.y;
-    if (mask != 0u && (mask & phase_mask) == 0u) return float3(0.0, 0.0, 0.0);
+    if (!xpbd_field_affects_phase(field, phase_mask)) return float3(0.0, 0.0, 0.0);
 
     float3 origin = field.position.xyz;
     float3 direction = normalize(field.direction.xyz + float3(1e-20, 0.0, 0.0));

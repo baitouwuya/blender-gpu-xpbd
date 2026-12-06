@@ -1022,6 +1022,10 @@ __device__ inline float xpbd_p3c_cloth_wrapped(float a) {
     return atan2f(sinf(a), cosf(a));
 }
 
+// Match the transient flags in cloth_hair_phase3.slang.
+constexpr unsigned int xpbd_p3c_tear_candidate = 32u;
+constexpr unsigned int xpbd_p3c_tear_pending = 64u;
+
 __device__ inline bool xpbd_p3c_cloth_strain(const XpbdCudaClothHairParams& p, unsigned int c,
                                               const float4* predicted, const uint4* indices,
                                               const float4* rest, float& delta) {
@@ -1052,7 +1056,7 @@ extern "C" __global__ void cloth_hair_plastic_update_cuda(
     const float4 r0 = rest[c];
     const float4 prop = props[c];
     float delta;
-    if ((flags[c] & 13u) != 9u || prop.z <= 0.0f || !xpbd_p3c_cloth_strain(p, c, predicted, indices, rest, delta)) return;
+    if ((flags[c] & (13u | xpbd_p3c_tear_pending)) != 9u || prop.z <= 0.0f || !xpbd_p3c_cloth_strain(p, c, predicted, indices, rest, delta)) return;
     const bool bend = p.flags != 0u;
     if (fabsf(delta) <= prop.z * (bend ? 1.0f : fmaxf(1e-6f, fabsf(r0.x)))) return;
     const float creep = delta * (1.0f - expf(-prop.w * p.dt));
@@ -1104,10 +1108,17 @@ extern "C" __global__ void cloth_hair_tear_mark_cuda(
         __syncthreads();
         if (tid < n) {
             float d;
-            if ((flags[c] & 5u) == 1u && xpbd_p3c_cloth_strain(p, c, predicted, indices, rest, d)) {
-                if ((p.flags & 1u) == 0u) d /= fmaxf(1e-6f, fabsf(rest[c].x));
-                if (fabsf(d) > p.thickness) {
-                    flags[c] |= 16u;
+            if ((flags[c] & (5u | xpbd_p3c_tear_pending)) == 1u &&
+                xpbd_p3c_cloth_strain(p, c, predicted, indices, rest, d)) {
+                const bool bend = (p.flags & 1u) != 0u;
+                const float rest_length = fabsf(rest[c].x);
+                const float threshold = p.thickness;
+                // Measure tensile fracture against the original material length.
+                const float material_length = fabsf(rest[c].z);
+                const bool exceeded = bend ? fabsf(d) > threshold :
+                    material_length > 0.0f && d + (rest_length - material_length) > threshold * material_length;
+                if (exceeded) {
+                    flags[c] |= xpbd_p3c_tear_candidate;
                     atomicAdd(&block_total, 1u);
                 }
             }
@@ -1118,7 +1129,7 @@ extern "C" __global__ void cloth_hair_tear_mark_cuda(
     }
     if (flags[base] == flags[base + 1u]) return;
     unsigned int selected = 0u;
-    if (tid < n) selected = (flags[c] & 16u) != 0u ? 1u : 0u;
+    if (tid < n) selected = (flags[c] & xpbd_p3c_tear_candidate) != 0u ? 1u : 0u;
     ranks[lane] = selected;
     __syncthreads();
     for (unsigned int stride = 1u; stride < 256u; stride *= 2u) {
@@ -1130,11 +1141,10 @@ extern "C" __global__ void cloth_hair_tear_mark_cuda(
     if (selected == 0u) return;
     const unsigned int start = flags[blocks + group];
     const unsigned int rank = ranks[lane] - 1u;
-    unsigned int f = flags[c] & ~16u;
+    unsigned int f = flags[c] & ~xpbd_p3c_tear_candidate;
     if (rank < cap - start) {
         flags[base + 2u + start + rank] = c;
-        f |= 4u;
-        lambdas[c] = 0.0f;
+        f |= xpbd_p3c_tear_pending;
     }
     flags[c] = f;
 }

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <unordered_set>
 #include <utility>
 
@@ -55,18 +56,6 @@ struct SelfCollisionParamsHost {
     float reserved = 0.0f;
 };
 static_assert(sizeof(SelfCollisionParamsHost) == 32);
-
-uint32_t shader_force_kind(XpbdForceFieldType type) {
-    switch (type) {
-        case XPBD_FORCE_DIRECTIONAL: return 1u; // Wind
-        case XPBD_FORCE_POINT: return 2u;       // Force
-        case XPBD_FORCE_VORTEX: return 3u;
-        case XPBD_FORCE_TURBULENCE: return 4u;
-        case XPBD_FORCE_HARMONIC: return 5u;
-        case XPBD_FORCE_GRAVITY: return 2u;     // ABI gravity maps to a directional force.
-        default: return 0u;
-    }
-}
 
 template <typename T>
 bool grow_array_buffer(
@@ -562,7 +551,7 @@ bool ClothHairModule::append_constraints(
     }
     constraints_->count += static_cast<uint32_t>(indices.size());
     out.offset = offset;
-    out.count = static_cast<uint32_t>(indices.size());
+    out.count = out.capacity = static_cast<uint32_t>(indices.size());
     out.color_offsets = {0u, out.count};
     return true;
 }
@@ -802,11 +791,16 @@ bool ClothHairModule::add_entity(
                 state.render_faces.push_back({t[0], t[1], t[2]});
             }
         }
-    } else if (hair_desc) {
+    }
+    if (hair_desc || state.lra.count) {
+        state.rest_points.reserve(state.particle_count);
         for (uint32_t i = 0; i < state.particle_count; ++i) {
             state.rest_points.push_back({topo.sim_pos[3ull * i], topo.sim_pos[3ull * i + 1],
                                          topo.sim_pos[3ull * i + 2], topo.inv_mass[i]});
         }
+    }
+    if (cloth_desc && state.lra.count) state.tether_pin_weights = topo.sim_pin;
+    if (hair_desc) {
         // Sample across all particles with pin_weight > 0 (full 3D groom volume!)
         std::vector<uint32_t> ref_pts;
         ref_pts.reserve(256);
@@ -864,7 +858,7 @@ bool ClothHairModule::upload_force_fields(const std::vector<XpbdForceField>* fie
         data.push_back(core::Float4{field.strength, field.radius, field.frequency, field.phase});
         data.push_back(core::Float4{});
         const uint32_t mask = field.flags == 0u ? XPBD_FORCE_MASK_ALL : field.flags;
-        meta.push_back(core::Uint4{shader_force_kind(field.type), mask, 0u, 0u});
+        meta.push_back(core::Uint4{core::shader_force_kind(field.type), mask, 0u, 0u});
     }
     return device_->upload_buffer(force_field_data_, 0, data.data(), data.size() * sizeof(core::Float4), err) &&
            device_->upload_buffer(force_field_meta_, 0, meta.data(), meta.size() * sizeof(core::Uint4), err);
@@ -1000,11 +994,10 @@ bool ClothHairModule::on_predict(XpbdModuleContext& ctx, std::string& err) {
         const rhi::RhiBuffer field_data = force_field_pool_ ? force_field_pool_->data : force_field_data_;
         const rhi::RhiBuffer field_meta = force_field_pool_ ? force_field_pool_->meta : force_field_meta_;
         const bool hair = e.kind == XPBD_ENTITY_HAIR;
-        if (hair && ctx.substep_index > 0u) {
-            // A multiplier belongs to one XPBD time step. Carrying it from
-            // the previous substep without warm-starting the position biases
-            // the new constraints, then changes that bias at frame boundaries.
-            for (const auto* rows : {&e.stretch, &e.bend, &e.lra}) {
+        if ((hair || e.tear) && ctx.substep_index > 0u) {
+            // Each XPBD substep starts from a new prediction. Keep multipliers
+            // local to that projection so strain does not depend on earlier substeps.
+            for (const auto* rows : {&e.stretch, &e.tear_lips, &e.sewing, &e.bend, &e.lra}) {
                 if (rows->count != 0u &&
                     !batch_->fill_zero(constraints_->lambdas, size_t(rows->offset) * sizeof(float),
                                        size_t(rows->count) * sizeof(float), err)) return false;
@@ -1067,6 +1060,7 @@ bool ClothHairModule::on_solve_iter(XpbdModuleContext& ctx, uint32_t iter, std::
         if (it == entities_.end()) continue;
         const ClothHairEntityState& e = it->second;
         if ((!e.rods_enabled && !solve_range(e, e.stretch, iter, false, ctx.substep_dt, err)) ||
+            !solve_range(e, e.tear_lips, iter, false, ctx.substep_dt, err) ||
             !solve_range(e, e.sewing, iter, false, ctx.substep_dt, err) ||
             !solve_range(e, e.lra, iter, false, ctx.substep_dt, err) ||
             (!e.rods_enabled && !solve_range(e, e.bend, iter, true, ctx.substep_dt, err))) {
@@ -1179,27 +1173,29 @@ bool ClothHairModule::on_post_vel(XpbdModuleContext& ctx, std::string& err) {
     return true;
 }
 
-bool ClothHairModule::on_frame_finish(XpbdModuleContext& ctx, std::string& err) {
-    const rhi::RhiPipeline* residual = ctx.device->get_pipeline(KERNEL_CLOTH_HAIR_RESIDUAL);
-    const rhi::RhiPipeline* scatter = ctx.device->get_pipeline(KERNEL_CLOTH_HAIR_SCATTER);
-    const rhi::RhiBuffer post_buffers[10] = {
+bool ClothHairModule::dispatch_render(const ClothHairEntityState& e, ClothHairParamsHost p, std::string& err) {
+    const auto* residual = device_->get_pipeline(KERNEL_CLOTH_HAIR_RESIDUAL);
+    const auto* scatter = device_->get_pipeline(KERNEL_CLOTH_HAIR_SCATTER);
+    rhi::RhiBuffer buffers[10] = {
         particles_->pos, particles_->prev_pos, particles_->pred_pos, particles_->vel,
-        render_to_sim_, render_positions_, residual_error_, constraints_->indices, constraints_->rest_state, residual_sim_,
+        render_to_sim_, render_positions_, constraints_->flags, constraints_->indices, constraints_->rest_state, residual_sim_,
     };
-    for (XpbdEntityId id : entity_order_) {
-        const auto it = entities_.find(id);
-        if (it == entities_.end()) continue;
-        const ClothHairEntityState& e = it->second;
-        ClothHairParamsHost p = make_params(e, ctx);
-        if (!dispatch_entity(e, residual, p, post_buffers, 10u, e.stretch.count, err)) return false;
+    // Slot 6 holds the uint constraint flags in the reduction and the
+    // float-encoded render residuals in the scatter. See cloth_hair_post.slang.
+    for (const auto* range : {&e.stretch, &e.tear_lips}) {
+        p.constraint_offset = range->offset;
+        p.constraint_count = range->count;
+        if (!dispatch_entity(e, residual, p, buffers, 10u, range->count, err)) return false;
     }
     batch_->barrier();
-    for (XpbdEntityId id : entity_order_) {
-        const auto it = entities_.find(id);
-        if (it == entities_.end()) continue;
-        const ClothHairEntityState& e = it->second;
-        ClothHairParamsHost p = make_params(e, ctx);
-        if (!dispatch_entity(e, scatter, p, post_buffers, 10u, e.render_count, err)) return false;
+    buffers[6] = residual_error_;
+    return dispatch_entity(e, scatter, p, buffers, 10u, e.render_count, err);
+}
+
+bool ClothHairModule::on_frame_finish(XpbdModuleContext& ctx, std::string& err) {
+    for (auto id : entity_order_) {
+        const auto& e = entities_.at(id);
+        if (!dispatch_render(e, make_params(e, ctx), err)) return false;
     }
     batch_->barrier();
     return true;
@@ -1232,19 +1228,25 @@ class TearUpload {
 
 public:
     template<class T>
-    void append(rhi::RhiBuffer buffer, uint32_t row, const T& value) {
+    void append_rows(rhi::RhiBuffer buffer, uint32_t row, std::span<const T> rows) {
+        if (rows.empty()) return;
         const size_t source = data_.size();
         const size_t destination = size_t(row) * sizeof(T);
-        const auto* bytes = reinterpret_cast<const std::byte*>(&value);
-        data_.insert(data_.end(), bytes, bytes + sizeof(T));
+        const auto bytes = std::as_bytes(rows);
+        data_.insert(data_.end(), bytes.begin(), bytes.end());
         if (!copies_.empty()) {
             auto& prev = copies_.back();
             if (prev.buffer.id == buffer.id && prev.destination + prev.bytes == destination) {
-                prev.bytes += sizeof(T);
+                prev.bytes += bytes.size();
                 return;
             }
         }
-        copies_.push_back({buffer, source, destination, sizeof(T)});
+        copies_.push_back({buffer, source, destination, bytes.size()});
+    }
+
+    template<class T>
+    void append(rhi::RhiBuffer buffer, uint32_t row, const T& value) {
+        append_rows(buffer, row, std::span<const T>(&value, 1));
     }
 
     bool empty() const { return data_.empty(); }
@@ -1294,7 +1296,7 @@ bool copy_tear_runs(rhi::RhiCommandBatch& batch, rhi::RhiBuffer buffer, size_t s
 }
 
 std::array<ConstraintRange*, ClothTearState::SetCount> tear_ranges(ClothHairEntityState& e) {
-    return {&e.stretch, &e.sewing, &e.bend, &e.lra};
+    return {&e.stretch, &e.sewing, &e.bend};
 }
 
 bool split_enabled(const XpbdClothPhase3Config& config) {
@@ -1322,15 +1324,6 @@ core::Uint4 offset_indices(core::Uint4 q, unsigned arity, uint32_t offset) {
 
 bool active_tear_row(uint32_t flags) {
     return (flags & (core::XPBD_CONSTRAINT_ACTIVE | core::XPBD_CONSTRAINT_BROKEN)) == core::XPBD_CONSTRAINT_ACTIVE;
-}
-
-bool crosses_components(const ClothTearState& t, uint32_t row) {
-    const auto v = endpoints(t.indices[row]);
-    const auto first = t.mesh.components[v[0]];
-    for (unsigned k = 1; k < t.arity(row); ++k) {
-        if (t.mesh.components[v[k]] != first) return true;
-    }
-    return false;
 }
 
 bool nonnegative(std::initializer_list<float> fields) {
@@ -1367,10 +1360,18 @@ bool ClothHairModule::initialize_tearing(ClothHairEntityState& e, std::string& e
     mesh.initialize(e.particle_count);
     tear->render_corners.resize(e.render_count);
     for (size_t f = 0; f < e.render_faces.size(); ++f) {
-        for (size_t k = 0; k < 3; ++k) tear->render_corners[e.render_faces[f][k]].push_back(3 * f + k);
+        for (size_t k = 0; k < 3; ++k) {
+            const auto r = e.render_faces[f][k];
+            if (r >= e.render_count || host_render_to_sim_[e.render_offset + r] != e.particle_offset + mesh.faces[f][k]) {
+                err = "Cloth render and simulation topology do not match";
+                return false;
+            }
+            tear->render_corners[r].push_back(3 * f + k);
+        }
     }
-    tear->queued_rows.resize(count);
-    tear->incident_rows.resize(e.particle_count);
+    tear->support.resize(count);
+    tear->face_rows.resize(mesh.faces.size());
+    tear->unsupported_rows.resize(e.particle_count);
     for (uint32_t i = 0; i < count; ++i) {
         auto v = endpoints(tear->indices[i]);
         const unsigned arity = tear->arity(i);
@@ -1380,11 +1381,21 @@ bool ClothHairModule::initialize_tearing(ClothHairEntityState& e, std::string& e
                 return false;
             }
             v[k] -= e.particle_offset;
-            if (std::find(v.begin(), v.begin() + k, v[k]) == v.begin() + k) tear->incident_rows[v[k]].push_back(i);
         }
         tear->indices[i] = {v[0], v[1], v[2], v[3]};
-        if (tear->checks_connectivity(i) && crosses_components(*tear, i)) tear->pending_checks.push_back(i);
+        auto& support = tear->support[i];
+        if (tear->structural(i)) support = mesh.constraint_support(v, arity);
+        for (const auto side : support.axis) tear->face_rows[side.face].push_back(i);
+        for (const auto side : support.extensions) tear->face_rows[side.face].push_back(i);
+        for (unsigned k = 0; k < arity; ++k) {
+            if (support.corners[k] == SIZE_MAX) {
+                tear->unsupported_rows[v[k]].push_back(i);
+            } else {
+                tear->face_rows[support.corners[k] / 3].push_back(i);
+            }
+        }
     }
+    for (auto& rows : tear->face_rows) core::cloth3::sort_unique(rows);
 
     e.tear = std::move(tear);
     return true;
@@ -1741,8 +1752,8 @@ struct TearRenderUpdate {
     std::vector<uint32_t> touched;
 };
 
-bool plan_tear_render(const ClothHairEntityState& e, const core::cloth3::FanSplit& fan,
-                      TearRenderUpdate& update) {
+bool plan_tear_render(const ClothHairEntityState& e, const core::cloth3::TearTopology& mesh,
+                      const core::cloth3::FanSplit& fan, TearRenderUpdate& update) {
     if (fan.corners.empty()) return true;
     const auto& tear = *e.tear;
     for (const auto corner : fan.corners) update.touched.push_back(e.render_faces[corner / 3][corner % 3]);
@@ -1759,7 +1770,7 @@ bool plan_tear_render(const ClothHairEntityState& e, const core::cloth3::FanSpli
     // UV copies independently, while assigning new IDs in face/corner order.
     for (auto corner : corners) {
         const auto r = e.render_faces[corner / 3][corner % 3];
-        const auto sim = tear.mesh.image(static_cast<uint32_t>(corner / 3), static_cast<unsigned>(corner % 3));
+        const auto sim = mesh.image(static_cast<uint32_t>(corner / 3), static_cast<unsigned>(corner % 3));
         const auto [it, fresh] = copies.try_emplace((uint64_t(r) << 32) | sim, r);
         if (fresh) {
             if (corner != tear.render_corners[r].front()) {
@@ -1812,22 +1823,28 @@ void ClothHairModule::replace_self_1ring(uint32_t base, uint32_t count, std::spa
     synced_1ring_ids_ = std::min(synced_1ring_ids_, size_t(lo));
 }
 
-bool ClothHairModule::rebuild_tear_self_1ring(const ClothHairEntityState& e, uint32_t base, uint32_t count,
-                                              std::string& err) {
+bool ClothHairModule::plan_tear_self_1ring(const ClothHairEntityState& e, const core::cloth3::TearTopology& mesh,
+                                            uint32_t base, uint32_t count, std::span<const uint32_t> broken_rows,
+                                            std::vector<uint32_t>& offsets, std::vector<uint32_t>& ids,
+                                            std::string& err) const {
     const auto& t = *e.tear;
-    std::vector<uint32_t> offsets{0u}, ids, neighbors;
+    std::vector<uint32_t> neighbors;
     offsets.reserve(size_t(count) + 1);
-    const size_t end = std::min(size_t(base) + count, host_1ring_offsets_.size() - 1);
-    const size_t old_ids = base <= end ? host_1ring_offsets_[end] - host_1ring_offsets_[base] : 0;
+    offsets.push_back(0);
+    const auto old_base = e.particle_offset;
+    const size_t end = std::min(size_t(old_base) + e.particle_count, host_1ring_offsets_.size() - 1);
+    const size_t old_ids = old_base <= end ? host_1ring_offsets_[end] - host_1ring_offsets_[old_base] : 0;
     const size_t room = UINT32_MAX - (host_1ring_ids_.size() - old_ids);
     for (uint32_t v = 0; v < count; ++v) {
         neighbors.clear();
-        t.mesh.visit_neighbors(v, [&](uint32_t u) { neighbors.push_back(base + u); });
-        for (const auto row : t.incident_rows[v]) {
-            if (row < t.row_offsets[ClothTearState::Sewing] || row >= t.row_offsets[ClothTearState::Bend] ||
-                !active_tear_row(t.flags[row])) continue;
-            const auto q = t.indices[row];
-            neighbors.push_back(base + (q.x == v ? q.y : q.x));
+        mesh.visit_neighbors(v, [&](uint32_t u) { neighbors.push_back(base + u); });
+        if (v < t.unsupported_rows.size()) {
+            for (const auto row : t.unsupported_rows[v]) {
+                if (t.structural(row) || !active_tear_row(t.flags[row]) ||
+                    std::binary_search(broken_rows.begin(), broken_rows.end(), row)) continue;
+                const auto q = t.indices[row];
+                neighbors.push_back(base + (q.x == v ? q.y : q.x));
+            }
         }
         core::cloth3::sort_unique(neighbors);
         if (neighbors.size() > room - ids.size()) {
@@ -1837,22 +1854,95 @@ bool ClothHairModule::rebuild_tear_self_1ring(const ClothHairEntityState& e, uin
         ids.insert(ids.end(), neighbors.begin(), neighbors.end());
         offsets.push_back(static_cast<uint32_t>(ids.size()));
     }
-    replace_self_1ring(base, count, offsets, ids);
     return true;
 }
+
+namespace {
+struct TearDistanceRow {
+    core::Uint4 indices;
+    core::Float4 rest, props;
+};
+
+struct TearDistanceUpdate {
+    ConstraintRange range;
+    std::vector<core::Uint4> indices;
+    std::vector<core::Float4> rest, props;
+    std::vector<uint32_t> flags;
+    std::vector<float> lambdas;
+
+    bool plan(const std::vector<TearDistanceRow>& rows, const ConstraintRange& current,
+              uint32_t row_flags, uint32_t base, uint32_t vertex_count, uint32_t& bank_end, std::string& err) {
+        range.offset = current.offset;
+        range.capacity = current.capacity;
+        if (rows.empty()) return true;
+        if (rows.size() > max_pool_span) {
+            err = "Rebuilt cloth constraints exceed capacity limit";
+            return false;
+        }
+        range.count = static_cast<uint32_t>(rows.size());
+        if (range.count > range.capacity) {
+            if (bank_end > max_pool_span || range.count > max_pool_span - bank_end) {
+                err = "Rebuilt cloth constraints exceed capacity limit";
+                return false;
+            }
+            range.offset = bank_end;
+            range.capacity = tear_span(bank_end, range.count);
+            bank_end += range.capacity;
+        }
+        for (const auto& row : rows) {
+            if (row.indices.x >= vertex_count || row.indices.y >= vertex_count) {
+                err = "Rebuilt cloth constraint endpoint outside its particle span";
+                return false;
+            }
+        }
+        std::vector<int> order(rows.size());
+        std::iota(order.begin(), order.end(), 0);
+        const auto groups = constraint_color_buckets(static_cast<int>(vertex_count), order, [&](int row) {
+            return std::array{rows[row].indices.x, rows[row].indices.y};
+        });
+        indices.reserve(rows.size());
+        rest.reserve(rows.size());
+        props.reserve(rows.size());
+        range.color_offsets.push_back(0);
+        for (const auto& group : groups) {
+            for (const auto i : group) {
+                indices.push_back(offset_indices(rows[i].indices, 2, base));
+                rest.push_back(rows[i].rest);
+                props.push_back(rows[i].props);
+            }
+            range.color_offsets.push_back(static_cast<uint32_t>(indices.size()));
+        }
+        flags.assign(rows.size(), row_flags);
+        lambdas.resize(rows.size());
+        return true;
+    }
+
+    void append(TearUpload& patches, const core::ConstraintBank& bank) const {
+        const auto row = range.offset;
+        patches.append_rows<core::Uint4>(bank.indices, row, indices);
+        patches.append_rows<core::Float4>(bank.rest_state, row, rest);
+        patches.append_rows<core::Float4>(bank.compliance_damping_limit, row, props);
+        patches.append_rows<uint32_t>(bank.flags, row, flags);
+        patches.append_rows<float>(bank.lambdas, row, lambdas);
+    }
+};
+} // namespace
 
 bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uint32_t>& accepted, uint64_t epoch,
                                   std::string& err) {
     using namespace core::cloth3;
     auto& t = *e.tear;
-    auto& mesh = t.mesh;
+    // Keep cut sides and changed incidences private until the GPU commit.
+    auto mesh = t.mesh;
     const uint32_t old_base = e.particle_offset, old_count = e.particle_count;
     const bool split = split_enabled(e.plastic);
     const auto broken = core::XPBD_CONSTRAINT_BROKEN;
-    std::vector<Edge> cuts;
+    std::vector<FaceSide> added_sides;
+    std::vector<uint32_t> touched;
     std::vector<XpbdTopologyEvent> events;
-    cuts.reserve(accepted.size());
     events.reserve(accepted.size());
+    touched = t.pending_split_vertices;
+    std::vector<uint32_t> flag_rows;
     for (const auto bank_row : accepted) {
         if (bank_row < t.bank_offset || bank_row - t.bank_offset >= t.indices.size() ||
             !t.structural(bank_row - t.bank_offset) || !active_tear_row(t.flags[bank_row - t.bank_offset])) {
@@ -1860,31 +1950,24 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
             return false;
         }
         const auto row = bank_row - t.bank_offset;
+        flag_rows.push_back(row);
         const auto q = t.indices[row];
-        cuts.push_back(mesh.support(edge(q.x, q.y)));
         events.push_back({sizeof(XpbdTopologyEvent), XPBD_TOPOLOGY_EVENT_CONSTRAINT_BROKEN, e.id, bank_row,
                           epoch, broken, q.x, q.y, {}});
     }
-    sort_unique(cuts);
-
-    std::vector<std::pair<uint32_t, uint8_t>> added_sides;
-    std::vector<uint32_t> touched, paused_cuts;
-    if (split) touched = t.pending_split_vertices;
-    for (auto cut : cuts) {
-        const auto physical = mesh.cut(cut, added_sides);
-        if (split || physical) {
-            auto& vertices = split ? touched : paused_cuts;
-            vertices.push_back(cut.first);
-            vertices.push_back(cut.second);
-        }
+    sort_unique(flag_rows);
+    for (const auto row : flag_rows) {
+        for (const auto side : t.support[row].axis) mesh.cut(side, added_sides);
+    }
+    for (const auto side : added_sides) {
+        const auto& face = mesh.faces[side.face];
+        touched.push_back(face[side.corner]);
+        touched.push_back(face[(side.corner + 1) % 3]);
     }
     sort_unique(touched);
     FanSplit fan;
     auto cancel_plan = [&] {
-        for (const auto& [f, bit] : added_sides) mesh.cut_sides[f] &= ~bit;
-        for (const auto corner : fan.corners) mesh.corner_images[corner / 3][corner % 3] = UINT32_MAX;
-        // Tear marking already wrote the accepted flags. Restore the original
-        // values if allocation fails before any topology updates are applied.
+        // Discard the GPU pending bits if allocation failed before publication.
         std::string rollback_error;
         for (const auto row : accepted) {
             if (!device_->upload_buffer(constraints_->flags, sizeof(uint32_t) * size_t(row),
@@ -1903,7 +1986,7 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
         if (!reserve_tear_particles(base, total, capacity, err)) return cancel_plan();
     }
     TearRenderUpdate render;
-    if (!plan_tear_render(e, fan, render)) {
+    if (!plan_tear_render(e, mesh, fan, render)) {
         err = "Split render map exceeds uint32";
         return cancel_plan();
     }
@@ -1919,199 +2002,219 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
         }
         render_span = tear_span(render_base, render_total);
         if (!ensure_module_buffers(err, render_base + render_span)) return cancel_plan();
-        host_render_to_sim_.resize(size_t(render_base) + render_span);
     }
 
-    // GPU tear marking already set these bits and cleared their lambdas.
-    for (const auto row : accepted) t.flags[row - t.bank_offset] |= broken;
-    auto broken_delta = static_cast<uint32_t>(accepted.size());
-    if (split) {
-        t.pending_split_vertices.clear();
-    } else {
-        t.pending_split_vertices.insert(t.pending_split_vertices.end(), paused_cuts.begin(), paused_cuts.end());
+    std::vector<uint32_t> dirty, changed_faces;
+    for (const auto side : added_sides) {
+        const auto& rows = t.face_rows[side.face];
+        dirty.insert(dirty.end(), rows.begin(), rows.end());
     }
-    std::vector<uint32_t> dirty = std::move(t.pending_checks);
-    t.pending_checks.clear();
-    for (auto row : dirty) t.queued_rows[row] = 1;
-    auto enqueue = [&](uint32_t row) {
-        if (!(t.queued_rows[row] & 1)) {
-            t.queued_rows[row] |= 1;
-            dirty.push_back(row);
-        }
-    };
-    auto enqueue_next = [&](uint32_t row) {
-        if (!(t.queued_rows[row] & 2) && active_tear_row(t.flags[row])) {
-            t.queued_rows[row] |= 2;
-            t.pending_checks.push_back(row);
-        }
-    };
-    auto visit_axis_rows = [&](Edge axis, auto&& visit) {
-        // A synthetic diagonal can break across a cut without sharing either
-        // cut endpoint. Its opposite pair is another axis on the same hinge.
-        const auto& a = t.incident_rows[axis.first];
-        const auto& b = t.incident_rows[axis.second];
-        for (auto row : a.size() <= b.size() ? a : b) {
-            const auto q = t.indices[row];
-            if (t.structural(row) && edge(q.x, q.y) == axis) visit(row);
-        }
-    };
-    for (auto cut : cuts) {
-        visit_axis_rows(cut, enqueue);
-        Edge dual;
-        if (mesh.opposites(cut, dual)) visit_axis_rows(dual, enqueue);
-    }
-    for (auto v : fan.sources) {
-        for (auto row : t.incident_rows[v]) enqueue(row);
-    }
-
-    std::vector<uint32_t> changed_faces;
-    for (auto corner : fan.corners) {
+    for (const auto corner : fan.corners) {
         const auto f = static_cast<uint32_t>(corner / 3);
-        if (changed_faces.empty() || changed_faces.back() != f) changed_faces.push_back(f);
+        if (!changed_faces.empty() && changed_faces.back() == f) continue;
+        changed_faces.push_back(f);
+        const auto& rows = t.face_rows[f];
+        dirty.insert(dirty.end(), rows.begin(), rows.end());
     }
-    auto defer_virtual_support_checks = [&] {
-        // A changed physical side can change the preferred support of a
-        // virtual axis. Check its rows on the next accepted tear, as the old
-        // frame-wide walk would, even if their own endpoints did not move.
-        for (auto f : changed_faces) {
-            const auto& face = mesh.faces[f];
-            for (size_t k = 0; k < 3; ++k) {
-                Edge dual;
-                if (mesh.opposites(edge(face[k], face[(k + 1) % 3]), dual)) visit_axis_rows(dual, enqueue_next);
+    for (const auto v : fan.sources) {
+        // Unbound endpoints retain their original IDs. Duplicated vertices
+        // can only be referenced by face-supported rows.
+        if (v >= t.unsupported_rows.size()) continue;
+        const auto& rows = t.unsupported_rows[v];
+        dirty.insert(dirty.end(), rows.begin(), rows.end());
+    }
+    sort_unique(dirty);
+
+    std::vector<std::pair<uint32_t, core::Uint4>> index_rows;
+    const auto accepted_rows = flag_rows;
+    for (const auto row : dirty) {
+        if (!active_tear_row(t.flags[row]) || std::binary_search(accepted_rows.begin(), accepted_rows.end(), row)) continue;
+        const auto& support = t.support[row];
+        const auto v = endpoints(t.indices[row]);
+        auto remapped = v;
+        auto is_cut = [&](FaceSide side) { return mesh.is_cut(side); };
+        bool dead = std::any_of(support.axis.begin(), support.axis.end(), is_cut) ||
+                    std::any_of(support.extensions.begin(), support.extensions.end(), is_cut);
+        for (unsigned k = 0; k < t.arity(row) && !dead; ++k) {
+            const auto corner = support.corners[k];
+            if (corner != SIZE_MAX) {
+                remapped[k] = mesh.image(static_cast<uint32_t>(corner / 3), static_cast<unsigned>(corner % 3));
+            } else {
+                // Sewing has no face support. Release an ambiguous stitch when
+                // its endpoint splits so it cannot join two unrelated fans.
+                dead = (t.structural(row) && !fan.parents.empty()) ||
+                       std::binary_search(fan.sources.begin(), fan.sources.end(), v[k]);
             }
         }
-    };
-    defer_virtual_support_checks();
-
-    std::vector<uint32_t> index_rows, flag_rows;
-    auto break_row = [&](uint32_t row) {
-        if (t.flags[row] & broken) return;
-        t.flags[row] |= broken;
-        flag_rows.push_back(row);
-        ++broken_delta;
-    };
-    t.incident_rows.resize(total);
-    for (auto row : dirty) {
-        const auto q = t.indices[row];
-        const auto old = endpoints(q);
-        auto v = old;
-        const unsigned arity = t.arity(row);
-        std::array<bool, 4> ambiguous{};
-        bool needs_images = false;
-        for (unsigned k = 0; k < arity; ++k) {
-            ambiguous[k] = std::binary_search(fan.sources.begin(), fan.sources.end(), v[k]);
-            needs_images |= ambiguous[k];
+        if (dead) {
+            flag_rows.push_back(row);
+        } else if (remapped != v) {
+            index_rows.push_back({row, {remapped[0], remapped[1], remapped[2], remapped[3]}});
         }
-        if (!needs_images && (t.flags[row] & broken)) continue;
-        bool dead = false;
-        std::array<uint32_t, 4> last_face{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
-        if (t.structural(row)) {
-            const auto axis = mesh.support(edge(q.x, q.y));
-            dead = std::binary_search(cuts.begin(), cuts.end(), axis);
-            mesh.visit_edge(axis, [&](uint32_t f, unsigned side) {
-                dead |= (mesh.cut_sides[f] & (1u << side)) != 0;
-                if (!needs_images) return;
-                for (unsigned k = 0; k < arity; ++k) {
-                    if (!ambiguous[k]) continue;
-                    for (unsigned corner = 0; corner < 3; ++corner) {
-                        if (mesh.faces[f][corner] != old[k]) continue;
-                        const auto image = mesh.image(f, corner);
-                        if (last_face[k] != UINT32_MAX && v[k] != image) dead = true;
-                        if (last_face[k] == UINT32_MAX || f > last_face[k]) {
-                            last_face[k] = f;
-                            v[k] = image;
-                        }
-                    }
-                }
-            });
-        }
-        for (unsigned k = 0; k < arity; ++k) {
-            if (ambiguous[k] && last_face[k] == UINT32_MAX) dead = true;
-            if (old[k] != v[k] && std::find(v.begin(), v.begin() + k, v[k]) == v.begin() + k) {
-                t.incident_rows[v[k]].push_back(row);
-            }
-        }
-        if (v != old) {
-            t.indices[row] = {v[0], v[1], v[2], v[3]};
-            index_rows.push_back(row);
-            if (t.structural(row)) enqueue_next(row);
-        }
-        if (dead) break_row(row);
-    }
-    for (auto v : fan.sources) {
-        std::erase_if(t.incident_rows[v], [&](uint32_t row) {
-            const auto q = endpoints(t.indices[row]);
-            const auto end = q.begin() + t.arity(row);
-            return std::find(q.begin(), end, v) == end;
-        });
-    }
-    if (!fan.parents.empty()) {
-        mesh.apply(fan);
-        defer_virtual_support_checks();
-        // Nonlocal tethers and quad-rung hinges can span detached pieces
-        // even if their own endpoints were never duplicated.
-        mesh.update_components(fan, [&](uint32_t v) {
-            for (auto row : t.incident_rows[v]) if (t.checks_connectivity(row)) enqueue(row);
-        });
-    }
-    for (auto row : dirty) {
-        if (active_tear_row(t.flags[row]) && t.checks_connectivity(row) && crosses_components(t, row)) break_row(row);
-        t.queued_rows[row] &= ~1u;
-    }
-    std::erase_if(t.pending_checks, [&](uint32_t row) {
-        t.queued_rows[row] &= ~2u;
-        return !active_tear_row(t.flags[row]);
-    });
-
-    TearUpload patches;
-    auto patch_indices = [&](uint32_t row) {
-        patches.append(constraints_->indices, t.bank_offset + row, offset_indices(t.indices[row], t.arity(row), base));
-    };
-    if (base != old_base) {
-        // Broken stretch rows still feed the residual diagnostic, so they
-        // need the same index updates as live rows.
-        for (uint32_t row = 0; row < t.indices.size(); ++row) patch_indices(row);
-    } else {
-        std::sort(index_rows.begin(), index_rows.end());
-        for (auto row : index_rows) patch_indices(row);
     }
     std::sort(flag_rows.begin(), flag_rows.end());
-    for (auto row : flag_rows) patches.append(constraints_->flags, t.bank_offset + row, t.flags[row]);
-    auto patch_face = [&](uint32_t f) {
-        const auto face = mesh.faces[f];
-        auto& row = host_triangles_[e.triangle_offset + f];
-        row = {base + face[0], base + face[1], base + face[2], e.id};
-        patches.append(triangle_indices_, e.triangle_offset + f, row);
+    auto lip_sources = t.lip_sources;
+    for (const auto row : flag_rows) {
+        const auto& support = t.support[row];
+        if (row < t.row_offsets[ClothTearState::Sewing] && support.physical && !support.axis.empty()) {
+            lip_sources.push_back(row);
+        }
+    }
+    sort_unique(lip_sources);
+
+    const bool vertices_split = !fan.parents.empty();
+    const bool update_lips = split && !lip_sources.empty();
+    const bool update_tethers = vertices_split && !e.tether_pin_weights.empty();
+    const bool update_1ring = vertices_split && (e.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION);
+    if (vertices_split) mesh.apply(fan);
+    std::vector<uint32_t> ring_offsets, ring_ids;
+    if (update_1ring && !plan_tear_self_1ring(e, mesh, base, total, flag_rows, ring_offsets, ring_ids, err)) {
+        return cancel_plan();
+    }
+
+    uint32_t bank_end = constraints_->count;
+    TearDistanceUpdate lips, tethers;
+    if (update_lips) {
+        // Each cut side is still part of a triangle. Keep one elastic row
+        // for every distinct side, including a tip where both sides share IDs.
+        std::vector<core::Float4> source_rest, source_props;
+        if (!read_rows(*device_, constraints_->rest_state, e.stretch.offset, e.stretch.count, source_rest, err) ||
+            !read_rows(*device_, constraints_->compliance_damping_limit, e.stretch.offset, e.stretch.count,
+                       source_props, err)) return cancel_plan();
+        std::vector<std::pair<Edge, uint32_t>> sides;
+        for (const auto row : lip_sources) {
+            for (auto side : t.support[row].axis) {
+                const auto a = mesh.image(side.face, side.corner);
+                const auto b = mesh.image(side.face, (side.corner + 1) % 3);
+                sides.emplace_back(edge(a, b), row);
+            }
+        }
+        std::sort(sides.begin(), sides.end());
+        std::vector<TearDistanceRow> rows;
+        rows.reserve(sides.size());
+        Edge previous{UINT32_MAX, UINT32_MAX};
+        for (const auto& [side, row] : sides) {
+            if (side == previous) continue;
+            previous = side;
+            rows.push_back({{side.first, side.second, 0, 0}, source_rest[row], source_props[row]});
+        }
+        if (!lips.plan(rows, e.tear_lips, core::XPBD_CONSTRAINT_ACTIVE, base, total, bank_end, err)) {
+            return cancel_plan();
+        }
+    }
+    std::vector<core::Float4> rest_points;
+    std::vector<float> pin_weights;
+    if (update_tethers) {
+        rest_points = e.rest_points;
+        pin_weights = e.tether_pin_weights;
+        rest_points.reserve(total);
+        pin_weights.reserve(total);
+        for (const auto parent : fan.parents) {
+            rest_points.push_back(e.rest_points[parent]);
+            pin_weights.push_back(e.tether_pin_weights[parent]);
+        }
+        std::vector<int> anchors;
+        std::vector<float> distances;
+        rebuild_tethers(mesh, rest_points, pin_weights, anchors, distances);
+        std::vector<TearDistanceRow> rows;
+        const core::Float4 props{std::max(1e-8f, 1.0f - e.tether_stiffness), 0, 0, 0};
+        for (uint32_t i = 0; i < total; ++i) {
+            if (anchors[i] < 0 || static_cast<uint32_t>(anchors[i]) == i || distances[i] >= 1e20f) continue;
+            rows.push_back({{i, static_cast<uint32_t>(anchors[i]), 0, 0},
+                            {distances[i] * e.tether_max_scale, 0, 0, 0}, props});
+        }
+        if (!tethers.plan(rows, e.lra, core::XPBD_CONSTRAINT_ACTIVE | core::XPBD_CONSTRAINT_TENSION_ONLY,
+                          base, total, bank_end, err)) return cancel_plan();
+    }
+    if (!constraints_->ensure_capacity(*device_, bank_end, err)) return cancel_plan();
+
+    TearUpload patches;
+    if (update_lips) lips.append(patches, *constraints_);
+    if (update_tethers) tethers.append(patches, *constraints_);
+    auto patch_indices = [&](uint32_t row, core::Uint4 indices) {
+        patches.append(constraints_->indices, t.bank_offset + row, offset_indices(indices, t.arity(row), base));
     };
     if (base != old_base) {
-        for (uint32_t f = 0; f < e.triangle_count; ++f) patch_face(f);
+        auto changed = index_rows.begin();
+        for (uint32_t row = 0; row < t.indices.size(); ++row) {
+            if (changed != index_rows.end() && changed->first == row) {
+                patch_indices(row, changed->second);
+                ++changed;
+            } else if (active_tear_row(t.flags[row]) && !std::binary_search(flag_rows.begin(), flag_rows.end(), row)) {
+                patch_indices(row, t.indices[row]);
+            }
+        }
     } else {
-        for (auto f : changed_faces) patch_face(f);
+        for (const auto& [row, indices] : index_rows) patch_indices(row, indices);
+    }
+    for (auto row : flag_rows) {
+        patches.append(constraints_->flags, t.bank_offset + row, t.flags[row] | broken);
+        patches.append(constraints_->lambdas, t.bank_offset + row, 0.0f);
+    }
+    for (const auto& [row, indices] : index_rows) patches.append(constraints_->lambdas, t.bank_offset + row, 0.0f);
+
+    if (base != old_base) {
+        changed_faces.resize(e.triangle_count);
+        std::iota(changed_faces.begin(), changed_faces.end(), 0u);
+    }
+    std::vector<core::Uint4> triangle_rows;
+    triangle_rows.reserve(changed_faces.size());
+    for (const auto f : changed_faces) {
+        triangle_rows.push_back({base + mesh.image(f, 0), base + mesh.image(f, 1), base + mesh.image(f, 2), e.id});
+        patches.append(triangle_indices_, e.triangle_offset + f, triangle_rows.back());
     }
     const bool full_render_map = base != old_base || render_base != e.render_offset;
+    std::vector<uint32_t> new_render_map;
     if (full_render_map) {
+        new_render_map.resize(render_total);
         for (uint32_t r = 0; r < e.render_count; ++r) {
-            host_render_to_sim_[render_base + r] = base + (host_render_to_sim_[e.render_offset + r] - old_base);
+            new_render_map[r] = base + (host_render_to_sim_[e.render_offset + r] - old_base);
+        }
+        for (const auto& [r, sim] : render.map_rows) new_render_map[r] = base + sim;
+        patches.append_rows<uint32_t>(render_to_sim_, render_base, new_render_map);
+    } else {
+        for (const auto& [r, sim] : render.map_rows) patches.append(render_to_sim_, render_base + r, base + sim);
+    }
+    auto render_sim = [&](uint32_t r) {
+        if (full_render_map) return new_render_map[r];
+        const auto row = std::lower_bound(render.map_rows.begin(), render.map_rows.end(), r,
+                                          [](const auto& pair, uint32_t id) { return pair.first < id; });
+        if (row != render.map_rows.end() && row->first == r) return base + row->second;
+        return r < e.render_count ? host_render_to_sim_[e.render_offset + r] : UINT32_MAX;
+    };
+    auto render_corner = render.corner_rows.begin();
+    for (const auto f : changed_faces) {
+        for (unsigned k = 0; k < 3; ++k) {
+            uint32_t r = e.render_faces[f][k];
+            if (render_corner != render.corner_rows.end() && render_corner->first == 3ull * f + k) {
+                r = render_corner->second;
+                ++render_corner;
+            }
+            if (r >= render_total || render_sim(r) != base + mesh.image(f, k)) {
+                err = "Cloth tear produced unmatched render and simulation corners";
+                return cancel_plan();
+            }
         }
     }
-    for (const auto& [r, sim] : render.map_rows) {
-        auto& row = host_render_to_sim_[render_base + r];
-        if (!full_render_map && (row != base + sim || r >= e.render_count)) {
-            patches.append(render_to_sim_, render_base + r, base + sim);
+    // Reserve publication storage before issuing GPU writes.
+    if (vertices_split) {
+        host_render_to_sim_.reserve(size_t(render_base) + render_span);
+        if (update_1ring || base != old_base) host_1ring_offsets_.reserve(size_t(base) + total + 1);
+        if (update_1ring) host_1ring_ids_.reserve(host_1ring_ids_.size() + ring_ids.size());
+        t.render_corners.resize(render_total);
+        std::vector<size_t> corner_counts(render.parents.size());
+        for (const auto& row : render.corner_rows) ++corner_counts[row.second - e.render_count];
+        for (size_t i = 0; i < corner_counts.size(); ++i) {
+            t.render_corners[e.render_count + i].reserve(corner_counts[i]);
         }
-        row = base + sim;
+        events.reserve(events.size() + fan.parents.size());
     }
-    if (full_render_map) {
-        for (uint32_t r = 0; r < render_total; ++r) {
-            patches.append(render_to_sim_, render_base + r, host_render_to_sim_[render_base + r]);
-        }
-    }
-    if (!patches.empty() || !fan.parents.empty()) {
-        // Copy live state directly on the GPU. Sources are disjoint from the
-        // destination append span, or from the entire new span on relocation.
+    if (!patches.empty() || vertices_split) {
+        // Clone pos.w (base inverse mass) as well as the coordinates. Copy
+        // previous, predicted, and velocity together so a split adds no impulse.
+        // The source ranges are disjoint from the appended or relocated span.
         const auto particle_copies = tear_copy_runs(old_base, base, old_count, fan.parents);
-        const auto render_copies = tear_copy_runs(e.render_offset, render_base, e.render_count, render.parents);
-        if (!patches.upload(*device_, tear_upload_, err) || !batch_->begin(err)) return false;
+        if (!patches.upload(*device_, tear_upload_, err) || !batch_->begin(err)) return cancel_plan();
         batch_->barrier();
         auto record = [&] {
             if (!patches.record(*batch_, tear_upload_, err)) return false;
@@ -2120,13 +2223,10 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
                 if (!copy_tear_runs(*batch_, b, sizeof(core::Float4), particle_copies, err)) return false;
             }
             if (!copy_tear_runs(*batch_, particles_->meta, sizeof(core::Uint4), particle_copies, err) ||
-                !copy_tear_runs(*batch_, residual_sim_, sizeof(uint32_t), particle_copies, err) ||
                 (particles_->has_wetness_storage &&
                  !copy_tear_runs(*batch_, particles_->wetness, sizeof(float), particle_copies, err)) ||
                 (particles_->has_fluid_storage &&
-                 !copy_tear_runs(*batch_, particles_->active, sizeof(uint32_t), particle_copies, err)) ||
-                !copy_tear_runs(*batch_, render_positions_, sizeof(core::Float4), render_copies, err) ||
-                !copy_tear_runs(*batch_, residual_error_, sizeof(float), render_copies, err)) return false;
+                 !copy_tear_runs(*batch_, particles_->active, sizeof(uint32_t), particle_copies, err))) return false;
             if (base != old_base) {
                 batch_->barrier(); // finish reading the old rows before retiring them
                 if (!batch_->fill_zero(particles_->meta, sizeof(core::Uint4) * old_base,
@@ -2146,10 +2246,31 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
         if (!batch_->submit_and_wait(err)) return false;
     }
 
-    if (!fan.parents.empty()) {
+    // Publish only after the new particle and constraint rows are ready.
+    t.mesh = std::move(mesh);
+    if (split) t.pending_split_vertices.clear();
+    else t.pending_split_vertices = std::move(touched);
+    t.lip_sources = std::move(lip_sources);
+    for (const auto& [row, indices] : index_rows) t.indices[row] = indices;
+    for (const auto row : flag_rows) t.flags[row] |= broken;
+    if (update_lips) e.tear_lips = std::move(lips.range);
+    if (update_tethers) {
+        e.rest_points = std::move(rest_points);
+        e.tether_pin_weights = std::move(pin_weights);
+        e.lra = std::move(tethers.range);
+    }
+    constraints_->count = bank_end;
+    for (size_t i = 0; i < changed_faces.size(); ++i) host_triangles_[e.triangle_offset + changed_faces[i]] = triangle_rows[i];
+    if (vertices_split) {
         if (base != old_base) replace_self_1ring(old_base, old_count, {}, {});
-        if ((e.flags & XPBD_CLOTH_FLAG_ENABLE_SELF_COLLISION) && !rebuild_tear_self_1ring(e, base, total, err)) {
-            return false;
+        if (update_1ring) replace_self_1ring(base, total, ring_offsets, ring_ids);
+        if (render_base + render_span > host_render_to_sim_.size()) {
+            host_render_to_sim_.resize(size_t(render_base) + render_span);
+        }
+        if (full_render_map) {
+            std::copy(new_render_map.begin(), new_render_map.end(), host_render_to_sim_.begin() + render_base);
+        } else {
+            for (const auto& [r, sim] : render.map_rows) host_render_to_sim_[render_base + r] = base + sim;
         }
         publish_tear_render(e, render, render_total);
         e.render_offset = render_base;
@@ -2172,7 +2293,7 @@ bool ClothHairModule::apply_tears(ClothHairEntityState& e, const std::vector<uin
     // Splitting only replaces a vertex by disjoint subsets of its old
     // incidences. If two rows shared an endpoint after splitting, they
     // already shared its parent before it. Existing graph colors stay valid.
-    e.broken_count += broken_delta;
+    e.broken_count += static_cast<uint32_t>(flag_rows.size());
     e.events = std::move(events);
     return true;
 }
@@ -2181,27 +2302,38 @@ bool ClothHairModule::on_frame_post_submit(WorldContext& ctx) {
     for (auto id : entity_order_) {
         auto& e = entities_.at(id);
         e.prev_pin_quat = e.curr_pin_quat;
-        if (!e.tear_budget) {
-            continue;
-        }
+        const bool resume_split = e.tear && split_enabled(e.plastic) && !e.tear->pending_split_vertices.empty();
+        if (!e.tear_budget && !resume_split) continue;
         auto& err = *ctx.error;
         std::array<uint32_t, 2> header{};
-        if (!device_->download_buffer(constraints_->flags, sizeof(uint32_t) * size_t(e.scratch), header.data(),
-                                      sizeof(header), err)) return false;
+        if (e.tear_budget && !device_->download_buffer(constraints_->flags, sizeof(uint32_t) * size_t(e.scratch),
+                                                       header.data(), sizeof(header), err)) return false;
         const auto n = header[0];
-        if (!n) {
-            continue;
-        }
+        if (!n && !resume_split) continue;
         if (n > e.tear_budget || header[1] > n || ctx.topology_epoch == UINT64_MAX) {
             err = "Tear counter or topology epoch out of range";
             return false;
         }
         std::vector<uint32_t> rows;
         if (!core::assert_no_active_mappings(*device_, "cloth topology publication", err) ||
-            !read_rows(*device_, constraints_->flags, e.scratch + 2, n, rows, err) ||
-            !apply_tears(e, rows, ctx.topology_epoch + 1, err)) {
+            (n && !read_rows(*device_, constraints_->flags, e.scratch + 2, n, rows, err)) ||
+            !apply_tears(e, rows, ctx.topology_epoch + 1, err)) return false;
+
+        // Readback must use the published map immediately on the tear frame.
+        // Gather from the actual simulation slots, including changed mappings
+        // of existing render vertices and welded copies that never needed a new ID.
+        if (!batch_->begin(err)) return false;
+        batch_->barrier();
+        const bool recorded = batch_->fill_zero(residual_sim_, sizeof(uint32_t) * size_t(e.particle_offset),
+                                                sizeof(uint32_t) * size_t(e.particle_count), err);
+        if (recorded) batch_->barrier();
+        if (!recorded || !dispatch_render(e, make_params(e, ctx), err)) {
+            std::string ignored;
+            batch_->submit_and_wait(ignored);
             return false;
         }
+        batch_->barrier();
+        if (!batch_->submit_and_wait(err)) return false;
         e.epoch = ++ctx.topology_epoch;
     }
     return true;

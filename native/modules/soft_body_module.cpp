@@ -22,7 +22,21 @@ uint32_t first_fit(std::vector<Range>& used, uint32_t count) {
     }
     return start;
 }
+
+uint32_t next_pow2(uint32_t value) {
+    uint32_t result = 1u;
+    while (result < std::max(value, 1u)) result <<= 1u;
+    return result;
+}
 } // namespace
+
+SoftBodyModule::~SoftBodyModule() {
+    if (!device_) return;
+    device_->destroy_buffer(surface_hash_heads_);
+    device_->destroy_buffer(surface_hash_next_);
+    device_->destroy_buffer(surface_accum_);
+    device_->destroy_buffer(surface_props_);
+}
 
 bool SoftBodyModule::on_register(WorldContext& c, std::string& err) {
     if (!c.device || !c.batch || !c.particles || !c.tet_pool || !c.force_field_pool || !c.shared_bvh) {
@@ -46,6 +60,41 @@ bool SoftBodyModule::add_soft_body(XpbdEntityId id, const XpbdSoftBodyDesc& d, u
     core::tet::Prepared mesh;
     if (!core::tet::prepare(d, mesh, err))
         return false;
+
+    float min_xyz[3] = {d.positions_xyz[0], d.positions_xyz[1], d.positions_xyz[2]};
+    float max_xyz[3] = {min_xyz[0], min_xyz[1], min_xyz[2]};
+    for (uint32_t i = 1; i < d.vertex_count; ++i) {
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+            const float value = d.positions_xyz[3u * i + axis];
+            min_xyz[axis] = std::min(min_xyz[axis], value);
+            max_xyz[axis] = std::max(max_xyz[axis], value);
+        }
+    }
+    const float max_extent = std::max({
+        max_xyz[0] - min_xyz[0],
+        max_xyz[1] - min_xyz[1],
+        max_xyz[2] - min_xyz[2],
+    });
+    surface_cell_size_ = std::max(surface_cell_size_, 4.0f * d.thickness);
+    for (const auto& face : mesh.surface) {
+        const float* a = d.positions_xyz + 3u * face[0];
+        const float* b = d.positions_xyz + 3u * face[1];
+        const float* c = d.positions_xyz + 3u * face[2];
+        const float ab = std::sqrt(
+            (a[0] - b[0]) * (a[0] - b[0]) +
+            (a[1] - b[1]) * (a[1] - b[1]) +
+            (a[2] - b[2]) * (a[2] - b[2]));
+        const float ac = std::sqrt(
+            (a[0] - c[0]) * (a[0] - c[0]) +
+            (a[1] - c[1]) * (a[1] - c[1]) +
+            (a[2] - c[2]) * (a[2] - c[2]));
+        const float bc = std::sqrt(
+            (b[0] - c[0]) * (b[0] - c[0]) +
+            (b[1] - c[1]) * (b[1] - c[1]) +
+            (b[2] - c[2]) * (b[2] - c[2]));
+        surface_cell_size_ = std::max(surface_cell_size_, std::max({ab, ac, bc}));
+    }
+
     auto& dev = *device_;
     auto& p = *particles_;
     auto& t = *tets_;
@@ -66,12 +115,22 @@ bool SoftBodyModule::add_soft_body(XpbdEntityId id, const XpbdSoftBodyDesc& d, u
     if (!p.ensure_capacity(dev, po + np, err) || !p.enable_pin_storage(dev, err) ||
         !t.ensure_capacity(dev, to + nt, err) || !t.ensure_surface_capacity(dev, so + ns, err))
         return false;
+    if (!ensure_surface_storage(err))
+        return false;
     // A staging node owns render buffers immediately. Inserting its node handle
     // publishes the entity only after all fallible GPU operations have completed.
     decltype(entities_) pending;
     auto& e = pending.try_emplace(id, dev).first->second;
     e.colors = std::move(mesh.offsets);
     e.faces = std::move(mesh.surface);
+
+    std::vector<uint32_t> surface_vertex(np, 0u);
+    for (const auto& face : e.faces) {
+        surface_vertex[face[0]] = 1u;
+        surface_vertex[face[1]] = 1u;
+        surface_vertex[face[2]] = 1u;
+    }
+
     auto& b = e.base;
     b.particle_offset = po;
     b.particle_count = np;
@@ -89,7 +148,7 @@ bool SoftBodyModule::add_soft_body(XpbdEntityId id, const XpbdSoftBodyDesc& d, u
     b.poisson_ratio = d.poisson_ratio;
     b.hydrostatic_compliance = d.hydrostatic_compliance;
     b.deviatoric_compliance = d.deviatoric_compliance;
-    std::vector<Float4> pos(np), vel(np), pins(np);
+    std::vector<Float4> pos(np), vel(np), pins(np), props(np);
     std::vector<Uint4> meta(np);
     for (size_t i = 0; i < np; ++i) {
         const float* x = d.positions_xyz + 3 * i;
@@ -99,7 +158,13 @@ bool SoftBodyModule::add_soft_body(XpbdEntityId id, const XpbdSoftBodyDesc& d, u
             vel[i] = {v[0], v[1], v[2], 0};
         }
         pins[i] = {x[0], x[1], x[2], d.pin_weights ? d.pin_weights[i] : 0.f};
-        meta[i] = {id, d.material_id, XPBD_PHASE_SOFT_BODY, XPBD_PARTICLE_ACTIVE};
+        props[i] = {d.thickness, d.friction, 0.0f, 0.0f};
+        meta[i] = {
+            id,
+            d.material_id,
+            XPBD_PHASE_SOFT_BODY,
+            XPBD_PARTICLE_ACTIVE | (surface_vertex[i] ? (1u << 10) : 0u),
+        };
     }
     std::vector<Uint4> ids(nt), tet_meta(nt), faces(ns);
     std::vector<Float4> cols[3], material(nt), parameters(nt), lambdas(nt);
@@ -139,7 +204,9 @@ bool SoftBodyModule::add_soft_body(XpbdEntityId id, const XpbdSoftBodyDesc& d, u
         !upload(dev, t.dm_inv_col1, to, cols[1], err) || !upload(dev, t.dm_inv_col2, to, cols[2], err) ||
         !upload(dev, t.rest_material, to, material, err) || !upload(dev, t.tet_params, to, parameters, err) ||
         !upload(dev, t.tet_meta, to, tet_meta, err) || !upload(dev, t.tet_lambdas, to, lambdas, err) ||
-        !upload(dev, t.surface_triangles, so, faces, err) || !upload(dev, p.pos, po, pos, err) ||
+        !upload(dev, t.surface_triangles, so, faces, err) ||
+        !upload(dev, surface_props_, po, props, err) ||
+        !upload(dev, p.pos, po, pos, err) ||
         !upload(dev, p.prev_pos, po, pos, err) || !upload(dev, p.pred_pos, po, pos, err) ||
         !upload(dev, p.vel, po, vel, err) || !upload(dev, p.pin_target, po, pins, err) ||
         !dev.zero_buffer(p.ext_force, size_t(po) * 16, size_t(np) * 16, err))
@@ -244,6 +311,8 @@ SoftBodyModule::Params SoftBodyModule::params(const Entity& e, const WorldContex
     p.gravity_y = c.gravity[1];
     p.gravity_z = c.gravity[2];
     p.max_margin = max_margin_;
+    p.surface_cell_size = surface_cell_size_;
+    p.surface_hash_size = surface_hash_capacity_;
     p.bvh_node_count = c.shared_bvh->node_count();
     p.field_count = c.force_field_pool->count;
     return p;
@@ -267,6 +336,12 @@ bool SoftBodyModule::dispatch(rhi::RhiCommandBatch& batch, Kernel k, uint32_t co
         auto chunk = p;
         uint32_t n = std::min(limit, count - start);
         switch (k) {
+        case SurfaceClear:
+            break;
+        case SurfaceBuild:
+            chunk.surface_offset += start;
+            chunk.surface_count = n;
+            break;
         case Hydro:
         case Deviatoric:
             chunk.tet_color_begin += start;
@@ -293,6 +368,122 @@ bool SoftBodyModule::dispatch(rhi::RhiCommandBatch& batch, Kernel k, uint32_t co
     batch.barrier();
     return true;
 }
+
+bool SoftBodyModule::ensure_surface_storage(std::string& err) {
+    if (!device_ || !particles_ || !tets_) {
+        err = "Soft-body surface storage is unavailable";
+        return false;
+    }
+
+    if (particles_->capacity > surface_props_capacity_) {
+        const uint32_t old_capacity = surface_props_capacity_;
+        surface_props_capacity_ = core::next_grown_capacity(
+            old_capacity, particles_->capacity, 256u);
+        if (!core::grow_gpu_buffer(
+                *device_,
+                surface_props_,
+                static_cast<size_t>(old_capacity) * sizeof(Float4),
+                static_cast<size_t>(surface_props_capacity_) * sizeof(Float4),
+                "SoftBody.surface_props",
+                err))
+            return false;
+        if (!device_->zero_buffer(
+                surface_props_,
+                static_cast<size_t>(old_capacity) * sizeof(Float4),
+                static_cast<size_t>(surface_props_capacity_ - old_capacity) * sizeof(Float4),
+                err))
+            return false;
+    }
+
+    if (particles_->capacity > surface_accum_capacity_) {
+        const uint32_t old_capacity = surface_accum_capacity_;
+        surface_accum_capacity_ = core::next_grown_capacity(
+            old_capacity, particles_->capacity, 256u);
+        if (!core::grow_gpu_buffer(
+                *device_,
+                surface_accum_,
+                static_cast<size_t>(old_capacity) * 8u * sizeof(uint32_t),
+                static_cast<size_t>(surface_accum_capacity_) * 8u * sizeof(uint32_t),
+                "SoftBody.surface_accum",
+                err))
+            return false;
+        if (!device_->zero_buffer(
+                surface_accum_,
+                static_cast<size_t>(old_capacity) * 8u * sizeof(uint32_t),
+                static_cast<size_t>(surface_accum_capacity_ - old_capacity) * 8u * sizeof(uint32_t),
+                err))
+            return false;
+    }
+
+    if (tets_->surface_capacity > surface_next_capacity_) {
+        const uint32_t old_capacity = surface_next_capacity_;
+        surface_next_capacity_ = core::next_grown_capacity(
+            old_capacity, tets_->surface_capacity, 256u);
+        if (!core::grow_gpu_buffer(
+                *device_,
+                surface_hash_next_,
+                static_cast<size_t>(old_capacity) * sizeof(uint32_t),
+                static_cast<size_t>(surface_next_capacity_) * sizeof(uint32_t),
+                "SoftBody.surface_hash_next",
+                err))
+            return false;
+    }
+
+    const uint32_t required_hash = next_pow2(
+        std::max(tets_->surface_count * 4u, 256u));
+    if (required_hash > surface_hash_capacity_) {
+        rhi::RhiBuffer fresh = device_->create_buffer(
+            static_cast<size_t>(required_hash) * sizeof(uint32_t),
+            rhi::RHI_BUFFER_DEFAULT,
+            "SoftBody.surface_hash_heads",
+            err);
+        if (!fresh.valid())
+            return false;
+        device_->destroy_buffer(surface_hash_heads_);
+        surface_hash_heads_ = fresh;
+        surface_hash_capacity_ = required_hash;
+    }
+
+    return true;
+}
+
+bool SoftBodyModule::rebuild_surface_hash(WorldContext& c, std::string& err) {
+    if (entities_.empty() || !surface_hash_heads_.valid() || surface_hash_capacity_ == 0)
+        return true;
+
+    const auto& first = entities_.begin()->second;
+    const auto clear_params = params(first, c);
+    const std::array clear_buffers = {surface_hash_heads_};
+    if (!dispatch(
+            *c.batch,
+            SurfaceClear,
+            surface_hash_capacity_,
+            clear_params,
+            clear_buffers,
+            err))
+        return false;
+
+    const std::array build_buffers = {
+        particles_->pred_pos,
+        tets_->surface_triangles,
+        surface_hash_heads_,
+        surface_hash_next_,
+    };
+    for (auto& [id, entity] : entities_) {
+        if (entity.base.surface_count == 0)
+            continue;
+        if (!dispatch(
+                *c.batch,
+                SurfaceBuild,
+                entity.base.surface_count,
+                params(entity, c),
+                build_buffers,
+                err))
+            return false;
+    }
+    return true;
+}
+
 bool SoftBodyModule::on_frame_prep(WorldContext& c, std::string& err) {
     if (entities_.empty())
         return true;
@@ -300,24 +491,38 @@ bool SoftBodyModule::on_frame_prep(WorldContext& c, std::string& err) {
         err = "Invalid soft-body substep";
         return false;
     }
+    if (!ensure_surface_storage(err))
+        return false;
+
     max_margin_ = 0;
-    const auto& colliders = c.shared_bvh->colliders;
-    for (const auto& col : colliders)
+    for (const auto& col : c.shared_bvh->colliders)
         max_margin_ = std::max(max_margin_, col.margin);
-    if (c.shared_bvh->empty() || std::none_of(entities_.begin(), entities_.end(), [](const auto& kv) {
-            return kv.second.base.flags & XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION;
-        }))
+
+    const bool body_collision = std::any_of(
+        entities_.begin(),
+        entities_.end(),
+        [](const auto& kv) {
+            return (kv.second.base.flags & XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION) != 0;
+        });
+
+    if (!body_collision)
         return true;
-    if (!core::assert_no_active_mappings(*device_, "Prepare soft-body colliders", err) ||
-        !c.shared_bvh->upload(*device_, err))
-        return false;
-    const auto* refit = device_->get_pipeline(24u);
-    if (!refit) {
-        err = "Missing shared BVH refit pipeline";
-        return false;
+
+    if (!c.shared_bvh->empty()) {
+        if (!core::assert_no_active_mappings(*device_, "Prepare soft-body colliders", err) ||
+            !c.shared_bvh->upload(*device_, err))
+            return false;
+        const auto* refit = device_->get_pipeline(24u);
+        if (!refit) {
+            err = "Missing shared BVH refit pipeline";
+            return false;
+        }
+        if (!c.shared_bvh->refit_gpu(*c.batch, *refit, err))
+            return false;
     }
-    return c.shared_bvh->refit_gpu(*c.batch, *refit, err);
+    return true;
 }
+
 bool SoftBodyModule::on_predict(WorldContext& c, std::string& err) {
     auto& p = *particles_;
     auto& f = *c.force_field_pool;
@@ -328,6 +533,21 @@ bool SoftBodyModule::on_predict(WorldContext& c, std::string& err) {
             return false;
     return true;
 }
+
+bool SoftBodyModule::on_broadphase(WorldContext& c, std::string& err) {
+    if (entities_.size() < 2u)
+        return true;
+    const bool body_collision = std::any_of(
+        entities_.begin(),
+        entities_.end(),
+        [](const auto& kv) {
+            return (kv.second.base.flags & XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION) != 0;
+        });
+    if (!body_collision)
+        return true;
+    return rebuild_surface_hash(c, err);
+}
+
 bool SoftBodyModule::on_solve_iter(WorldContext& c, uint32_t, std::string& err) {
     auto tb = tet_buffers();
     auto& g = c.shared_bvh->gpu;
@@ -346,6 +566,39 @@ bool SoftBodyModule::on_solve_iter(WorldContext& c, uint32_t, std::string& err) 
                            g.triangle_open_masks,
                            g.pseudo_normals,
                            g.component_host_masks};
+    const bool pair_collision =
+        entities_.size() >= 2u &&
+        std::any_of(
+            entities_.begin(),
+            entities_.end(),
+            [](const auto& kv) {
+                return (kv.second.base.flags & XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION) != 0;
+            });
+    if (pair_collision) {
+        const std::array surface_buffers = {
+            p.pred_pos,
+            p.prev_pos,
+            p.meta,
+            tets_->surface_triangles,
+            surface_hash_heads_,
+            surface_hash_next_,
+            surface_props_,
+            surface_accum_,
+        };
+        for (auto& [id, e] : entities_) {
+            if ((e.base.flags & XPBD_SOFT_BODY_FLAG_ENABLE_BODY_COLLISION) == 0)
+                continue;
+            if (!dispatch(*c.batch, SurfaceSolve, e.base.particle_count, params(e, c), surface_buffers, err))
+                return false;
+        }
+
+        const std::array apply_buffers = {p.pred_pos, surface_accum_, p.meta};
+        for (auto& [id, e] : entities_) {
+            if (!dispatch(*c.batch, SurfaceApply, e.base.particle_count, params(e, c), apply_buffers, err))
+                return false;
+        }
+    }
+
     for (auto& [id, e] : entities_) {
         auto b = params(e, c);
         for (size_t color = 0; color + 1 < e.colors.size(); ++color) {

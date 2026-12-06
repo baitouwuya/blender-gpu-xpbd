@@ -13,7 +13,10 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <exception>
+#include <iterator>
 #include <mutex>
 
 namespace xpbd::core {
@@ -116,6 +119,12 @@ std::unique_ptr<rhi::RhiDevice> create_backend_device(XpbdBackendKind requested,
 }
 
 thread_local std::string g_world_last_error;
+// An exception handler must be able to report allocation failures.
+thread_local char g_world_exception_error[1024]{};
+
+void record_abi_exception(const char* entry, const char* detail) noexcept {
+    std::snprintf(g_world_exception_error, sizeof(g_world_exception_error), "%s: %s", entry, detail);
+}
 
 void set_last_error(const std::string& msg) {
     g_world_last_error = msg;
@@ -123,6 +132,7 @@ void set_last_error(const std::string& msg) {
 
 void clear_last_error() {
     g_world_last_error.clear();
+    g_world_exception_error[0] = '\0';
 }
 
 struct WorldRegistry {
@@ -651,8 +661,17 @@ XpbdStatus XpbdWorld::set_force_fields(const XpbdForceField* fields, uint32_t co
         return XPBD_STATUS_INVALID_ARGUMENT;
     }
     for (uint32_t i = 0; i < count; ++i) {
-        if (fields[i].struct_size != sizeof(XpbdForceField)) {
+        const XpbdForceField& field = fields[i];
+        if (field.struct_size != sizeof(XpbdForceField)) {
             err = "XpbdForceField struct_size mismatch";
+            return XPBD_STATUS_INVALID_ARGUMENT;
+        }
+        if (field.type == XPBD_FORCE_HAIR_WIND &&
+            (!std::isfinite(field.strength) || field.strength < 0.0f ||
+             !std::isfinite(field.radius) || field.radius < 0.0f ||
+             !std::all_of(std::begin(field.direction), std::end(field.direction), [](float v) { return std::isfinite(v); }) ||
+             !std::all_of(std::begin(field.position), std::end(field.position), [](float v) { return std::isfinite(v); }))) {
+            err = "Hair wind requires a finite air velocity, origin and non-negative drag and radius";
             return XPBD_STATUS_INVALID_ARGUMENT;
         }
     }
@@ -882,7 +901,8 @@ XpbdStatus XpbdWorld::copy_entity_topology_events(
 
 uint32_t XpbdWorld::phase3_capabilities() const {
     return XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY |
-           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR | XPBD_CAP_HAIR_COHESION | XPBD_CAP_HAIR_REST_CHORDS;
+           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR | XPBD_CAP_HAIR_COHESION |
+           XPBD_CAP_HAIR_REST_CHORDS | XPBD_CAP_HAIR_WIND;
 }
 
 XpbdStatus XpbdWorld::step(const XpbdStepParams& params, XpbdStepStats* out_stats, std::string& err) {
@@ -1192,6 +1212,15 @@ void XpbdWorld::unmap_entity_buffer(XpbdMappedView& view) {
 // ---------------------------------------------------------------------------
 using namespace xpbd::core;
 
+#define XPBD_C_ABI_CATCH(failure) \
+    catch (const std::exception& ex) { \
+        record_abi_exception(__func__, ex.what()); \
+        return failure; \
+    } catch (...) { \
+        record_abi_exception(__func__, "Unknown C++ exception"); \
+        return failure; \
+    }
+
 extern "C" {
 
 XPBD_WORLD_API uint32_t xpbd_world_abi_version(void) {
@@ -1200,14 +1229,15 @@ XPBD_WORLD_API uint32_t xpbd_world_abi_version(void) {
 
 XPBD_WORLD_API uint32_t xpbd_world_phase3_capabilities(void) {
     return XPBD_CAP_SOFT_BODY | XPBD_CAP_RIGID_JOINTS | XPBD_CAP_CLOTH_PLASTICITY |
-           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR | XPBD_CAP_HAIR_COHESION | XPBD_CAP_HAIR_REST_CHORDS;
+           XPBD_CAP_CLOTH_TEARING | XPBD_CAP_COSSERAT_HAIR | XPBD_CAP_HAIR_COHESION |
+           XPBD_CAP_HAIR_REST_CHORDS | XPBD_CAP_HAIR_WIND;
 }
 
 XPBD_WORLD_API const char* xpbd_world_last_error(void) {
-    return g_world_last_error.c_str();
+    return g_world_exception_error[0] ? g_world_exception_error : g_world_last_error.c_str();
 }
 
-XPBD_WORLD_API XpbdWorldHandle xpbd_world_create(const XpbdWorldDesc* desc) {
+XPBD_WORLD_API XpbdWorldHandle xpbd_world_create(const XpbdWorldDesc* desc) try {
     clear_last_error();
     if (!desc) {
         set_last_error("xpbd_world_create: null desc");
@@ -1224,9 +1254,9 @@ XPBD_WORLD_API XpbdWorldHandle xpbd_world_create(const XpbdWorldDesc* desc) {
     const XpbdWorldHandle h = reg.next_handle++;
     reg.worlds.emplace(h, std::move(world));
     return h;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API void xpbd_world_destroy(XpbdWorldHandle handle) {
+XPBD_WORLD_API void xpbd_world_destroy(XpbdWorldHandle handle) try {
     if (handle == 0) return;
     std::unique_ptr<XpbdWorld> doomed;
     {
@@ -1239,9 +1269,9 @@ XPBD_WORLD_API void xpbd_world_destroy(XpbdWorldHandle handle) {
         }
     }
     doomed.reset();
-}
+} XPBD_C_ABI_CATCH()
 
-XPBD_WORLD_API XpbdStatus xpbd_world_get_info(XpbdWorldHandle handle, XpbdWorldInfo* out_info) {
+XPBD_WORLD_API XpbdStatus xpbd_world_get_info(XpbdWorldHandle handle, XpbdWorldInfo* out_info) try {
     clear_last_error();
     if (!out_info) {
         set_last_error("xpbd_world_get_info: null out_info");
@@ -1256,9 +1286,9 @@ XPBD_WORLD_API XpbdStatus xpbd_world_get_info(XpbdWorldHandle handle, XpbdWorldI
     const XpbdStatus st = w->get_info(*out_info, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_cloth(XpbdWorldHandle handle, const XpbdClothDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_cloth(XpbdWorldHandle handle, const XpbdClothDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1269,9 +1299,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_cloth(XpbdWorldHandle handle, const XpbdClo
     const XpbdEntityId id = w->add_cloth(*desc, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_hair(XpbdWorldHandle handle, const XpbdHairDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_hair(XpbdWorldHandle handle, const XpbdHairDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1297,9 +1327,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_hair(XpbdWorldHandle handle, const XpbdHair
     const XpbdEntityId id = w->add_hair(normalized, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_fluid_domain(XpbdWorldHandle handle, const XpbdFluidDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_fluid_domain(XpbdWorldHandle handle, const XpbdFluidDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1310,9 +1340,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_fluid_domain(XpbdWorldHandle handle, const 
     const XpbdEntityId id = w->add_fluid_domain(*desc, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_body(XpbdWorldHandle handle, const XpbdRigidBodyDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_body(XpbdWorldHandle handle, const XpbdRigidBodyDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1323,9 +1353,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_body(XpbdWorldHandle handle, const Xp
     const XpbdEntityId id = w->add_rigid_body(*desc, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_collider(XpbdWorldHandle handle, const XpbdColliderDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_collider(XpbdWorldHandle handle, const XpbdColliderDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1336,9 +1366,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_collider(XpbdWorldHandle handle, const Xpbd
     const XpbdEntityId id = w->add_collider(*desc, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_soft_body(XpbdWorldHandle handle, const XpbdSoftBodyDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_soft_body(XpbdWorldHandle handle, const XpbdSoftBodyDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1349,9 +1379,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_soft_body(XpbdWorldHandle handle, const Xpb
     const XpbdEntityId id = w->add_soft_body(*desc, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_joint(XpbdWorldHandle handle, const XpbdRigidJointDesc* desc) {
+XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_joint(XpbdWorldHandle handle, const XpbdRigidJointDesc* desc) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1362,9 +1392,9 @@ XPBD_WORLD_API XpbdEntityId xpbd_add_rigid_joint(XpbdWorldHandle handle, const X
     const XpbdEntityId id = w->add_rigid_joint(*desc, err);
     if (id == 0) set_last_error(err);
     return id;
-}
+} XPBD_C_ABI_CATCH(0)
 
-XPBD_WORLD_API XpbdStatus xpbd_remove_entity(XpbdWorldHandle handle, XpbdEntityId id) {
+XPBD_WORLD_API XpbdStatus xpbd_remove_entity(XpbdWorldHandle handle, XpbdEntityId id) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1375,9 +1405,9 @@ XPBD_WORLD_API XpbdStatus xpbd_remove_entity(XpbdWorldHandle handle, XpbdEntityI
     const XpbdStatus st = w->remove_entity(id, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API XpbdStatus xpbd_update_collider_mesh(XpbdWorldHandle handle, XpbdEntityId id, const float* verts, uint32_t count) {
+XPBD_WORLD_API XpbdStatus xpbd_update_collider_mesh(XpbdWorldHandle handle, XpbdEntityId id, const float* verts, uint32_t count) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1388,9 +1418,9 @@ XPBD_WORLD_API XpbdStatus xpbd_update_collider_mesh(XpbdWorldHandle handle, Xpbd
     const XpbdStatus st = w->update_collider_mesh(id, verts, count, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API XpbdStatus xpbd_update_pins(XpbdWorldHandle handle, XpbdEntityId id, const float* targets, uint32_t count) {
+XPBD_WORLD_API XpbdStatus xpbd_update_pins(XpbdWorldHandle handle, XpbdEntityId id, const float* targets, uint32_t count) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1401,11 +1431,11 @@ XPBD_WORLD_API XpbdStatus xpbd_update_pins(XpbdWorldHandle handle, XpbdEntityId 
     const XpbdStatus st = w->update_pins(id, targets, count, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_update_rigid_joint(
     XpbdWorldHandle handle, XpbdEntityId joint_id, const XpbdRigidJointDesc* desc
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !desc) {
@@ -1416,11 +1446,11 @@ XPBD_WORLD_API XpbdStatus xpbd_update_rigid_joint(
     const XpbdStatus st = w->update_rigid_joint(joint_id, *desc, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_get_rigid_joint_state(
     XpbdWorldHandle handle, XpbdEntityId joint_id, XpbdRigidJointState* out_state
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !out_state) {
@@ -1431,11 +1461,11 @@ XPBD_WORLD_API XpbdStatus xpbd_get_rigid_joint_state(
     const XpbdStatus st = w->get_rigid_joint_state(joint_id, *out_state, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_configure_cloth_phase3(
     XpbdWorldHandle handle, XpbdEntityId entity_id, const XpbdClothPhase3Config* cfg
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !cfg) {
@@ -1446,11 +1476,11 @@ XPBD_WORLD_API XpbdStatus xpbd_configure_cloth_phase3(
     const XpbdStatus st = w->configure_cloth_phase3(entity_id, *cfg, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_configure_hair_cosserat(
     XpbdWorldHandle handle, XpbdEntityId entity_id, const XpbdHairCosseratConfig* cfg
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !cfg) {
@@ -1461,11 +1491,11 @@ XPBD_WORLD_API XpbdStatus xpbd_configure_hair_cosserat(
     const XpbdStatus st = w->configure_hair_cosserat(entity_id, *cfg, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_get_entity_topology_info(
     XpbdWorldHandle handle, XpbdEntityId entity_id, XpbdTopologyInfo* out_info
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !out_info) {
@@ -1476,7 +1506,7 @@ XPBD_WORLD_API XpbdStatus xpbd_get_entity_topology_info(
     const XpbdStatus st = w->get_entity_topology_info(entity_id, *out_info, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology(
     XpbdWorldHandle handle,
@@ -1485,7 +1515,7 @@ XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology(
     uint32_t max_triangles,
     uint32_t* out_render_to_sim_map,
     uint32_t max_render_verts
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1497,7 +1527,7 @@ XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology(
         entity_id, out_triangles, max_triangles, out_render_to_sim_map, max_render_verts, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology_events(
     XpbdWorldHandle handle,
@@ -1505,7 +1535,7 @@ XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology_events(
     XpbdTopologyEvent* out_events,
     uint32_t max_events,
     uint32_t* out_event_count
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1517,9 +1547,9 @@ XPBD_WORLD_API XpbdStatus xpbd_copy_entity_topology_events(
         entity_id, out_events, max_events, out_event_count, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API XpbdStatus xpbd_set_force_fields(XpbdWorldHandle handle, const XpbdForceField* fields, uint32_t count) {
+XPBD_WORLD_API XpbdStatus xpbd_set_force_fields(XpbdWorldHandle handle, const XpbdForceField* fields, uint32_t count) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1530,9 +1560,9 @@ XPBD_WORLD_API XpbdStatus xpbd_set_force_fields(XpbdWorldHandle handle, const Xp
     const XpbdStatus st = w->set_force_fields(fields, count, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API XpbdStatus xpbd_set_coupling_matrix(XpbdWorldHandle handle, const XpbdCouplingConfig* cfg) {
+XPBD_WORLD_API XpbdStatus xpbd_set_coupling_matrix(XpbdWorldHandle handle, const XpbdCouplingConfig* cfg) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !cfg) {
@@ -1543,7 +1573,7 @@ XPBD_WORLD_API XpbdStatus xpbd_set_coupling_matrix(XpbdWorldHandle handle, const
     const XpbdStatus st = w->set_coupling_matrix(*cfg, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_attach_particles_to_rigid(
     XpbdWorldHandle handle,
@@ -1553,7 +1583,7 @@ XPBD_WORLD_API XpbdStatus xpbd_attach_particles_to_rigid(
     const float* local_offsets_xyz,
     uint32_t count,
     float compliance
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w) {
@@ -1565,9 +1595,9 @@ XPBD_WORLD_API XpbdStatus xpbd_attach_particles_to_rigid(
         cloth_or_hair_entity, rigid_entity, particle_indices, local_offsets_xyz, count, compliance, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API XpbdStatus xpbd_world_step(XpbdWorldHandle handle, const XpbdStepParams* step, XpbdStepStats* out_stats) {
+XPBD_WORLD_API XpbdStatus xpbd_world_step(XpbdWorldHandle handle, const XpbdStepParams* step, XpbdStepStats* out_stats) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !step) {
@@ -1578,11 +1608,11 @@ XPBD_WORLD_API XpbdStatus xpbd_world_step(XpbdWorldHandle handle, const XpbdStep
     const XpbdStatus st = w->step(*step, out_stats, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
 XPBD_WORLD_API XpbdStatus xpbd_map_entity_buffer(
     XpbdWorldHandle handle, XpbdEntityId id, XpbdBufferSemantic semantic, XpbdMappedView* out_view
-) {
+) try {
     clear_last_error();
     XpbdWorld* w = lookup_world(handle);
     if (!w || !out_view) {
@@ -1593,13 +1623,15 @@ XPBD_WORLD_API XpbdStatus xpbd_map_entity_buffer(
     const XpbdStatus st = w->map_entity_buffer(id, semantic, *out_view, err);
     if (st != XPBD_STATUS_OK) set_last_error(err);
     return st;
-}
+} XPBD_C_ABI_CATCH(XPBD_STATUS_BACKEND_FAILURE)
 
-XPBD_WORLD_API void xpbd_unmap_entity_buffer(XpbdWorldHandle handle, XpbdMappedView* view) {
+XPBD_WORLD_API void xpbd_unmap_entity_buffer(XpbdWorldHandle handle, XpbdMappedView* view) try {
     if (!view) return;
     XpbdWorld* w = lookup_world(handle);
     if (!w) return;
     w->unmap_entity_buffer(*view);
-}
+} XPBD_C_ABI_CATCH()
 
 } // extern "C"
+
+#undef XPBD_C_ABI_CATCH

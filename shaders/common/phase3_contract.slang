@@ -54,8 +54,8 @@ struct XpbdSoftBodyParams {
     float reserved1;
     float reserved2;
     float reserved3;
-    float reserved4;
-    float reserved5;
+    float surface_cell_size;
+    uint surface_hash_size;
 };
 
 // RigidJointModule binding tables. Every joint kernel uses this fixed 13-slot

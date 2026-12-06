@@ -23,11 +23,11 @@ void cloth_hair_predict(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 v = particle_velocities[i];
     float inv_mass = max(0.0, p.w);
     float3 next = p.xyz;
-    bool hard_hair_pin = false;
+    float4 target = pin_targets[i];
     float4 substep_target = float4(0.0);
     float3 target_velocity = float3(0.0);
-    if (cloth_hair_params.phase_mask == 2u) {
-        float4 target = pin_targets[i];
+    bool hair = cloth_hair_params.phase_mask == 2u;
+    if (hair) {
         float fraction = cloth_hair_params.pin_target_fraction;
         float3 previous_target = previous_hair_pins[i].xyz;
         target_velocity = (target.xyz - previous_target) * cloth_hair_params.pin_target_inv_frame_dt;
@@ -35,11 +35,13 @@ void cloth_hair_predict(uint3 dispatch_id : SV_DispatchThreadID) {
         target.xyz = lerp(previous_target, target.xyz, fraction);
         substep_target = target;
         substep_hair_pins[i] = target;
-        hard_hair_pin = target.w >= 0.999 ||
-            ((cloth_hair_params.flags & 32u) != 0u && target.w > 0.0);
-        if (hard_hair_pin) next = target.xyz;
     }
-    if (inv_mass > 0.0 && !hard_hair_pin) {
+    // The solver and collision passes must see a hard pin as kinematic.
+    // The committed position keeps the base inverse mass for later release.
+    const bool hard_pin = target.w >= 0.999 ||
+        ((cloth_hair_params.flags & 32u) != 0u && target.w > 0.0);
+    if (hard_pin) next = target.xyz;
+    if (inv_mass > 0.0 && !hard_pin) {
         float3 force = float3(cloth_hair_params.gravity_x, cloth_hair_params.gravity_y, cloth_hair_params.gravity_z) / max(inv_mass, 1e-20);
         force += float3(
             decode_atomic_float(particle_external_force, i * 4u + 0u),
@@ -47,6 +49,9 @@ void cloth_hair_predict(uint3 dispatch_id : SV_DispatchThreadID) {
             decode_atomic_float(particle_external_force, i * 4u + 2u)
         );
         uint phase = particle_meta[i].z;
+        float h = cloth_hair_params.dt;
+        float wind_step = 0.0;
+        float3 wind_delta = float3(0.0);
         for (uint f = 0u; f < cloth_hair_params.field_count; ++f) {
             uint base = f * 4u;
             XpbdForceFieldGpu field;
@@ -54,10 +59,22 @@ void cloth_hair_predict(uint3 dispatch_id : SV_DispatchThreadID) {
             field.direction = force_field_data[base + 1u];
             field.params = force_field_data[base + 2u];
             field.mask = force_field_meta[f];
-            force += xpbd_eval_force(field, p.xyz, v.xyz, phase, cloth_hair_params.time);
+            uint kind = field.mask.x;
+            if (hair && (kind == XPBD_FORCE_HAIR_WIND || (kind == XPBD_FORCE_WIND && field.params.x >= 0.0))) {
+                if (!xpbd_field_affects_phase(field, phase)) continue;
+                float3 relative_air = field.direction.xyz - v.xyz;
+                float falloff = xpbd_force_falloff(length(p.xyz - field.position.xyz), field.params.y);
+                // Public DIRECTIONAL uses a force coefficient. Blender hair airflows
+                // instead use a mass-specific coefficient, as in the 0.x solver.
+                float specific_drag = field.params.x * (kind == XPBD_FORCE_HAIR_WIND ? 1.0 : inv_mass);
+                float step = h * specific_drag * falloff * length(relative_air);
+                wind_step += step;
+                wind_delta += step * relative_air;
+            } else {
+                force += xpbd_eval_force(field, p.xyz, v.xyz, phase, cloth_hair_params.time);
+            }
         }
-        float h = cloth_hair_params.dt;
-        bool compliant = cloth_hair_params.phase_mask == 2u &&
+        bool compliant = hair &&
             (cloth_hair_params.flags & XPBD_HAIR_COMPLIANT_PIN) != 0u && substep_target.w > 0.0;
         bool authored_rest = (cloth_hair_params.flags & XPBD_HAIR_AUTHORED_REST) != 0u;
         float3 g_world = float3(cloth_hair_params.gravity_x, cloth_hair_params.gravity_y, cloth_hair_params.gravity_z);
@@ -85,7 +102,10 @@ void cloth_hair_predict(uint3 dispatch_id : SV_DispatchThreadID) {
                 force -= g_world * (rest_support / max(inv_mass, 1e-20));
             }
         }
-        v.xyz += force * inv_mass * h;
+        // Exact decay for a single quadratic airflow in isolation. With multiple
+        // fields, use the frozen drag rates for an order-independent implicit update.
+        // Even near massless guide knots cannot overshoot a passive wind target.
+        v.xyz += (force * inv_mass * h + wind_delta) / (1.0 + wind_step);
         if (compliant) {
             float3 deflection = substep_target.xyz - p.xyz;
             float omega2 = 13500.0 * substep_target.w;
@@ -127,7 +147,7 @@ void cloth_hair_predict(uint3 dispatch_id : SV_DispatchThreadID) {
         v.xyz = float3(0.0, 0.0, 0.0);
     }
     particle_velocities[i] = v;
-    particle_predicted[i] = float4(next, hard_hair_pin ? 0.0 : p.w);
+    particle_predicted[i] = float4(next, hard_pin ? 0.0 : p.w);
 }
 
 [shader("compute")]

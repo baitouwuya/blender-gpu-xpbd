@@ -7,19 +7,6 @@
 [[vk::binding(3, 0)]] StructuredBuffer<uint> sorted_slots;
 [[vk::binding(4, 0)]] StructuredBuffer<uint> cell_offsets;
 
-float fluid_poly6_base(float distance_sq, float h) {
-    return max(0.0, 1.0 - distance_sq / max(h * h, 1e-12));
-}
-
-float3 fluid_spiky_gradient(float3 delta, float distance_sq, float h) {
-    if (distance_sq <= 1e-10) return float3(0.0, 0.0, 0.0);
-    float inv_distance = rsqrt(distance_sq);
-    float distance = distance_sq * inv_distance;
-    if (distance >= h) return float3(0.0, 0.0, 0.0);
-    float q = max(0.0, 1.0 - distance / h);
-    return -delta * (q * q / max(h * h, 1e-12));
-}
-
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void fluid_density(uint3 dispatch_id : SV_DispatchThreadID) {
@@ -29,7 +16,7 @@ void fluid_density(uint3 dispatch_id : SV_DispatchThreadID) {
 
     uint slot = sorted_slots[tid];
     float3 p = sorted_positions[tid].xyz;
-    float h = max(fluid_params.support_radius, 1e-4);
+    float h = fluid_support_radius();
     FluidGridInfo grid = fluid_grid_info();
     int3 center = fluid_cell(p, grid);
     int3 lo = max(center - 1, int3(0));
@@ -50,21 +37,21 @@ void fluid_density(uint3 dispatch_id : SV_DispatchThreadID) {
                 float w = fluid_poly6_base(distance_sq, h);
                 if (w <= 0.0f || n == tid) continue;
                 density += w * w * w;
-                float3 grad = fluid_spiky_gradient(delta, distance_sq, h);
+                float3 grad = fluid_spiky_gradient(delta, distance_sq, h, slot, sorted_slots[n]);
                 grad_sum += grad;
                 grad_sq_sum += dot(grad, grad);
             }
         }
     }
 
-    float target_density = fluid_params.rest_density > 10.0 ? 1.0 : max(fluid_params.rest_density, 1e-3);
-    float constraint = density / target_density - 1.0;
-    float alpha = fluid_params.compliance / max(fluid_params.dt * fluid_params.dt, 1e-12);
+    // rho/rho0 for equal-mass particles calibrated on the rest lattice. The
+    // physical rho0 sets particle mass in the rigid/coupling passes, and cancels here.
+    float constraint = density / FLUID_REST_POLY6_SUM - 1.0;
+    float alpha = fluid_params.density_alpha;
     float previous = lambda_density[slot];
     float delta_lambda = (-constraint - alpha * previous) /
         (grad_sq_sum + dot(grad_sum, grad_sum) + alpha + 1e-6);
-    float current = min(0.0, previous + fluid_params.relaxation * delta_lambda);
-    if (!isfinite(current)) current = 0.0;
+    float current = min(0.0, previous + FLUID_DENSITY_RELAXATION * delta_lambda);
     lambda_density[slot] = current;
     pos_delta[tid] = float4(p, current - previous);
 }

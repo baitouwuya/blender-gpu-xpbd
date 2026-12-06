@@ -34,6 +34,15 @@ from gpu_xpbd_cloth.core.hair_guides import (  # noqa: E402
 )
 
 
+from gpu_xpbd_cloth.core.world_binding import (  # noqa: E402
+    XPBD_FORCE_DIRECTIONAL,
+    XPBD_FORCE_HAIR_WIND,
+    XPBD_FORCE_MASK_CLOTH,
+    XPBD_FORCE_MASK_HAIR,
+)
+from gpu_xpbd_cloth.core.world_session import _extract_force_fields  # noqa: E402
+
+
 TOL_M = 1e-5
 
 
@@ -670,6 +679,38 @@ def test_schema_migration():
     print("[PASS] Schema 7–10 migration, preserved sockets, and legacy internal/external index-cache playback")
 
 
+def test_directional_wind_routing():
+    scene = bpy.context.scene
+    points = np.array([[[0, 0, 0], [0, 0, .1], [0, 0, .2], [0, 0, .3]]], dtype=np.float32)
+    obj = new_curves("Wind routing groom", points)
+    binding = dynamics(obj)
+    bpy.ops.object.effector_add(type="WIND", rotation=(0, math.pi / 2, 0))
+    wind = bpy.context.active_object
+    wind.field.strength = -.46
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        for fields in (
+            _extract_force_fields(scene, dg),
+            gn.extract_world_force_fields(scene, [obj], [binding], dg, 1, 30),
+        ):
+            assert len(fields) == 2
+            hair, other = fields
+            assert hair.type == XPBD_FORCE_HAIR_WIND and hair.flags == XPBD_FORCE_MASK_HAIR
+            assert other.type == XPBD_FORCE_DIRECTIONAL and not other.flags & XPBD_FORCE_MASK_HAIR
+            assert other.flags & XPBD_FORCE_MASK_CLOTH
+            assert math.isclose(hair.strength, .45, abs_tol=1e-6)
+            assert math.isclose(other.strength, .0025, abs_tol=1e-6)
+            for field in fields:
+                np.testing.assert_allclose(tuple(field.direction), (-.46, 0, 0), atol=1e-6)
+        wind["gpuxpbd_force_mask"] = XPBD_FORCE_MASK_HAIR
+        hair, = _extract_force_fields(scene, dg)
+        assert hair.type == XPBD_FORCE_HAIR_WIND and hair.flags == XPBD_FORCE_MASK_HAIR
+    finally:
+        bpy.data.objects.remove(wind, do_unlink=True)
+        bpy.data.objects.remove(obj, do_unlink=True)
+    print("[PASS] signed Blender WIND and hair/cloth phase isolation in both simulation entry points")
+
+
 def test_invalid_stations():
     points = np.array([[0, 0, 0], [0, 0, .1], [0, 0, .2], [0, 0, .3]], dtype=np.float32)
     for invalid in ([0, .25, .2, 1], [0, .25, np.nan, 1], [0, .25, .7, .9]):
@@ -686,6 +727,7 @@ def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     gpu_xpbd_cloth.register()
     test_invalid_stations()
+    test_directional_wind_routing()
     test_stations_and_rigid()
     test_implicit_arc()
     test_coil_animated_surface()

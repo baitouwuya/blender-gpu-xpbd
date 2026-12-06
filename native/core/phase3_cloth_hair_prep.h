@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <queue>
 #include <span>
 
 namespace xpbd::core::cloth3 {
@@ -37,30 +38,34 @@ struct FanSplit {
     std::vector<uint32_t> sources; // unique parents
 };
 
+struct FaceSide {
+    uint32_t face;
+    unsigned corner;
+};
+
+// Constraint support is attached to material corners, which survive vertex
+// splitting. Re-discovering support by particle pair can bind a virtual row
+// to a different hinge after a tear, or miss the far side of a quad rung.
+struct ConstraintSupport {
+    std::array<size_t, 4> corners{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    std::vector<FaceSide> axis;
+    std::vector<FaceSide> extensions;
+    bool physical = false;
+};
+
 struct TearTopology {
     std::vector<Face> faces;
     std::vector<std::vector<uint32_t>> incident_faces;
     std::vector<uint8_t> cut_sides; // a cut follows its face sides through later splits
     std::vector<Face> corner_images;
-    std::vector<uint32_t> components;
-    std::vector<uint32_t> visit_owner; // cleared only for vertices reached by the search
-    uint32_t next_component = 0;
 
     void initialize(uint32_t count) {
         cut_sides.resize(faces.size());
         corner_images.resize(faces.size(), {UINT32_MAX, UINT32_MAX, UINT32_MAX});
         incident_faces.resize(count);
-        components.resize(count);
-        std::iota(components.begin(), components.end(), 0u);
         for (uint32_t f = 0; f < faces.size(); ++f) {
-            const auto& t = faces[f];
-            for (auto v : t) incident_faces[v].push_back(f);
-            components[find_root(components, t[1])] = find_root(components, t[0]);
-            components[find_root(components, t[2])] = find_root(components, t[0]);
+            for (auto v : faces[f]) incident_faces[v].push_back(f);
         }
-        for (uint32_t v = 0; v < count; ++v) components[v] = find_root(components, v);
-        visit_owner.resize(count, UINT32_MAX);
-        next_component = count;
     }
 
     template<class Visitor>
@@ -111,14 +116,80 @@ struct TearTopology {
         return best.first == UINT32_MAX ? axis : best;
     }
 
-    bool cut(Edge e, std::vector<std::pair<uint32_t, uint8_t>>& added) {
-        return visit_edge(e, [&](uint32_t f, unsigned k) {
-            const auto bit = uint8_t(1u << k);
-            if (!(cut_sides[f] & bit)) {
-                cut_sides[f] |= bit;
-                added.emplace_back(f, bit);
+    bool is_cut(FaceSide side) const {
+        return (cut_sides[side.face] & (1u << side.corner)) != 0;
+    }
+
+    void cut(FaceSide side, std::vector<FaceSide>& added) {
+        if (is_cut(side)) return;
+        cut_sides[side.face] |= uint8_t(1u << side.corner);
+        added.push_back(side);
+    }
+
+    size_t corner_of(uint32_t face, uint32_t vertex) const {
+        const auto& t = faces[face];
+        const auto it = std::find(t.begin(), t.end(), vertex);
+        return it == t.end() ? SIZE_MAX : 3ull * face + (it - t.begin());
+    }
+
+    ConstraintSupport constraint_support(const std::array<uint32_t, 4>& v, unsigned arity) const {
+        ConstraintSupport result;
+        const auto row_axis = edge(v[0], v[1]);
+        const auto physical_axis = support(row_axis);
+        result.physical = physical_axis == row_axis;
+        visit_edge(physical_axis, [&](uint32_t f, unsigned k) { result.axis.push_back({f, k}); });
+        if (result.axis.empty()) return result;
+
+        for (unsigned k = 0; k < arity; ++k) {
+            for (auto side : result.axis) {
+                result.corners[k] = corner_of(side.face, v[k]);
+                if (result.corners[k] != SIZE_MAX) break;
             }
-        }) != 0;
+        }
+        if (arity == 2 || !result.physical) return result;
+
+        // A physical hinge's two opposite points must come from different
+        // sides. A quad rung may use the other triangle across a quad diagonal.
+        struct Opposite {
+            size_t corner;
+            FaceSide extension;
+        };
+        auto opposite = [&](FaceSide side, uint32_t vertex) -> Opposite {
+            const auto direct = corner_of(side.face, vertex);
+            if (direct != SIZE_MAX) return {direct, {UINT32_MAX, 0}};
+            Opposite found{SIZE_MAX, {UINT32_MAX, 0}};
+            for (unsigned i = 1; i < 3 && found.corner == SIZE_MAX; ++i) {
+                const auto k = (side.corner + i) % 3;
+                const auto& t = faces[side.face];
+                Opposite candidate = found;
+                const auto count = visit_edge(edge(t[k], t[(k + 1) % 3]), [&](uint32_t f, unsigned) {
+                    if (f == side.face) return;
+                    const auto corner = corner_of(f, vertex);
+                    if (corner != SIZE_MAX) candidate = {corner, {side.face, k}};
+                });
+                if (count == 2) found = candidate;
+            }
+            return found;
+        };
+        for (unsigned extensions = 0; extensions <= 2; ++extensions) {
+            for (auto a : result.axis) {
+                const auto z = opposite(a, v[2]);
+                if (z.corner == SIZE_MAX) continue;
+                for (auto b : result.axis) {
+                    if (a.face == b.face) continue;
+                    const auto w = opposite(b, v[3]);
+                    if (w.corner == SIZE_MAX ||
+                        unsigned(z.extension.face != UINT32_MAX) + unsigned(w.extension.face != UINT32_MAX) != extensions) continue;
+                    result.corners[2] = z.corner;
+                    result.corners[3] = w.corner;
+                    if (z.extension.face != UINT32_MAX) result.extensions.push_back(z.extension);
+                    if (w.extension.face != UINT32_MAX) result.extensions.push_back(w.extension);
+                    return result;
+                }
+            }
+        }
+        result.corners[2] = result.corners[3] = SIZE_MAX;
+        return result;
     }
 
     uint32_t image(uint32_t f, unsigned k) const {
@@ -190,11 +261,6 @@ struct TearTopology {
     void apply(const FanSplit& plan) {
         const size_t count = incident_faces.size();
         incident_faces.resize(count + plan.parents.size());
-        for (auto parent : plan.parents) {
-            const uint32_t component = components[parent];
-            components.push_back(component);
-        }
-        visit_owner.resize(components.size(), UINT32_MAX);
         for (auto corner : plan.corners) {
             const auto f = static_cast<uint32_t>(corner / 3);
             const auto k = corner % 3;
@@ -217,84 +283,40 @@ struct TearTopology {
         }
     }
 
-    template<class OnDetached>
-    void update_components(const FanSplit& plan, OnDetached&& on_detached) {
-        // Checking the graph is only necessary for fan copies that cannot
-        // immediately reconnect around their cut via a common neighbor.
-        std::vector<Edge> seeds; // (old component, seed vertex)
-        const size_t first_copy = components.size() - plan.parents.size();
-        for (size_t i = 0; i < plan.parents.size(); ++i) {
-            const auto parent = plan.parents[i];
-            const auto copy = static_cast<uint32_t>(first_copy + i);
-            bool joined = false;
-            visit_neighbors(copy, [&](uint32_t neighbor) {
-                if (joined) return;
-                for (auto f : incident_faces[parent]) {
-                    if (contains(faces[f], neighbor)) {
-                        joined = true;
-                        break;
-                    }
-                }
-            });
-            if (!joined) {
-                seeds.emplace_back(components[parent], parent);
-                seeds.emplace_back(components[parent], copy);
-            }
-        }
-        sort_unique(seeds);
-        std::vector<uint32_t> frontier, roots, labels;
-        std::vector<size_t> pending;
-        for (size_t begin = 0, end = 0; begin < seeds.size(); begin = end) {
-            end = begin + 1;
-            while (end < seeds.size() && seeds[end].first == seeds[begin].first) ++end;
-            const size_t seed_count = end - begin;
-            frontier.clear();
-            roots.resize(seed_count);
-            std::iota(roots.begin(), roots.end(), 0u);
-            pending.assign(seed_count, 1);
-            labels.assign(seed_count, UINT32_MAX);
-            for (size_t i = begin; i < end; ++i) {
-                visit_owner[seeds[i].second] = static_cast<uint32_t>(i - begin);
-                frontier.push_back(seeds[i].second);
-            }
-            // Contracting each parent with its copies recovers the old graph,
-            // so every new piece contains a seed. Merge waves when they meet;
-            // an exhausted wave is a detached component. Leave the final
-            // wave's label alone, avoiding a walk over its remaining vertices.
-            size_t open = seed_count;
-            for (size_t i = 0; open > 1; ++i) {
-                const auto v = frontier[i];
-                uint32_t owner = find_root(roots, visit_owner[v]);
-                --pending[owner];
-                visit_neighbors(v, [&](uint32_t u) {
-                    if (visit_owner[u] == UINT32_MAX) {
-                        visit_owner[u] = owner;
-                        ++pending[owner];
-                        frontier.push_back(u);
-                    } else {
-                        const auto other = find_root(roots, visit_owner[u]);
-                        if (other == owner) return;
-                        roots[other] = owner;
-                        pending[owner] += pending[other];
-                        --open;
-                    }
-                });
-                if (open > 1 && pending[owner] == 0) {
-                    labels[owner] = next_component++;
-                    --open;
-                }
-            }
-            for (auto v : frontier) {
-                const auto label = labels[find_root(roots, visit_owner[v])];
-                visit_owner[v] = UINT32_MAX;
-                if (label != UINT32_MAX) {
-                    components[v] = label;
-                    on_detached(v);
-                }
-            }
-        }
-    }
 };
+
+// Recompute the material-path bound on the split mesh. A tether to the old
+// nearest pin can jump straight across a crack even if both ends still belong
+// to one connected component. An unpinned fragment has no reachable anchor.
+inline void rebuild_tethers(const TearTopology& mesh, const std::vector<Float4>& rest,
+                            const std::vector<float>& pins, std::vector<int>& anchors,
+                            std::vector<float>& distances) {
+    anchors.assign(rest.size(), -1);
+    distances.assign(rest.size(), 1e30f);
+    using Item = std::pair<float, uint32_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+    for (uint32_t i = 0; i < rest.size(); ++i) {
+        if (pins[i] < 0.5f) continue;
+        anchors[i] = static_cast<int>(i);
+        distances[i] = 0.0f;
+        queue.emplace(0.0f, i);
+    }
+    while (!queue.empty()) {
+        const auto [distance, v] = queue.top();
+        queue.pop();
+        if (distance != distances[v]) continue;
+        mesh.visit_neighbors(v, [&](uint32_t u) {
+            const float dx = rest[v].x - rest[u].x;
+            const float dy = rest[v].y - rest[u].y;
+            const float dz = rest[v].z - rest[u].z;
+            const float next = distance + std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (next >= distances[u]) return;
+            distances[u] = next;
+            anchors[u] = anchors[v];
+            queue.emplace(next, u);
+        });
+    }
+}
 
 using V = std::array<double, 3>;
 inline V cross(V a, V b) {

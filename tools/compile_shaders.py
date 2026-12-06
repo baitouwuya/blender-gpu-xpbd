@@ -897,6 +897,39 @@ WORLD_KERNELS: tuple[KernelSpec, ...] = (
             push_constant_bytes=128,
         ),
     ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SURFACE_HASH_CLEAR",
+        logical_name="soft_body_surface_hash_clear",
+        source="shaders/modules/soft_body_surface_clear.slang",
+        entry="soft_body_surface_hash_clear",
+        binding_slots=_slots(1),
+        push_constant_bytes=128,
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SURFACE_HASH_BUILD",
+        logical_name="soft_body_surface_hash_build",
+        source="shaders/modules/soft_body_surface_build.slang",
+        entry="soft_body_surface_hash_build",
+        binding_slots=_slots(4),
+        push_constant_bytes=128,
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SURFACE_COLLISION",
+        logical_name="soft_body_surface_collision",
+        source="shaders/modules/soft_body_surface_collision.slang",
+        entry="soft_body_surface_collision",
+        binding_slots=_slots(8),
+        push_constant_bytes=128,
+    ),
+    KernelSpec(
+        enum_name="XPBD_WORLD_KERNEL_SOFT_BODY_SURFACE_APPLY",
+        logical_name="soft_body_surface_apply",
+        source="shaders/modules/soft_body_surface_apply.slang",
+        entry="soft_body_surface_apply",
+        binding_slots=_slots(3),
+        push_constant_bytes=128,
+    ),
+
 )
 
 

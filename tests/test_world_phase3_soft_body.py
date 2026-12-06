@@ -37,6 +37,35 @@ def grid(nx=1, spacing=.25):
     return spacing * np.array(points), np.array(tets, dtype=np.uint32)
 
 
+def cube_grid(n=5, spacing=.06):
+    points = list(product(range(n + 1), repeat=3))
+    lookup = {p: i for i, p in enumerate(points)}
+    tets = []
+    for ix in range(n):
+        for iy in range(n):
+            for iz in range(n):
+                v000 = lookup[(ix, iy, iz)]
+                v100 = lookup[(ix + 1, iy, iz)]
+                v010 = lookup[(ix, iy + 1, iz)]
+                v110 = lookup[(ix + 1, iy + 1, iz)]
+                v001 = lookup[(ix, iy, iz + 1)]
+                v101 = lookup[(ix + 1, iy, iz + 1)]
+                v011 = lookup[(ix, iy + 1, iz + 1)]
+                v111 = lookup[(ix + 1, iy + 1, iz + 1)]
+                tets.extend([
+                    [v000, v100, v110, v111],
+                    [v000, v110, v010, v111],
+                    [v000, v010, v011, v111],
+                    [v000, v011, v001, v111],
+                    [v000, v001, v101, v111],
+                    [v000, v101, v100, v111],
+                ])
+    return (
+        spacing * np.array(points, dtype=np.float32),
+        np.array(tets, dtype=np.uint32),
+    )
+
+
 def dets(x, tets):
     pts = np.asarray(x, dtype=float)[tets]
     return np.linalg.det(pts[:, 1:] - pts[:, :1])
@@ -137,6 +166,136 @@ class SoftBodyCases:
                 hit = np.flatnonzero(np.array(min_z)<plane+.025)[0]
                 self.assertGreater(np.max(np.diff(center[hit:])), 1e-5)  # elastic recovery after compression
                 w.close()
+
+
+    def test_soft_body_pair_collision_stack_and_impact(self):
+        cube, tets = cube_grid(5, .06)
+
+        with self.subTest(case="stack"):
+            w = self.world((0, 0, -9.81))
+            bottom_rest = cube + [0.0, 0.0, .012]
+            top_rest = cube + [0.0, 0.0, .38]
+            inv_m = np.full(len(cube), 25.0, dtype=np.float32)
+            base_pin = np.isclose(bottom_rest[:, 2], .012)
+
+            bottom = add(
+                w,
+                bottom_rest,
+                tets,
+                inverse_masses=inv_m,
+                pin_weights=base_pin,
+                flags=GROUND | BODY | PINS,
+                young_modulus=25000.0,
+                damping=.16,
+                thickness=.008,
+                friction=.45,
+            )
+            top = add(
+                w,
+                top_rest,
+                tets,
+                inverse_masses=inv_m,
+                flags=GROUND | BODY,
+                young_modulus=25000.0,
+                damping=.16,
+                thickness=.008,
+                friction=.45,
+            )
+
+            max_speed = 0.0
+            for _ in range(90):
+                w.step(1 / 120, 3, 8)
+                bottom_y = sample(w, bottom)
+                top_y = sample(w, top)
+
+                for entity in (bottom, top):
+                    with w.map_buffer(entity, abi.XPBD_BUFFER_VEL) as raw:
+                        velocity = np.array(raw[:, :3], dtype=np.float32, copy=True)
+                    self.assertTrue(np.isfinite(velocity).all())
+                    max_speed = max(
+                        max_speed,
+                        float(np.linalg.norm(velocity, axis=1).max()),
+                    )
+
+                self.assertLess(float(np.max(np.abs(bottom_y))), 5.0)
+                self.assertLess(float(np.max(np.abs(top_y))), 5.0)
+
+            self.assertLess(max_speed, 35.0)
+            xy_sep = float(np.linalg.norm(top_y[:, :2].mean(axis=0) - bottom_y[:, :2].mean(axis=0)))
+            z_sep = float(top_y[:, 2].mean() - bottom_y[:, 2].mean())
+            self.assertTrue(
+                z_sep >= .22 or xy_sep >= .25,
+                f"Stacked soft bodies collapsed into each other: z_sep={z_sep:.3f}, xy_sep={xy_sep:.3f}",
+            )
+            self.assertGreater(float(np.max(np.abs(top_y - top_rest))), .01)
+
+            bottom_volume = dets(bottom_y, tets) / dets(bottom_rest, tets)
+            top_volume = dets(top_y, tets) / dets(top_rest, tets)
+            self.assertTrue(np.isfinite(bottom_volume).all())
+            self.assertTrue(np.isfinite(top_volume).all())
+            self.assertGreater(float(np.min(bottom_volume)), .15)
+            self.assertGreater(float(np.min(top_volume)), .15)
+
+            w.close()
+
+        with self.subTest(case="impact"):
+            w = self.world((0, 0, -9.81))
+            tower_rest = cube + [0.0, 0.0, .012]
+            fixed = np.isclose(tower_rest[:, 2], .012)
+            impact_rest = cube + [-.43, 0.0, .08]
+            impact_velocity = np.zeros_like(impact_rest)
+            impact_velocity[:, 0] = 1.25
+
+            tower = add(
+                w,
+                tower_rest,
+                tets,
+                velocities_xyz=np.zeros_like(tower_rest),
+                pin_weights=fixed,
+                flags=GROUND | BODY | PINS,
+                young_modulus=7000.0,
+                damping=.015,
+                thickness=.008,
+                friction=.35,
+            )
+            impactor = add(
+                w,
+                impact_rest,
+                tets,
+                velocities_xyz=impact_velocity,
+                flags=GROUND | BODY,
+                young_modulus=9000.0,
+                damping=.015,
+                thickness=.008,
+                friction=.35,
+            )
+
+            max_speed = 0.0
+            for _ in range(100):
+                w.step(1 / 120, 3, 8)
+                tower_y = sample(w, tower)
+                impact_y = sample(w, impactor)
+
+                for entity in (tower, impactor):
+                    with w.map_buffer(entity, abi.XPBD_BUFFER_VEL) as raw:
+                        velocity = np.array(raw[:, :3], dtype=np.float32, copy=True)
+                    self.assertTrue(np.isfinite(velocity).all())
+                    max_speed = max(
+                        max_speed,
+                        float(np.linalg.norm(velocity, axis=1).max()),
+                    )
+
+                self.assertLess(float(np.max(np.abs(tower_y))), 5.0)
+                self.assertLess(float(np.max(np.abs(impact_y))), 5.0)
+
+            self.assertLess(max_speed, 40.0)
+            deform = np.linalg.norm(
+                tower_y[~fixed] - tower_rest[~fixed],
+                axis=1,
+            )
+            self.assertGreater(float(deform.max()), .001)
+
+            w.close()
 
     def test_pinned_cantilever_stiffness(self):
         w = self.world((0,0,-9.81))

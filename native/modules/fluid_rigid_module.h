@@ -12,9 +12,10 @@
 
 namespace xpbd::modules {
 
+// Private 128-byte shader payload, mirrored by Slang and the hot overrides.
 struct FluidParamsHost {
-    uint32_t particle_offset = 0;
-    uint32_t particle_count = 0;
+    float obstacle_margin = 0.0f;
+    float obstacle_friction = 0.0f;
     uint32_t active_capacity = 0;
     uint32_t table_size = 0;
     uint32_t frame_index = 0;
@@ -22,13 +23,13 @@ struct FluidParamsHost {
     uint32_t bvh_node_count = 0;
     uint32_t field_count = 0;
     float dt = 0.0f;
-    float inv_dt = 0.0f;
+    uint32_t stage = 0;
     float rest_density = 1.0f;
     float particle_radius = 0.02f;
-    float support_radius = 0.04f;
-    float compliance = 0.0f;
+    float inv_frame_dt = 0.0f;
+    float density_alpha = 0.0f;
     float pair_separation = 0.0f;
-    float relaxation = 0.8f;
+    float surface_separation = 0.0f;
     float xsph_blend = 0.0f;
     float vorticity = 0.0f;
     float gravity_x = 0.0f;
@@ -40,7 +41,7 @@ struct FluidParamsHost {
     float domain_max_x = 1.0e6f;
     float domain_max_y = 1.0e6f;
     float domain_max_z = 1.0e6f;
-    uint32_t fluid_entity_id = 0;
+    float collider_pose = 1.0f;
     uint32_t emitter_count = 0;
     uint32_t outflow_count = 0;
     uint32_t grid_ny = 1;
@@ -49,11 +50,12 @@ struct FluidParamsHost {
 static_assert(sizeof(FluidParamsHost) == 128);
 
 struct FluidRigidEntityState {
-    XpbdEntityId id = 0;
     uint32_t particle_offset = 0;
-    uint32_t particle_count = 0;
+    uint32_t slot_count = 0;
+    bool owns_slot_range = false;
+    uint32_t material_id = 0;
     float particle_radius = 0.02f;
-    float rest_density = 1000.0f;
+    float rest_density = 1.0f;
     float compliance = 0.0f;
     float viscosity = 0.0f;
     float vorticity = 0.0f;
@@ -64,7 +66,6 @@ struct FluidRigidEntityState {
     float obstacle_friction = 0.0f;
     float domain_lower[3] = {-1.0e6f, -1.0e6f, -1.0e6f};
     float domain_upper[3] = {1.0e6f, 1.0e6f, 1.0e6f};
-    float initial_velocity[3] = {};
     std::vector<XpbdFluidEmitterSample> emitters;
     std::vector<XpbdFluidOutflow> outflows;
 };
@@ -109,6 +110,8 @@ private:
     std::unordered_map<XpbdEntityId, FluidRigidEntityState> entities_;
     std::vector<XpbdEntityId> entity_order_;
     bool free_list_initialized_ = false;
+    bool emitters_dirty_ = true;
+    bool collider_motion_ = false;
 
     rhi::RhiBuffer grid_keys_{};
     rhi::RhiBuffer grid_counts_{};
@@ -116,14 +119,14 @@ private:
     rhi::RhiBuffer grid_write_offsets_{};
     rhi::RhiBuffer grid_block_sums_{};
     rhi::RhiBuffer grid_block_offsets_{};
-    rhi::RhiBuffer sorted_positions_{};
+    // Sorted positions [0, capacity), followed by three contact float4s per particle slot.
+    rhi::RhiBuffer grid_positions_and_contacts_{};
     rhi::RhiBuffer sorted_velocities_{};
     rhi::RhiBuffer sorted_slots_{};
-    rhi::RhiBuffer emitter_data_{};
-    rhi::RhiBuffer emitter_meta_{};
-    rhi::RhiBuffer outflow_data_{};
-    rhi::RhiBuffer outflow_meta_{};
+    rhi::RhiBuffer source_data_{};
     rhi::RhiBuffer vorticity_{};
+    rhi::RhiBuffer rigid_drag_accumulator_{};
+    rhi::RhiBuffer rigid_drag_history_{};
 
     uint32_t grid_capacity_ = 0;
     uint32_t table_size_ = 0;
@@ -131,11 +134,11 @@ private:
     uint32_t outflow_capacity_ = 0;
 
     bool ensure_buffers(std::string& err);
-    bool upload_emitters_and_outflows(std::string& err);
+    bool upload_sources(std::string& err);
     bool initialize_free_list(std::string& err);
-    bool rebuild_grid(const FluidParamsHost& params, std::string& err);
-    bool refresh_sorted(const FluidParamsHost& params, std::string& err);
-    FluidParamsHost make_params(const XpbdModuleContext& ctx, uint32_t substep_index) const;
+    bool dispatch_correction(const FluidParamsHost& params, std::string& err);
+    bool rebuild_grid(const FluidParamsHost& params, const rhi::RhiBuffer& positions, std::string& err);
+    FluidParamsHost make_params(const XpbdModuleContext& ctx) const;
     uint32_t particle_span(const FluidParamsHost& params) const;
     bool dispatch(uint32_t kernel_id, uint32_t thread_count, const rhi::RhiBuffer* buffers, uint32_t buffer_count, const FluidParamsHost& params, std::string& err);
     bool dispatch_empty_safe(uint32_t kernel_id, uint32_t thread_count, const rhi::RhiBuffer* buffers, uint32_t buffer_count, const FluidParamsHost& params, std::string& err);

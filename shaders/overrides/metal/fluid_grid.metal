@@ -2,16 +2,21 @@
 using namespace metal;
 
 struct FluidGridParamsOverride {
-    uint particle_offset, particle_count, active_capacity, table_size;
+    float obstacle_margin, obstacle_friction;
+    uint active_capacity, table_size;
     uint frame_index, rigid_count, bvh_node_count, field_count;
-    float dt, inv_dt, rest_density, particle_radius;
-    float support_radius, compliance, pair_separation, relaxation;
+    float dt;
+    uint stage;
+    float rest_density, particle_radius;
+    float inv_frame_dt, density_alpha, pair_separation, surface_separation;
     float xsph_blend, vorticity, gravity_x, gravity_y;
     float gravity_z, domain_min_x, domain_min_y, domain_min_z;
     float domain_max_x, domain_max_y, domain_max_z;
-    uint fluid_entity_id, emitter_count, outflow_count, grid_ny;
+    float collider_pose;
+    uint emitter_count, outflow_count, grid_ny;
     uint grid_nz;
 };
+static_assert(sizeof(FluidGridParamsOverride) == 128, "FluidParamsHost ABI width mismatch");
 
 struct FluidGridBuildOverride {
     uint nx, ny, nz;
@@ -25,14 +30,14 @@ inline FluidGridBuildOverride fluid_grid_override(constant FluidGridParamsOverri
     grid.nx = max(1u, k.table_size / (grid.ny * grid.nz));
     const float3 lower(k.domain_min_x, k.domain_min_y, k.domain_min_z);
     const float3 upper(k.domain_max_x, k.domain_max_y, k.domain_max_z);
-    grid.cell_size = max(upper - lower, float3(max(k.support_radius, 1e-4f))) /
-        float3(grid.nx, grid.ny, grid.nz);
+    const float3 minimum(4.0f * k.particle_radius);
+    grid.cell_size = max(max(upper - lower, minimum) / float3(grid.nx, grid.ny, grid.nz), minimum);
     return grid;
 }
 
 inline uint fluid_grid_cell(float3 p, constant FluidGridParamsOverride& k, FluidGridBuildOverride grid) {
     const float3 lower(k.domain_min_x, k.domain_min_y, k.domain_min_z);
-    const int3 cell = clamp(int3(floor((p - lower) / max(grid.cell_size, float3(1e-6f)))),
+    const int3 cell = clamp(int3(floor((p - lower) / grid.cell_size)),
                             int3(0), int3(grid.nx, grid.ny, grid.nz) - 1);
     return uint(cell.x) + grid.nx * (uint(cell.y) + grid.ny * uint(cell.z));
 }

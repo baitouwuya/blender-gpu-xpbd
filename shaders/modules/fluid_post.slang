@@ -4,7 +4,7 @@
 [[vk::binding(0, 0)]] StructuredBuffer<uint> active;
 [[vk::binding(1, 0)]] RWStructuredBuffer<float4> particle_velocities;
 [[vk::binding(2, 0)]] StructuredBuffer<float4> particle_predicted;
-[[vk::binding(3, 0)]] StructuredBuffer<float4> sorted_positions;
+[[vk::binding(3, 0)]] StructuredBuffer<float4> grid_positions_and_contacts;
 [[vk::binding(4, 0)]] StructuredBuffer<float4> sorted_velocities;
 [[vk::binding(5, 0)]] StructuredBuffer<uint> sorted_slots;
 [[vk::binding(6, 0)]] StructuredBuffer<uint> cell_offsets;
@@ -12,19 +12,6 @@
 [[vk::binding(8, 0)]] RWStructuredBuffer<float4> particle_positions;
 [[vk::binding(9, 0)]] RWStructuredBuffer<float4> particle_previous;
 [[vk::binding(10, 0)]] RWStructuredBuffer<float4> vorticity_buffer;
-
-float fluid_post_poly6_base(float distance_sq, float h) {
-    return max(0.0, 1.0 - distance_sq / max(h * h, 1e-12));
-}
-
-float3 fluid_post_spiky_gradient(float3 delta, float distance_sq, float h) {
-    if (distance_sq <= 1e-10) return float3(0.0, 0.0, 0.0);
-    float inv_distance = rsqrt(distance_sq);
-    float distance = distance_sq * inv_distance;
-    if (distance >= h) return float3(0.0, 0.0, 0.0);
-    float q = max(0.0, 1.0 - distance / h);
-    return -delta * (q * q * inv_distance / max(h * h, 1e-12));
-}
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -35,7 +22,12 @@ void fluid_commit(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 next_p = particle_predicted[i];
     particle_previous[i] = old_p;
     particle_positions[i] = next_p;
-    particle_velocities[i].xyz = (next_p.xyz - old_p.xyz) * fluid_params.inv_dt;
+    float3 displacement = next_p.xyz - old_p.xyz;
+    if (fluid_params.bvh_node_count != 0u) {
+        displacement -= grid_positions_and_contacts[fluid_contact_index(i) + 2u].xyz;
+    }
+    float3 v = displacement * (1.0 / fluid_params.dt);
+    particle_velocities[i].xyz = fluid_contact_velocity(grid_positions_and_contacts, i, next_p.xyz, v, true);
 }
 
 [shader("compute")]
@@ -45,14 +37,15 @@ void fluid_vorticity(uint3 dispatch_id : SV_DispatchThreadID) {
     uint live_count = cell_offsets[fluid_params.table_size];
     if (tid >= live_count) return;
 
-    float3 p = sorted_positions[tid].xyz;
+    float3 p = grid_positions_and_contacts[tid].xyz;
     float3 v = sorted_velocities[tid].xyz;
-    float h = max(fluid_params.support_radius, 1e-4);
+    float h = fluid_support_radius();
     FluidGridInfo grid = fluid_grid_info();
     int3 center = fluid_cell(p, grid);
     int3 lo = max(center - 1, int3(0));
     int3 hi = min(center + 1, int3(grid.nx, grid.ny, grid.nz) - 1);
     uint width = uint(hi.x - lo.x + 1);
+    uint slot = sorted_slots[tid];
     float3 curl = float3(0.0, 0.0, 0.0);
     for (int z = lo.z; z <= hi.z; ++z) {
         for (int y = lo.y; y <= hi.y; ++y) {
@@ -60,11 +53,11 @@ void fluid_vorticity(uint3 dispatch_id : SV_DispatchThreadID) {
             uint begin = cell_offsets[row];
             uint end = cell_offsets[row + width];
             for (uint n = begin; n < end; ++n) {
-                float3 delta = p - sorted_positions[n].xyz;
+                float3 delta = p - grid_positions_and_contacts[n].xyz;
                 float distance_sq = dot(delta, delta);
-                float w = fluid_post_poly6_base(distance_sq, h);
+                float w = fluid_poly6_base(distance_sq, h);
                 if (w <= 0.0f || n == tid) continue;
-                curl += cross(fluid_post_spiky_gradient(delta, distance_sq, h), sorted_velocities[n].xyz - v);
+                curl += cross(fluid_spiky_gradient(delta, distance_sq, h, slot, sorted_slots[n]), sorted_velocities[n].xyz - v);
             }
         }
     }
@@ -79,9 +72,9 @@ void fluid_velocity_post(uint3 dispatch_id : SV_DispatchThreadID) {
     if (tid >= live_count) return;
 
     uint slot = sorted_slots[tid];
-    float3 p = sorted_positions[tid].xyz;
+    float3 p = grid_positions_and_contacts[tid].xyz;
     float3 v = sorted_velocities[tid].xyz;
-    float h = max(fluid_params.support_radius, 1e-4);
+    float h = fluid_support_radius();
     FluidGridInfo grid = fluid_grid_info();
     int3 center = fluid_cell(p, grid);
     int3 lo = max(center - 1, int3(0));
@@ -101,9 +94,9 @@ void fluid_velocity_post(uint3 dispatch_id : SV_DispatchThreadID) {
             uint begin = cell_offsets[row];
             uint end = cell_offsets[row + width];
             for (uint n = begin; n < end; ++n) {
-                float3 delta = p - sorted_positions[n].xyz;
+                float3 delta = p - grid_positions_and_contacts[n].xyz;
                 float distance_sq = dot(delta, delta);
-                float base = fluid_post_poly6_base(distance_sq, h);
+                float base = fluid_poly6_base(distance_sq, h);
                 if (base <= 0.0f || n == tid) continue;
                 ++neighbor_count;
                 float3 neighbor_v = sorted_velocities[n].xyz;
@@ -115,7 +108,7 @@ void fluid_velocity_post(uint3 dispatch_id : SV_DispatchThreadID) {
                 }
                 if (use_vorticity) {
                     float dw = vorticity_buffer[n].w - omega_i.w;
-                    eta += fluid_post_spiky_gradient(delta, distance_sq, h) * dw;
+                    eta += fluid_spiky_gradient(delta, distance_sq, h, slot, sorted_slots[n]) * dw;
                 }
             }
         }
@@ -125,14 +118,15 @@ void fluid_velocity_post(uint3 dispatch_id : SV_DispatchThreadID) {
     if (fluid_params.xsph_blend > 0.0) next_v += xsph_sum * (fluid_params.xsph_blend / xsph_total);
     if (use_vorticity && neighbor_count >= 8u) {
         float eta_sq = dot(eta, eta);
-        if (eta_sq > 1e-8) {
+        float spacing_sq = fluid_spacing() * fluid_spacing();
+        if (eta_sq > 1e-8 * spacing_sq) {
             float3 normal = eta * rsqrt(eta_sq);
             float3 dv = cross(normal, omega_i.xyz) * (fluid_params.vorticity * fluid_params.dt);
             float cap = 0.25 * sqrt(max_neighbor_speed_sq);
             float dv_sq = dot(dv, dv);
-            if (dv_sq > cap * cap && dv_sq > 1e-12) dv *= cap * rsqrt(dv_sq);
+            if (dv_sq > cap * cap && dv_sq > 1e-12 * spacing_sq) dv *= cap * rsqrt(dv_sq);
             next_v += dv;
         }
     }
-    if (all(isfinite(next_v))) particle_velocities[slot].xyz = next_v;
+    particle_velocities[slot].xyz = fluid_contact_velocity(grid_positions_and_contacts, slot, p, next_v, false);
 }

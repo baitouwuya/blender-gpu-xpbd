@@ -72,26 +72,25 @@ struct ConstraintRange {
     uint32_t offset = 0;
     uint32_t count = 0;
     std::vector<uint32_t> color_offsets;
+    uint32_t capacity = 0;
 };
 
 struct ClothTearState {
-    enum Set : size_t { Stretch, Sewing, Bend, Lra, SetCount };
+    enum Set : size_t { Stretch, Sewing, Bend, SetCount };
     std::array<uint32_t, SetCount + 1> row_offsets{};
     uint32_t bank_offset = 0;
     std::vector<core::Uint4> indices; // entity-local particle IDs
     std::vector<uint32_t> flags;
-    std::vector<std::vector<uint32_t>> incident_rows;
+    std::vector<core::cloth3::ConstraintSupport> support;
+    std::vector<std::vector<uint32_t>> face_rows;
+    std::vector<std::vector<uint32_t>> unsupported_rows;
     std::vector<std::vector<size_t>> render_corners;
-    std::vector<uint8_t> queued_rows;
     std::vector<uint32_t> pending_split_vertices;
-    std::vector<uint32_t> pending_checks;
+    std::vector<uint32_t> lip_sources; // broken physical distance rows, in bank order
     core::cloth3::TearTopology mesh;
 
-    bool structural(uint32_t row) const {
-        return row < row_offsets[Sewing] || (row >= row_offsets[Bend] && row < row_offsets[Lra]);
-    }
-    bool checks_connectivity(uint32_t row) const { return structural(row) || row >= row_offsets[Lra]; }
-    unsigned arity(uint32_t row) const { return row >= row_offsets[Bend] && row < row_offsets[Lra] ? 4u : 2u; }
+    bool structural(uint32_t row) const { return row < row_offsets[Sewing] || row >= row_offsets[Bend]; }
+    unsigned arity(uint32_t row) const { return row >= row_offsets[Bend] ? 4u : 2u; }
 };
 
 struct ClothHairEntityState {
@@ -124,6 +123,7 @@ struct ClothHairEntityState {
     float air_drag = 0.0f;
     float air_lift = 0.0f;
     ConstraintRange stretch;
+    ConstraintRange tear_lips;
     ConstraintRange sewing;
     ConstraintRange bend;
     ConstraintRange lra;
@@ -134,6 +134,7 @@ struct ClothHairEntityState {
     bool rods_enabled = false;
     std::vector<core::cloth3::Edge> segments;
     std::vector<core::Float4> rest_points;
+    std::vector<float> tether_pin_weights;
     std::vector<uint32_t> rigid_pin_samples;
     std::array<float, 3> rest_pin_centroid{0.0f, 0.0f, 0.0f};
     std::array<double, 4> prev_pin_quat{0.0, 0.0, 0.0, 1.0}; // xyzw unit quaternion
@@ -253,13 +254,16 @@ private:
     uint32_t self_hash_block_capacity_ = 0;
     float self_hash_inv_cell_size_ = 0.0f;
 
+    bool dispatch_render(const ClothHairEntityState&, ClothHairParamsHost, std::string&);
     bool ensure_hair_pin_buffers(std::string& err);
     bool ensure_module_buffers(std::string& err, uint32_t render_slots = 0);
     bool dispatch_rods(const ClothHairEntityState&, uint32_t kernel, uint32_t color, float dt, std::string&);
     bool initialize_tearing(ClothHairEntityState&, std::string&);
     bool reserve_tear_particles(uint32_t base, uint32_t required, uint32_t& capacity, std::string&);
     bool apply_tears(ClothHairEntityState&, const std::vector<uint32_t>&, uint64_t, std::string&);
-    bool rebuild_tear_self_1ring(const ClothHairEntityState&, uint32_t base, uint32_t count, std::string&);
+    bool plan_tear_self_1ring(const ClothHairEntityState&, const core::cloth3::TearTopology&,
+                              uint32_t base, uint32_t count, std::span<const uint32_t> broken_rows,
+                              std::vector<uint32_t>& offsets, std::vector<uint32_t>& ids, std::string&) const;
     void replace_self_1ring(uint32_t base, uint32_t count, std::span<const uint32_t> offsets,
                             std::span<const uint32_t> ids);
     bool upload_force_fields(const std::vector<XpbdForceField>* fields, std::string& err);

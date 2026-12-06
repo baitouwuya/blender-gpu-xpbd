@@ -73,6 +73,82 @@ def _ray_crossings(bvh, start_x: float, end_x: float, y: float, z: float) -> lis
     return hits
 
 
+def fluid_obstacle_keep_mask(
+    points: np.ndarray, vertices: np.ndarray, triangles: np.ndarray, clearance: float,
+) -> np.ndarray:
+    """Carve the clearance band and the interiors of closed collider components."""
+    keep = np.ones(len(points), dtype=bool)
+    if len(points) == 0 or len(triangles) == 0:
+        return keep
+    lo = vertices.min(axis=0) - clearance
+    hi = vertices.max(axis=0) + clearance
+    candidates = np.flatnonzero(np.all((points >= lo) & (points <= hi), axis=1))
+    if candidates.size == 0:
+        return keep
+
+    # Use the same evaluated triangle connectivity as the shared BVH. An open
+    # component must not disable the inside test for a separate closed solid.
+    bm = bmesh.new()
+    closed_components = []
+    try:
+        verts = [bm.verts.new(tuple(float(x) for x in v)) for v in vertices]
+        for tri in triangles:
+            i, j, k = (int(x) for x in tri)
+            if i == j or j == k or k == i:
+                continue
+            try:
+                bm.faces.new((verts[i], verts[j], verts[k]))
+            except ValueError:
+                continue  # BMesh already contains this face.
+        remaining = set(bm.faces)
+        while remaining:
+            stack = [remaining.pop()]
+            component = []
+            closed = True
+            while stack:
+                face = stack.pop()
+                component.append(face)
+                for edge in face.edges:
+                    if not edge.is_manifold:
+                        closed = False
+                    for neighbor in edge.link_faces:
+                        if neighbor in remaining:
+                            remaining.remove(neighbor)
+                            stack.append(neighbor)
+            if closed:
+                closed_components.append(component)
+        bm.verts.index_update()
+        closed_trees = []
+        for component in closed_components:
+            faces = np.asarray([tuple(v.index for v in f.verts) for f in component])
+            indices, remapped = np.unique(faces.ravel(), return_inverse=True)
+            component_verts = vertices[indices]
+            closed_trees.append((
+                BVHTree.FromPolygons(component_verts.tolist(), remapped.reshape((-1, 3)).tolist(), all_triangles=True),
+                component_verts.min(axis=0), component_verts.max(axis=0),
+            ))
+        surface = BVHTree.FromBMesh(bm) if bm.faces else None
+    finally:
+        bm.free()
+
+    if surface is not None:
+        for i in candidates:
+            hit, _, _, _ = surface.find_nearest(Vector(points[i]), clearance)
+            if hit is not None:
+                keep[i] = False
+    for bvh, cmin, cmax in closed_trees:
+        indices = candidates[keep[candidates]]
+        pts = points[indices]
+        indices = indices[np.all((pts >= cmin) & (pts <= cmax), axis=1)]
+        for i in indices:
+            x, y, z = (float(v) for v in points[i])
+            # A slight Y/Z offset avoids casting exactly along triangulation seams.
+            hits = _ray_crossings(bvh, x, float(cmax[0]) + 1.0, y + 1.3e-4, z + 1.7e-4)
+            if len(hits) % 2:
+                keep[i] = False
+    return keep
+
+
 def sample_liquid_volume(source, depsgraph, lower: Vector, size: Vector, spacing: float) -> np.ndarray:
     """Seed a rest lattice inside the evaluated source with parity rays along lattice rows."""
     if not math.isfinite(spacing) or spacing <= 0:
@@ -139,6 +215,35 @@ def sample_liquid_volume(source, depsgraph, lower: Vector, size: Vector, spacing
     if not rows:
         raise ValueError("No liquid samples fit inside the source; reduce particle spacing")
     return np.concatenate(rows, axis=0) * np.float32(spacing)
+
+
+def _evaluated_triangles_domain_local(obj, depsgraph, lower: Vector) -> tuple[np.ndarray, np.ndarray]:
+    """Extract world-evaluated mesh vertices (shifted by -lower) and loop triangles."""
+    ob = obj.evaluated_get(depsgraph)
+    mesh = ob.to_mesh()
+    if mesh is None:
+        raise ValueError(f"Object '{obj.name}' has no evaluated mesh")
+    try:
+        mesh.calc_loop_triangles()
+        n_verts = len(mesh.vertices)
+        n_tris = len(mesh.loop_triangles)
+        if n_verts == 0 or n_tris == 0:
+            return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
+        verts = np.empty(n_verts * 3, dtype=np.float32)
+        tris = np.empty(n_tris * 3, dtype=np.int32)
+        mesh.vertices.foreach_get("co", verts)
+        mesh.loop_triangles.foreach_get("vertices", tris)
+        verts = verts.reshape(-1, 3)
+        tris = tris.reshape(-1, 3)
+        xform = Matrix.Translation(-lower) @ ob.matrix_world
+        basis = np.asarray(xform.to_3x3(), dtype=np.float32)
+        trans = np.asarray(xform.translation, dtype=np.float32)
+        verts_local = verts @ basis.T + trans
+        if not np.all(np.isfinite(verts_local)):
+            raise ValueError(f"Object '{obj.name}' has non-finite evaluated coordinates")
+        return np.ascontiguousarray(verts_local), tris
+    finally:
+        ob.to_mesh_clear()
 
 
 def sample_inflow_emitter(

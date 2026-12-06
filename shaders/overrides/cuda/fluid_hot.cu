@@ -1,8 +1,8 @@
 #include "slang-cuda-prelude.h"
 
 struct XpbdCudaFluidParams {
-    unsigned int particle_offset;
-    unsigned int particle_count;
+    float obstacle_margin;
+    float obstacle_friction;
     unsigned int active_capacity;
     unsigned int table_size;
     unsigned int frame_index;
@@ -10,13 +10,13 @@ struct XpbdCudaFluidParams {
     unsigned int bvh_node_count;
     unsigned int field_count;
     float dt;
-    float inv_dt;
+    unsigned int stage;
     float rest_density;
     float particle_radius;
-    float support_radius;
-    float compliance;
+    float inv_frame_dt;
+    float density_alpha;
     float pair_separation;
-    float relaxation;
+    float surface_separation;
     float xsph_blend;
     float vorticity;
     float gravity_x;
@@ -28,7 +28,7 @@ struct XpbdCudaFluidParams {
     float domain_max_x;
     float domain_max_y;
     float domain_max_z;
-    unsigned int fluid_entity_id;
+    float collider_pose;
     unsigned int emitter_count;
     unsigned int outflow_count;
     unsigned int grid_ny;
@@ -80,16 +80,16 @@ __device__ inline XpbdCudaFluidGrid xpbd_fluid_grid(const XpbdCudaFluidParams& p
     grid.nx = quotient > 0u ? quotient : 1u;
     const float3 lower = xpbd_fluid_lower(p);
     const float3 upper = make_float3(p.domain_max_x, p.domain_max_y, p.domain_max_z);
-    const float minimum = fmaxf(p.support_radius, 1e-4f);
+    const float minimum = 4.0f * p.particle_radius;
     const float3 extent = make_float3(
         fmaxf(upper.x - lower.x, minimum),
         fmaxf(upper.y - lower.y, minimum),
         fmaxf(upper.z - lower.z, minimum)
     );
     grid.cell_size = make_float3(
-        extent.x / static_cast<float>(grid.nx),
-        extent.y / static_cast<float>(grid.ny),
-        extent.z / static_cast<float>(grid.nz)
+        fmaxf(extent.x / static_cast<float>(grid.nx), minimum),
+        fmaxf(extent.y / static_cast<float>(grid.ny), minimum),
+        fmaxf(extent.z / static_cast<float>(grid.nz), minimum)
     );
     return grid;
 }
@@ -101,15 +101,10 @@ __device__ inline int xpbd_fluid_clamp_cell(int value, unsigned int extent) {
 
 __device__ inline unsigned int xpbd_fluid_cell_index(float3 position, const XpbdCudaFluidParams& p, XpbdCudaFluidGrid grid) {
     const float3 lower = xpbd_fluid_lower(p);
-    const float3 denominator = make_float3(
-        fmaxf(grid.cell_size.x, 1e-6f),
-        fmaxf(grid.cell_size.y, 1e-6f),
-        fmaxf(grid.cell_size.z, 1e-6f)
-    );
-    const float3 q = xpbd_fluid_mul(xpbd_fluid_sub(position, lower), 1.0f);
-    const int x = xpbd_fluid_clamp_cell(static_cast<int>(floorf(q.x / denominator.x)), grid.nx);
-    const int y = xpbd_fluid_clamp_cell(static_cast<int>(floorf(q.y / denominator.y)), grid.ny);
-    const int z = xpbd_fluid_clamp_cell(static_cast<int>(floorf(q.z / denominator.z)), grid.nz);
+    const float3 q = xpbd_fluid_sub(position, lower);
+    const int x = xpbd_fluid_clamp_cell(static_cast<int>(floorf(q.x / grid.cell_size.x)), grid.nx);
+    const int y = xpbd_fluid_clamp_cell(static_cast<int>(floorf(q.y / grid.cell_size.y)), grid.ny);
+    const int z = xpbd_fluid_clamp_cell(static_cast<int>(floorf(q.z / grid.cell_size.z)), grid.nz);
     return static_cast<unsigned int>(x) + grid.nx * (static_cast<unsigned int>(y) + grid.ny * static_cast<unsigned int>(z));
 }
 
@@ -335,17 +330,21 @@ extern "C" __global__ void fluid_grid_refresh_cuda(
     sorted_velocities[tid] = input_velocities[slot];
 }
 
+// Keep the spacing-coordinate pressure and post kernels in sync with fluid_contract.slang.
 __device__ inline float xpbd_fluid_poly6(float distance_sq, float h) {
-    return fmaxf(0.0f, 1.0f - distance_sq / fmaxf(h * h, 1e-12f));
+    return fmaxf(0.0f, 1.0f - distance_sq / (h * h));
 }
 
-__device__ inline float3 xpbd_fluid_spiky_density(float3 delta, float distance_sq, float h) {
-    if (distance_sq <= 1e-10f) return make_float3(0.0f, 0.0f, 0.0f);
-    const float inv_distance = rsqrtf(distance_sq);
-    const float distance = distance_sq * inv_distance;
-    if (distance >= h) return make_float3(0.0f, 0.0f, 0.0f);
-    const float q = fmaxf(0.0f, 1.0f - distance / h);
-    return xpbd_fluid_mul(delta, -(q * q / fmaxf(h * h, 1e-12f)));
+__device__ inline float3 xpbd_fluid_spiky(float3 delta, float distance_sq, float h, unsigned int i, unsigned int j) {
+    const float q = fmaxf(0.0f, 1.0f - sqrtf(distance_sq) / h);
+    const float scale = -(1024.0f / 1155.0f) * q * q;
+    if (distance_sq > 2.5e-11f * h * h) return xpbd_fluid_mul(xpbd_fluid_mul(delta, rsqrtf(distance_sq)), scale);
+    const unsigned int lo = i < j ? i : j;
+    const unsigned int hi = i < j ? j : i;
+    const unsigned int hash = lo * 1664525u + hi * 1013904223u;
+    const float s = ((i < j) != ((hash & 0x80u) != 0u)) ? scale : -scale;
+    const unsigned int axis = (hash >> 14u) % 3u;
+    return make_float3(axis == 0u ? s : 0.0f, axis == 1u ? s : 0.0f, axis == 2u ? s : 0.0f);
 }
 
 extern "C" __global__ void fluid_density_cuda(
@@ -361,7 +360,7 @@ extern "C" __global__ void fluid_density_cuda(
     if (tid >= live_count) return;
     const unsigned int slot = sorted_slots[tid];
     const float3 p = make_float3(sorted_positions[tid].x, sorted_positions[tid].y, sorted_positions[tid].z);
-    const float h = fmaxf(params.support_radius, 1e-4f);
+    const float h = 4.0f * params.particle_radius;
     const XpbdCudaFluidGrid grid = xpbd_fluid_grid(params);
     const unsigned int cell = xpbd_fluid_cell_index(p, params, grid);
     const int center_x = static_cast<int>(cell % grid.nx);
@@ -391,23 +390,51 @@ extern "C" __global__ void fluid_density_cuda(
                 const float w = xpbd_fluid_poly6(distance_sq, h);
                 if (w <= 0.0f || n == tid) continue;
                 density += w * w * w;
-                const float3 grad = xpbd_fluid_spiky_density(delta, distance_sq, h);
+                const float3 grad = xpbd_fluid_spiky(delta, distance_sq, h, slot, sorted_slots[n]);
                 grad_sum = xpbd_fluid_add(grad_sum, grad);
                 grad_sq_sum += xpbd_fluid_dot(grad, grad);
             }
         }
     }
 
-    const float target_density = params.rest_density > 10.0f ? 1.0f : fmaxf(params.rest_density, 1e-3f);
-    const float constraint = density / target_density - 1.0f;
-    const float alpha = params.compliance / fmaxf(params.dt * params.dt, 1e-12f);
+    const float constraint = density / (165.0f / 32.0f) - 1.0f;
+    const float alpha = params.density_alpha;
     const float previous = lambdas[slot];
     const float delta_lambda = (-constraint - alpha * previous) /
         (grad_sq_sum + xpbd_fluid_dot(grad_sum, grad_sum) + alpha + 1e-6f);
-    float current = fminf(0.0f, previous + params.relaxation * delta_lambda);
-    if (!isfinite(current)) current = 0.0f;
+    const float current = fminf(0.0f, previous + 0.8f * delta_lambda);
     lambdas[slot] = current;
     pos_delta[tid] = make_float4(p.x, p.y, p.z, current - previous);
+}
+
+__device__ inline float3 xpbd_fluid_contact_velocity(
+    const XpbdCudaFluidParams& k, const float4* grid_positions_and_contacts,
+    unsigned int slot, float3 p, float3 v, bool apply_friction
+) {
+    if (k.bvh_node_count > 0u) {
+        const unsigned int index = k.active_capacity + 3u * slot;
+        const float4 contact = grid_positions_and_contacts[index];
+        const float4 velocity = grid_positions_and_contacts[index + 1u];
+        const float3 normal = make_float3(contact.x, contact.y, contact.z);
+        const float3 surface = make_float3(velocity.x, velocity.y, velocity.z);
+        float3 relative = xpbd_fluid_sub(v, surface);
+        const float vn = xpbd_fluid_dot(relative, normal);
+        relative = xpbd_fluid_sub(relative, xpbd_fluid_mul(normal, fminf(0.0f, vn)));
+        if (apply_friction) {
+            const float3 tangent = xpbd_fluid_sub(relative, xpbd_fluid_mul(normal, fmaxf(0.0f, vn)));
+            relative = xpbd_fluid_sub(relative, xpbd_fluid_mul(tangent, contact.w));
+        }
+        v = xpbd_fluid_add(surface, relative);
+    }
+    const float radius = k.particle_radius;
+    const float slop = 1e-4f * (2.0f * radius);
+    if ((p.x <= k.domain_min_x + radius + slop && v.x < 0.0f) ||
+        (p.x >= k.domain_max_x - radius - slop && v.x > 0.0f)) v.x = 0.0f;
+    if ((p.y <= k.domain_min_y + radius + slop && v.y < 0.0f) ||
+        (p.y >= k.domain_max_y - radius - slop && v.y > 0.0f)) v.y = 0.0f;
+    if ((p.z <= k.domain_min_z + radius + slop && v.z < 0.0f) ||
+        (p.z >= k.domain_max_z - radius - slop && v.z > 0.0f)) v.z = 0.0f;
+    return v;
 }
 
 extern "C" __global__ void fluid_commit_cuda(
@@ -415,7 +442,7 @@ extern "C" __global__ void fluid_commit_cuda(
     const unsigned int* active,
     float4* particle_velocities,
     const float4* particle_predicted,
-    const float4* sorted_positions,
+    const float4* grid_positions_and_contacts,
     const float4* sorted_velocities,
     const unsigned int* sorted_slots,
     const unsigned int* cell_offsets,
@@ -429,22 +456,17 @@ extern "C" __global__ void fluid_commit_cuda(
     const float4 next_p = particle_predicted[i];
     particle_previous[i] = old_p;
     particle_positions[i] = next_p;
-    particle_velocities[i].x = (next_p.x - old_p.x) * params.inv_dt;
-    particle_velocities[i].y = (next_p.y - old_p.y) * params.inv_dt;
-    particle_velocities[i].z = (next_p.z - old_p.z) * params.inv_dt;
-}
-
-__device__ inline float xpbd_fluid_post_poly6(float distance_sq, float h) {
-    return fmaxf(0.0f, 1.0f - distance_sq / fmaxf(h * h, 1e-12f));
-}
-
-__device__ inline float3 xpbd_fluid_post_spiky(float3 delta, float distance_sq, float h) {
-    if (distance_sq <= 1e-10f) return make_float3(0.0f, 0.0f, 0.0f);
-    const float inv_distance = rsqrtf(distance_sq);
-    const float distance = distance_sq * inv_distance;
-    if (distance >= h) return make_float3(0.0f, 0.0f, 0.0f);
-    const float q = fmaxf(0.0f, 1.0f - distance / h);
-    return xpbd_fluid_mul(delta, -(q * q * inv_distance / fmaxf(h * h, 1e-12f)));
+    const float3 p = make_float3(next_p.x, next_p.y, next_p.z);
+    float3 displacement = xpbd_fluid_sub(p, make_float3(old_p.x, old_p.y, old_p.z));
+    if (params.bvh_node_count != 0u) {
+        const float4 projection = grid_positions_and_contacts[params.active_capacity + 3u * i + 2u];
+        displacement = xpbd_fluid_sub(displacement, make_float3(projection.x, projection.y, projection.z));
+    }
+    const float3 v = xpbd_fluid_mul(displacement, 1.0f / params.dt);
+    const float3 filtered = xpbd_fluid_contact_velocity(params, grid_positions_and_contacts, i, p, v, true);
+    particle_velocities[i].x = filtered.x;
+    particle_velocities[i].y = filtered.y;
+    particle_velocities[i].z = filtered.z;
 }
 
 extern "C" __global__ void fluid_vorticity_cuda(
@@ -452,7 +474,7 @@ extern "C" __global__ void fluid_vorticity_cuda(
     const unsigned int* active,
     float4* particle_velocities,
     const float4* particle_predicted,
-    const float4* sorted_positions,
+    const float4* grid_positions_and_contacts,
     const float4* sorted_velocities,
     const unsigned int* sorted_slots,
     const unsigned int* cell_offsets,
@@ -464,9 +486,9 @@ extern "C" __global__ void fluid_vorticity_cuda(
     const unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int live_count = cell_offsets[params.table_size];
     if (tid >= live_count) return;
-    const float3 p = make_float3(sorted_positions[tid].x, sorted_positions[tid].y, sorted_positions[tid].z);
+    const float3 p = make_float3(grid_positions_and_contacts[tid].x, grid_positions_and_contacts[tid].y, grid_positions_and_contacts[tid].z);
     const float3 v = make_float3(sorted_velocities[tid].x, sorted_velocities[tid].y, sorted_velocities[tid].z);
-    const float h = fmaxf(params.support_radius, 1e-4f);
+    const float h = 4.0f * params.particle_radius;
     const XpbdCudaFluidGrid grid = xpbd_fluid_grid(params);
     const unsigned int cell = xpbd_fluid_cell_index(p, params, grid);
     const int center_x = static_cast<int>(cell % grid.nx);
@@ -480,6 +502,7 @@ extern "C" __global__ void fluid_vorticity_cuda(
     const int hi_y = center_y + 1 < static_cast<int>(grid.ny) ? center_y + 1 : static_cast<int>(grid.ny) - 1;
     const int hi_z = center_z + 1 < static_cast<int>(grid.nz) ? center_z + 1 : static_cast<int>(grid.nz) - 1;
     const unsigned int width = static_cast<unsigned int>(hi_x - lo_x + 1);
+    const unsigned int slot = sorted_slots[tid];
     float3 curl = make_float3(0.0f, 0.0f, 0.0f);
     for (int z = lo_z; z <= hi_z; ++z) {
         for (int y = lo_y; y <= hi_y; ++y) {
@@ -488,12 +511,12 @@ extern "C" __global__ void fluid_vorticity_cuda(
             const unsigned int begin = cell_offsets[row];
             const unsigned int end = cell_offsets[row + width];
             for (unsigned int n = begin; n < end; ++n) {
-                const float3 delta = xpbd_fluid_sub(p, make_float3(sorted_positions[n].x, sorted_positions[n].y, sorted_positions[n].z));
+                const float3 delta = xpbd_fluid_sub(p, make_float3(grid_positions_and_contacts[n].x, grid_positions_and_contacts[n].y, grid_positions_and_contacts[n].z));
                 const float distance_sq = xpbd_fluid_dot(delta, delta);
-                const float w = xpbd_fluid_post_poly6(distance_sq, h);
+                const float w = xpbd_fluid_poly6(distance_sq, h);
                 if (w <= 0.0f || n == tid) continue;
                 const float3 neighbor_v = make_float3(sorted_velocities[n].x, sorted_velocities[n].y, sorted_velocities[n].z);
-                curl = xpbd_fluid_add(curl, xpbd_fluid_cross(xpbd_fluid_post_spiky(delta, distance_sq, h), xpbd_fluid_sub(neighbor_v, v)));
+                curl = xpbd_fluid_add(curl, xpbd_fluid_cross(xpbd_fluid_spiky(delta, distance_sq, h, slot, sorted_slots[n]), xpbd_fluid_sub(neighbor_v, v)));
             }
         }
     }
@@ -505,7 +528,7 @@ extern "C" __global__ void fluid_velocity_post_cuda(
     const unsigned int* active,
     float4* particle_velocities,
     const float4* particle_predicted,
-    const float4* sorted_positions,
+    const float4* grid_positions_and_contacts,
     const float4* sorted_velocities,
     const unsigned int* sorted_slots,
     const unsigned int* cell_offsets,
@@ -518,9 +541,9 @@ extern "C" __global__ void fluid_velocity_post_cuda(
     const unsigned int live_count = cell_offsets[params.table_size];
     if (tid >= live_count) return;
     const unsigned int slot = sorted_slots[tid];
-    const float3 p = make_float3(sorted_positions[tid].x, sorted_positions[tid].y, sorted_positions[tid].z);
+    const float3 p = make_float3(grid_positions_and_contacts[tid].x, grid_positions_and_contacts[tid].y, grid_positions_and_contacts[tid].z);
     const float3 v = make_float3(sorted_velocities[tid].x, sorted_velocities[tid].y, sorted_velocities[tid].z);
-    const float h = fmaxf(params.support_radius, 1e-4f);
+    const float h = 4.0f * params.particle_radius;
     const XpbdCudaFluidGrid grid = xpbd_fluid_grid(params);
     const unsigned int cell = xpbd_fluid_cell_index(p, params, grid);
     const int center_x = static_cast<int>(cell % grid.nx);
@@ -548,9 +571,9 @@ extern "C" __global__ void fluid_velocity_post_cuda(
             const unsigned int begin = cell_offsets[row];
             const unsigned int end = cell_offsets[row + width];
             for (unsigned int n = begin; n < end; ++n) {
-                const float3 delta = xpbd_fluid_sub(p, make_float3(sorted_positions[n].x, sorted_positions[n].y, sorted_positions[n].z));
+                const float3 delta = xpbd_fluid_sub(p, make_float3(grid_positions_and_contacts[n].x, grid_positions_and_contacts[n].y, grid_positions_and_contacts[n].z));
                 const float distance_sq = xpbd_fluid_dot(delta, delta);
-                const float base = xpbd_fluid_post_poly6(distance_sq, h);
+                const float base = xpbd_fluid_poly6(distance_sq, h);
                 if (base <= 0.0f || n == tid) continue;
                 ++neighbor_count;
                 const float3 neighbor_v = make_float3(sorted_velocities[n].x, sorted_velocities[n].y, sorted_velocities[n].z);
@@ -562,7 +585,7 @@ extern "C" __global__ void fluid_velocity_post_cuda(
                 }
                 if (use_vorticity) {
                     eta = xpbd_fluid_add(eta, xpbd_fluid_mul(
-                        xpbd_fluid_post_spiky(delta, distance_sq, h), vorticity_buffer[n].w - omega_i.w));
+                        xpbd_fluid_spiky(delta, distance_sq, h, slot, sorted_slots[n]), vorticity_buffer[n].w - omega_i.w));
                 }
             }
         }
@@ -572,18 +595,19 @@ extern "C" __global__ void fluid_velocity_post_cuda(
     if (params.xsph_blend > 0.0f) next_v = xpbd_fluid_add(next_v, xpbd_fluid_mul(xsph_sum, params.xsph_blend / xsph_total));
     if (use_vorticity && neighbor_count >= 8u) {
         const float eta_sq = xpbd_fluid_dot(eta, eta);
-        if (eta_sq > 1e-8f) {
+        const float spacing = 2.0f * params.particle_radius;
+        const float spacing_sq = spacing * spacing;
+        if (eta_sq > 1e-8f * spacing_sq) {
             const float3 normal = xpbd_fluid_mul(eta, rsqrtf(eta_sq));
             float3 dv = xpbd_fluid_mul(xpbd_fluid_cross(normal, make_float3(omega_i.x, omega_i.y, omega_i.z)), params.vorticity * params.dt);
             const float cap = 0.25f * sqrtf(max_neighbor_speed_sq);
             const float dv_sq = xpbd_fluid_dot(dv, dv);
-            if (dv_sq > cap * cap && dv_sq > 1e-12f) dv = xpbd_fluid_mul(dv, cap * rsqrtf(dv_sq));
+            if (dv_sq > cap * cap && dv_sq > 1e-12f * spacing_sq) dv = xpbd_fluid_mul(dv, cap * rsqrtf(dv_sq));
             next_v = xpbd_fluid_add(next_v, dv);
         }
     }
-    if (isfinite(next_v.x) && isfinite(next_v.y) && isfinite(next_v.z)) {
-        particle_velocities[slot].x = next_v.x;
-        particle_velocities[slot].y = next_v.y;
-        particle_velocities[slot].z = next_v.z;
-    }
+    const float3 filtered = xpbd_fluid_contact_velocity(params, grid_positions_and_contacts, slot, p, next_v, false);
+    particle_velocities[slot].x = filtered.x;
+    particle_velocities[slot].y = filtered.y;
+    particle_velocities[slot].z = filtered.z;
 }

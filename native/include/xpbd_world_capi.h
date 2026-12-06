@@ -33,6 +33,7 @@ enum {
     XPBD_CAP_COSSERAT_HAIR = 1u << 4,
     XPBD_CAP_HAIR_COHESION = 1u << 5,
     XPBD_CAP_HAIR_REST_CHORDS = 1u << 6,
+    XPBD_CAP_HAIR_WIND = 1u << 7,
 };
 
 typedef uint64_t XpbdWorldHandle;
@@ -97,6 +98,9 @@ typedef enum XpbdForceFieldType {
     XPBD_FORCE_VORTEX = 4,
     XPBD_FORCE_HARMONIC = 5,
     XPBD_FORCE_TURBULENCE = 6,
+    // Hair-only airflow. direction is air velocity (m/s) and strength is a
+    // non-negative quadratic drag coefficient per unit mass (1/m).
+    XPBD_FORCE_HAIR_WIND = 7,
 } XpbdForceFieldType;
 
 typedef enum XpbdColliderType {
@@ -717,6 +721,8 @@ static_assert(sizeof(XpbdFluidDesc) == 136);
 static_assert(sizeof(XpbdRigidBodyDesc) == 152);
 static_assert(sizeof(XpbdColliderDesc) == 64);
 static_assert(sizeof(XpbdForceField) == 52);
+static_assert(offsetof(XpbdForceField, direction) == 24);
+static_assert(offsetof(XpbdForceField, strength) == 36);
 static_assert(sizeof(XpbdCouplingConfig) == 60);
 static_assert(sizeof(XpbdStepParams) == 24);
 static_assert(sizeof(XpbdStepStats) == 56);

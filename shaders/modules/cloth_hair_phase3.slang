@@ -8,6 +8,11 @@
 [[vk::binding(5,0)]] RWStructuredBuffer<float> lambdas;
 [[vk::binding(6,0)]] StructuredBuffer<float4> pin_targets;
 
+// Transient flags shared with phase3_hot.cu. Pending rows keep solving
+// until the host can publish the matching face and constraint updates.
+static const uint tear_candidate = 32u;
+static const uint tear_pending = 64u;
+
 float wrapped(float a) { return atan2(sin(a),cos(a)); }
 // Shared sign convention with the dihedral projector. Rest.y is hinge height,
 // not a rest angle. Signed distance rest lengths encode unilateral diagonals.
@@ -35,7 +40,7 @@ void cloth_hair_plastic_update(uint3 tid : SV_DispatchThreadID) {
     uint c = cloth_hair_params.constraint_offset + tid.x;
     float4 r = rest[c], p = props[c];
     float delta;
-    if ((flags[c]&13u)!=9u || p.z<=0 || !strain(c,delta)) return;
+    if ((flags[c] & (13u | tear_pending)) != 9u || p.z<=0 || !strain(c,delta)) return;
     bool bend = cloth_hair_params.flags != 0;
     if (abs(delta) <= p.z * (bend ? 1.0 : max(1e-6,abs(r.x)))) return;
     float creep = delta * (1-exp(-p.w*cloth_hair_params.dt));
@@ -79,9 +84,18 @@ void cloth_hair_tear_mark(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         GroupMemoryBarrierWithGroupSync();
         if(tid.x<n){
             float d;
-            if ((flags[c]&5u)==1u && strain(c,d)) {
-                if ((cloth_hair_params.flags & 1u) == 0u)d/=max(1e-6,abs(rest[c].x));
-                if(abs(d)>cloth_hair_params.thickness){flags[c]|=16u;InterlockedAdd(block_total,1u);}
+            if ((flags[c] & (5u | tear_pending)) == 1u && strain(c, d)) {
+                bool bend = (cloth_hair_params.flags & 1u) != 0u;
+                float rest_length = abs(rest[c].x);
+                float threshold = cloth_hair_params.thickness;
+                // Measure tensile fracture against the original material length.
+                float material_length = abs(rest[c].z);
+                bool exceeded = bend ? abs(d) > threshold :
+                    material_length > 0.0 && d + (rest_length - material_length) > threshold * material_length;
+                if (exceeded) {
+                    flags[c] |= tear_candidate;
+                    InterlockedAdd(block_total, 1u);
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -90,7 +104,7 @@ void cloth_hair_tear_mark(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
     }
     if(flags[base]==flags[base+1])return;
     uint selected=0;
-    if(tid.x<n)selected=(flags[c]&16u)!=0 ? 1u:0u;
+    if(tid.x<n)selected=(flags[c] & tear_candidate) != 0u ? 1u:0u;
     ranks[lane]=selected;
     GroupMemoryBarrierWithGroupSync();
     for(uint stride=1;stride<256;stride*=2){
@@ -100,7 +114,7 @@ void cloth_hair_tear_mark(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupI
         GroupMemoryBarrierWithGroupSync();
     }
     if(selected==0)return;
-    uint start=flags[blocks+group.x], rank=ranks[lane]-1, f=flags[c]&~16u;
-    if(rank<cap-start){flags[base+2+start+rank]=c;f|=4u;lambdas[c]=0;}
+    uint start=flags[blocks+group.x], rank=ranks[lane]-1, f=flags[c] & ~tear_candidate;
+    if(rank<cap-start){flags[base+2+start+rank]=c;f|=tear_pending;}
     flags[c]=f;
 }

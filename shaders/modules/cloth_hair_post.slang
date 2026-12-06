@@ -7,7 +7,7 @@
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4> particle_velocities;
 [[vk::binding(4, 0)]] StructuredBuffer<uint> render_to_sim;
 [[vk::binding(5, 0)]] RWStructuredBuffer<float4> render_positions;
-[[vk::binding(6, 0)]] RWStructuredBuffer<float> residual_error;
+[[vk::binding(6, 0)]] RWStructuredBuffer<uint> render_residual_or_flags;
 [[vk::binding(7, 0)]] StructuredBuffer<uint4> constraint_indices;
 [[vk::binding(8, 0)]] StructuredBuffer<float4> constraint_rest;
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> residual_sim;
@@ -21,7 +21,7 @@ void cloth_hair_commit(uint3 dispatch_id : SV_DispatchThreadID) {
     float4 old_p = particle_positions[i];
     float4 next_p = particle_predicted[i];
     particle_previous[i] = old_p;
-    // Keep the base inverse mass when a kinematic hair pin temporarily has
+    // Keep the base inverse mass when a kinematic pin temporarily has
     // zero inverse mass in the constraint and collision solve.
     particle_positions[i] = float4(next_p.xyz, old_p.w);
     float4 v = particle_velocities[i];
@@ -38,7 +38,7 @@ void cloth_hair_scatter_residual(uint3 dispatch_id : SV_DispatchThreadID) {
     uint r = cloth_hair_params.render_offset + render_index;
     uint s = render_to_sim[r];
     render_positions[r] = particle_positions[s];
-    residual_error[r] = max(0.0, asfloat(residual_sim[s]) - 1.0);
+    render_residual_or_flags[r] = asuint(max(0.0, asfloat(residual_sim[s]) - 1.0));
 }
 
 [shader("compute")]
@@ -47,6 +47,7 @@ void cloth_hair_residual(uint3 dispatch_id : SV_DispatchThreadID) {
     uint local_index = dispatch_id.x;
     if (local_index >= cloth_hair_params.constraint_count) return;
     uint c = cloth_hair_params.constraint_offset + local_index;
+    if ((render_residual_or_flags[c] & 5u) != 1u) return;
     uint4 ids = constraint_indices[c];
     float rest = abs(constraint_rest[c].x);
     if (rest <= 1e-7) return;

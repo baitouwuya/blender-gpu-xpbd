@@ -840,7 +840,7 @@ class GPUXPBD_ObjectSettings(bpy.types.PropertyGroup):
     cloth_bend_plastic_rate: FloatProperty(name="Bend Plastic Rate", description="Bend plastic creep rate", default=0.10, min=0.0, max=10.0)
     cloth_bend_plastic_max: FloatProperty(name="Bend Plastic Max", description="Maximum persistent bend offset", default=1.0, min=0.0, max=math.pi * 2.0)
     cloth_enable_tearing: BoolProperty(name="Enable Tearing", description="Break overstressed stretch and bend constraints", default=False)
-    cloth_tear_stretch_threshold: FloatProperty(name="Tear Stretch Threshold", description="Stretch ratio at which a constraint breaks", default=2.0, min=1.0, max=100.0)
+    cloth_tear_stretch_threshold: FloatProperty(name="Tear Stretch Threshold", description="Length divided by rest length that triggers a tear in tension (1.25 means 25% longer)", default=2.0, min=1.0, max=100.0)
     cloth_tear_bend_threshold: FloatProperty(name="Tear Bend Threshold", description="Bend angle at which a constraint breaks", default=1.5, min=0.0, max=math.pi * 2.0)
     cloth_max_tears_per_frame: IntProperty(name="Max Tears per Frame", description="Upper bound on deterministic topology edits per frame", default=64, min=1, max=100000)
     cloth_enable_topology_split: BoolProperty(name="Split Torn Vertices", description="Apply render-topology vertex splits at frame boundaries", default=True)

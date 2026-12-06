@@ -300,6 +300,20 @@ public:
     }
 };
 
+// Keep the numeric tags in sync with shaders/common/force_fields.slang.
+inline uint32_t shader_force_kind(XpbdForceFieldType type) {
+    switch (type) {
+        case XPBD_FORCE_DIRECTIONAL: return 1u;
+        case XPBD_FORCE_GRAVITY:
+        case XPBD_FORCE_POINT: return 2u;
+        case XPBD_FORCE_VORTEX: return 3u;
+        case XPBD_FORCE_TURBULENCE: return 4u;
+        case XPBD_FORCE_HARMONIC: return 5u;
+        case XPBD_FORCE_HAIR_WIND: return 6u;
+        default: return 0u;
+    }
+}
+
 // Shared force-field storage. Modules receive the same GPU buffers through the
 // module context instead of maintaining independent copies of scene fields.
 class ForceFieldPool {
@@ -341,17 +355,7 @@ public:
                 packed.push_back(Float4{field.strength, field.radius, field.frequency, field.phase});
                 packed.push_back(Float4{});
                 const uint32_t mask = field.flags == 0u ? XPBD_FORCE_MASK_ALL : field.flags;
-                uint32_t kind = 0u;
-                switch (field.type) {
-                    case XPBD_FORCE_DIRECTIONAL: kind = 1u; break;
-                    case XPBD_FORCE_POINT: kind = 2u; break;
-                    case XPBD_FORCE_VORTEX: kind = 3u; break;
-                    case XPBD_FORCE_TURBULENCE: kind = 4u; break;
-                    case XPBD_FORCE_HARMONIC: kind = 5u; break;
-                    case XPBD_FORCE_GRAVITY: kind = 2u; break;
-                    default: kind = 0u; break;
-                }
-                packed_meta.push_back(Uint4{kind, mask, 0u, 0u});
+                packed_meta.push_back(Uint4{shader_force_kind(field.type), mask, 0u, 0u});
             }
             if (!dev.upload_buffer(data, 0, packed.data(), packed.size() * sizeof(Float4), err) ||
                 !dev.upload_buffer(meta, 0, packed_meta.data(), packed_meta.size() * sizeof(Uint4), err)) return false;

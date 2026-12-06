@@ -29,6 +29,9 @@ FORCE_POINT = 3
 FORCE_VORTEX = 4
 FORCE_HARMONIC = 5
 FORCE_TURBULENCE = 6
+FORCE_HAIR_WIND = 7
+PHASE_CLOTH = 1 << 0
+PHASE_HAIR = 1 << 1
 
 CLOTH_SELF = 1 << 0
 CLOTH_BODY = 1 << 1
@@ -548,6 +551,51 @@ def test_force_fields(lib: ctypes.CDLL, backend: int) -> None:
     print("[PASS] backend=%d five spatial force fields: %s" % (backend, ", ".join(f"{k}={v:.4g}" for k, v in displacements.items())))
 
 
+def test_hair_wind_drag(lib: ctypes.CDLL, backend: int) -> None:
+    assert ctypes.sizeof(ForceField) == 52
+    assert ForceField.direction.offset == 24 and ForceField.strength.offset == 36
+    dt = 1.0 / 30.0
+    air_speed, initial_speed = 0.46, -4.0
+    inverse_masses = (1.0, 1e7)
+    for kind, strength, phase_mask in (
+        (FORCE_HAIR_WIND, 0.45, PHASE_HAIR),
+        (FORCE_HAIR_WIND, 0.45, PHASE_CLOTH),
+        (FORCE_DIRECTIONAL, 0.0025, PHASE_HAIR),
+    ):
+        for substeps in (1, 10):
+            world = create_world(lib, backend, gravity=(0.0, 0.0, 0.0), capacity=8)
+            try:
+                # Independent, unconstrained knots isolate drag from pins and rod constraints.
+                desc = HairDesc()
+                desc.struct_size = ctypes.sizeof(HairDesc)
+                desc.point_count = len(inverse_masses)
+                desc.positions_xyz = (ctypes.c_float * 6)(0, 0, 0, 0, 0.1, 0)
+                desc.velocities_xyz = (ctypes.c_float * 6)(initial_speed, 0, 0, initial_speed, 0, 0)
+                desc.inverse_masses = (ctypes.c_float * 2)(*inverse_masses)
+                entity = lib.xpbd_add_hair(world, ctypes.byref(desc))
+                assert entity, last_error(lib)
+                field = make_force(kind)
+                field.flags = phase_mask
+                field.strength = strength
+                field.radius = 0.0
+                field.direction[:] = (air_speed, 0.0, 0.0)
+                assert lib.xpbd_set_force_fields(world, ctypes.byref(field), 1) == STATUS_OK, last_error(lib)
+                step(lib, world, dt=dt, substeps=substeps, iterations=1)
+                velocities = read_float4(lib, world, entity, BUFFER_VEL)
+                assert len(velocities) == len(inverse_masses)
+                for velocity, inverse_mass in zip(velocities, inverse_masses):
+                    drag = 0.0 if phase_mask == PHASE_CLOTH else strength
+                    if kind == FORCE_DIRECTIONAL:
+                        drag *= inverse_mass
+                    rel = air_speed - initial_speed
+                    expected = air_speed - rel / (1.0 + dt * drag * rel)
+                    assert abs(velocity[0] - expected) < 2e-4, (backend, kind, phase_mask, substeps, velocity, expected)
+                    assert initial_speed - 1e-5 <= velocity[0] <= air_speed
+            finally:
+                lib.xpbd_world_destroy(world)
+    print(f"[PASS] backend={backend} mass-specific hair wind, phase isolation, and stiff directional drag without overshoot")
+
+
 def test_sewing_weld_scatter_residual(lib: ctypes.CDLL, backend: int) -> None:
     world = create_world(lib, backend, gravity=(0.0, 0.0, -1.0), capacity=32)
     try:
@@ -971,6 +1019,7 @@ def main() -> int:
         test_cloth_bvh_pins_lra(lib, backend)
         test_closed_volume(lib, backend)
         test_force_fields(lib, backend)
+        test_hair_wind_drag(lib, backend)
         test_sewing_weld_scatter_residual(lib, backend)
         test_hair(lib, backend)
         test_hair_velocity_decay(lib, backend)

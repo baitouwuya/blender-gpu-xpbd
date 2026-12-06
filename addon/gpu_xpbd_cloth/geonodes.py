@@ -47,6 +47,7 @@ from .core.world_binding import (
     XPBD_HAIR_FLAG_COMPLIANT_PINS,
     XpbdForceField,
     XpbdWorldClient,
+    append_wind_field,
 )
 from .core.hair_guides import ATTR_COHERENT_GROUP, ATTR_HAIR_BIND_U, ATTR_STRUCTURE_ID, ATTR_STRUCTURE_MOUNT, ATTR_TAIL_BIND_U, DEFAULT_GUIDE_POINTS, DEFAULT_MAX_GUIDES, HairGuideBinding
 from .core.extractor import (
@@ -3577,6 +3578,7 @@ def extract_world_force_fields(
 
     time_sec = float(current_frame) / max(1.0, float(fps))
     out: List[XpbdForceField] = []
+    include_hair = any(b is not None and b.is_hair for b in gn_bindings)
 
     for eo in cand_objs:
         ev_eo = eo.evaluated_get(depsgraph) if depsgraph is not None else eo
@@ -3610,10 +3612,11 @@ def extract_world_force_fields(
             sign = 1.0 if strength >= 0.0 else -1.0
             item.direction[:] = (float(d[0] * speed * sign), float(d[1] * speed * sign), float(d[2] * speed * sign))
             item.strength = 0.0025
+            append_wind_field(out, item, include_hair=include_hair)
         else:
             item.direction[:] = (float(d[0]), float(d[1]), float(d[2]))
             item.strength = strength * 0.02
-        out.append(item)
+            out.append(item)
 
     if resolved_settings:
         for rs in resolved_settings:
@@ -3630,7 +3633,7 @@ def extract_world_force_fields(
                     item.radius = 0.0
                     item.frequency = 1.0
                     item.phase = time_sec
-                    out.append(item)
+                    append_wind_field(out, item, include_hair=include_hair, hair_specific_drag=float(rs.air_drag))
                     break
     return out
 

@@ -22,6 +22,7 @@ XPBD_CAP_CLOTH_TEARING = 1 << 3
 XPBD_CAP_COSSERAT_HAIR = 1 << 4
 XPBD_CAP_HAIR_COHESION = 1 << 5
 XPBD_CAP_HAIR_REST_CHORDS = 1 << 6
+XPBD_CAP_HAIR_WIND = 1 << 7
 
 XPBD_STATUS_OK = 0
 XPBD_STATUS_INVALID_ARGUMENT = -1
@@ -79,6 +80,7 @@ XPBD_FORCE_POINT = 3
 XPBD_FORCE_VORTEX = 4
 XPBD_FORCE_HARMONIC = 5
 XPBD_FORCE_TURBULENCE = 6
+XPBD_FORCE_HAIR_WIND = 7
 
 XPBD_COLLIDER_MESH = 1
 XPBD_COLLIDER_SPHERE = 2
@@ -281,6 +283,11 @@ class XpbdFluidOutflow(C.Structure):
     ]
 
 
+# Tagged XpbdFluidDesc.flags holds the initial live count when particle_count
+# reserves an explicit range. Untagged descriptors retain ABI v10000 behavior.
+_FLUID_EXPLICIT_SLOTS = 1 << 31
+
+
 class XpbdFluidDesc(C.Structure):
     _fields_ = [
         ("struct_size", C.c_uint32),
@@ -382,6 +389,27 @@ class XpbdForceField(C.Structure):
         ("frequency", C.c_float),
         ("phase", C.c_float),
     ]
+
+
+def append_wind_field(
+    fields: list[XpbdForceField], field: XpbdForceField, *, include_hair: bool, hair_specific_drag: float = 0.45,
+) -> None:
+    """Route Blender wind to the 0.x mass-specific hair law and the existing force law."""
+    mask = field.flags or XPBD_FORCE_MASK_ALL  # Native ABI treats zero as all phases.
+    if not include_hair or not mask & XPBD_FORCE_MASK_HAIR:
+        fields.append(field)
+        return
+    if hair_specific_drag != 0.0:
+        hair = XpbdForceField.from_buffer_copy(field)
+        hair.type = XPBD_FORCE_HAIR_WIND
+        hair.flags = XPBD_FORCE_MASK_HAIR
+        hair.strength = hair_specific_drag
+        fields.append(hair)
+    non_hair = mask & ~XPBD_FORCE_MASK_HAIR
+    if non_hair:
+        other = XpbdForceField.from_buffer_copy(field)
+        other.flags = non_hair
+        fields.append(other)
 
 
 class XpbdCouplingConfig(C.Structure):
@@ -1251,11 +1279,33 @@ class XpbdWorldClient:
         outflows: Optional[Sequence[XpbdFluidOutflow]] = None,
         material_id: int = 2,
         flags: int = 0,
+        capacity: Optional[int] = None,
     ) -> int:
         h = self._require_open()
         pos = _as_f32(positions_xyz, 3)
-        assert pos is not None and pos.ndim == 2 and pos.shape[0] > 0
+        if pos is None or pos.ndim != 2:
+            raise ValueError("Fluid positions must have shape (N, 3)")
         vel = _as_f32(velocities_xyz, 3)
+        seed_count = len(pos)
+        if vel is not None and vel.shape != pos.shape:
+            raise ValueError("Fluid positions and velocities must have the same shape")
+        if capacity is None:
+            if seed_count == 0:
+                raise ValueError("Empty fluid sources require an explicit positive capacity")
+        else:
+            if not 0 < capacity < _FLUID_EXPLICIT_SLOTS or seed_count > capacity:
+                raise ValueError("Fluid slot capacity must be positive and fit every initial particle")
+            if flags:
+                raise ValueError("Explicit fluid capacity owns the descriptor flags field")
+            flags = _FLUID_EXPLICIT_SLOTS | seed_count
+            if seed_count < capacity:
+                temp = np.zeros((capacity, 3), dtype=np.float32)
+                temp[:seed_count] = pos
+                pos = temp
+                if vel is not None:
+                    temp = np.zeros_like(pos)
+                    temp[:seed_count] = vel
+                    vel = temp
         emitter_arr = (XpbdFluidEmitterSample * len(emitters))(*emitters) if emitters else None
         outflow_arr = (XpbdFluidOutflow * len(outflows))(*outflows) if outflows else None
 
@@ -1287,6 +1337,10 @@ class XpbdWorldClient:
         eid = int(self._lib.xpbd_add_fluid_domain(h, C.byref(desc)))
         if eid == 0:
             raise RuntimeError(f"xpbd_add_fluid_domain failed: {self.last_error()}")
+        if capacity is not None and seed_count < capacity:
+            active = self.read_active(eid)
+            if len(active) != capacity or np.any(active[seed_count:]):
+                raise RuntimeError("The native library does not support explicit fluid slot ranges. Rebuild the world library.")
         return eid
 
     def add_rigid_body(
@@ -1394,6 +1448,8 @@ class XpbdWorldClient:
         if n == 0:
             self._check_status(int(self._lib.xpbd_set_force_fields(h, None, 0)), "xpbd_set_force_fields")
             return
+        if any(f.type == XPBD_FORCE_HAIR_WIND for f in fields) and not self.phase3_capabilities() & XPBD_CAP_HAIR_WIND:
+            raise RuntimeError("The native XPBD library must be rebuilt for stable hair wind.")
         arr = (XpbdForceField * n)(*fields)
         self._check_status(int(self._lib.xpbd_set_force_fields(h, arr, n)), "xpbd_set_force_fields")
 

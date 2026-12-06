@@ -32,13 +32,13 @@ void cloth_hair_solve_collision(uint3 dispatch_id : SV_DispatchThreadID) {
     if ((cloth_hair_params.flags & 2u) != 0u && cloth_hair_params.bvh_node_count > 0u) {
         XpbdBvhHit hit;
         float reach = max(1e-6, cloth_hair_params.thickness + 0.001);
-        bool hair = cloth_hair_params.phase_mask == 2u;
-        float pose = hair ? cloth_hair_params.pin_target_fraction : 1.0;
-        float inv_frame_dt = hair ? cloth_hair_params.pin_target_inv_frame_dt : 0.0;
+        // Sample the swept collider at the current substep. Closed solids
+        // always push toward their exterior, including after penetration.
         if (xpbd_bvh_closest_at_pose(p.xyz, max(0.25, reach * 8.0), bvh_bounds, bvh_topology,
                 bvh_triangles, bvh_vertices, bvh_previous_vertices, bvh_surface_velocity, bvh_props,
                 bvh_open_masks, bvh_pseudo_normals, bvh_component_masks, cloth_hair_params.bvh_node_count,
-                bvh_previous_normals, pose, inv_frame_dt, hair, hit)) {
+                bvh_previous_normals, cloth_hair_params.pin_target_fraction,
+                cloth_hair_params.pin_target_inv_frame_dt, true, hit)) {
             float margin = max(reach, hit.margin + cloth_hair_params.thickness);
             float signed_distance = dot(p.xyz - hit.point, hit.normal);
             if (signed_distance < margin) {

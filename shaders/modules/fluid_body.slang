@@ -1,25 +1,6 @@
 #include "fluid_contract.slang"
 
-struct XpbdRigidBodyState {
-    float4 com_inv_mass;
-    float4 rot_xyzw;
-    float4 vel_flags;
-    float4 omega_shape;
-    float4 pred_com_sdf_off;
-    float4 pred_rot_xyzw;
-    float4 shape_params;
-    float4 sdf_origin;
-    float inertia_body[9];
-    float inv_inertia_body[9];
-    uint entity_id;
-    uint sdf_count;
-    uint hull_offset;
-    uint hull_count;
-    uint sdf_nx;
-    uint sdf_ny;
-    uint sdf_nz;
-    uint shape_type;
-};
+#include "fluid_rigid_geometry.slang"
 
 [[vk::push_constant]] ConstantBuffer<FluidParams> fluid_params;
 [[vk::binding(0, 0)]] StructuredBuffer<uint> active;
@@ -30,9 +11,12 @@ struct XpbdRigidBodyState {
 [[vk::binding(5, 0)]] StructuredBuffer<float> sdf_pool;
 [[vk::binding(6, 0)]] RWStructuredBuffer<XpbdAtomicScalar> schur_A;
 [[vk::binding(7, 0)]] RWStructuredBuffer<XpbdAtomicScalar> schur_g;
-[[vk::binding(8, 0)]] RWStructuredBuffer<XpbdAtomicScalar> drag_impulse;
+[[vk::binding(8, 0)]] RWStructuredBuffer<XpbdExactAtomicFloat> drag_accumulator;
+[[vk::binding(9, 0)]] RWStructuredBuffer<float4> drag_history;
+[[vk::binding(10, 0)]] StructuredBuffer<float4> grid_positions_and_contacts;
 
 static const float XPBD_SCHUR_NORM = 1.0 / 64.0;
+static const uint FLUID_DRAG_STRIDE = 7u;
 
 float4 quat_mul(float4 a, float4 b) {
     return float4(
@@ -40,11 +24,6 @@ float4 quat_mul(float4 a, float4 b) {
         a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
         a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
         a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
-}
-
-float3 quat_rotate(float4 q, float3 v) {
-    float3 t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
 }
 
 float4 quat_normalize(float4 q) {
@@ -80,38 +59,19 @@ float3 world_inertia_rot(XpbdRigidBodyState body, float4 q, float3 v) {
     return quat_rotate(q, result);
 }
 
-float sdf_sample(XpbdRigidBodyState body, float3 local) {
-    if (body.sdf_count == 0u || body.sdf_nx < 2u || body.sdf_ny < 2u || body.sdf_nz < 2u) return 1e6;
-    float3 g = (local - body.sdf_origin.xyz) * body.shape_params.y;
-    if (any(g < 0.0) || g.x >= float(body.sdf_nx - 1u) || g.y >= float(body.sdf_ny - 1u) || g.z >= float(body.sdf_nz - 1u)) return 1e6;
-    uint3 i = uint3(floor(g));
-    float3 f = frac(g);
-    uint nx = body.sdf_nx, ny = body.sdf_ny;
-    uint base = asuint(body.pred_com_sdf_off.w);
-    uint i000 = base + i.x + nx * (i.y + ny * i.z);
-    uint i100 = i000 + 1u;
-    uint i010 = i000 + nx;
-    uint i110 = i010 + 1u;
-    uint i001 = i000 + nx * ny;
-    uint i101 = i001 + 1u;
-    uint i011 = i001 + nx;
-    uint i111 = i011 + 1u;
-    float x00 = lerp(sdf_pool[i000], sdf_pool[i100], f.x);
-    float x10 = lerp(sdf_pool[i010], sdf_pool[i110], f.x);
-    float x01 = lerp(sdf_pool[i001], sdf_pool[i101], f.x);
-    float x11 = lerp(sdf_pool[i011], sdf_pool[i111], f.x);
-    return lerp(lerp(x00, x10, f.y), lerp(x01, x11, f.y), f.z);
-}
-
 float3 body_contact_normal_pose(XpbdRigidBodyState body, float3 body_com, float4 body_rot, float3 p) {
     float3 local = quat_rotate(float4(-body_rot.xyz, body_rot.w), p - body_com);
-    if (body.shape_type == 0u) return normalize(quat_rotate(body_rot, local + float3(1e-20, 0.0, 0.0)));
+    if (body.shape_type == 0u) {
+        float3 offset = p - body_com;
+        float distance_sq = dot(offset, offset);
+        return distance_sq > 0.0 ? offset * rsqrt(distance_sq) : float3(1.0, 0.0, 0.0);
+    }
     float h = 1.0 / max(body.shape_params.y, 1e-6);
-    float dx = sdf_sample(body, local + float3(h, 0.0, 0.0)) - sdf_sample(body, local - float3(h, 0.0, 0.0));
-    float dy = sdf_sample(body, local + float3(0.0, h, 0.0)) - sdf_sample(body, local - float3(0.0, h, 0.0));
-    float dz = sdf_sample(body, local + float3(0.0, 0.0, h)) - sdf_sample(body, local - float3(0.0, 0.0, h));
+    float dx = sdf_sample(body, local + float3(h, 0.0, 0.0), sdf_pool) - sdf_sample(body, local - float3(h, 0.0, 0.0), sdf_pool);
+    float dy = sdf_sample(body, local + float3(0.0, h, 0.0), sdf_pool) - sdf_sample(body, local - float3(0.0, h, 0.0), sdf_pool);
+    float dz = sdf_sample(body, local + float3(0.0, 0.0, h), sdf_pool) - sdf_sample(body, local - float3(0.0, 0.0, h), sdf_pool);
     float3 grad = float3(dx, dy, dz);
-    if (dot(grad, grad) <= 1e-16) grad = local + float3(1e-20, 0.0, 0.0);
+    if (dot(grad, grad) <= 1e-16) grad = dot(local, local) > 0.0 ? local : float3(1.0, 0.0, 0.0);
     return normalize(quat_rotate(body_rot, grad));
 }
 
@@ -153,6 +113,11 @@ void fluid_body_reset(uint3 dispatch_id : SV_DispatchThreadID) {
 void fluid_body_predict(uint3 dispatch_id : SV_DispatchThreadID) {
     uint b = dispatch_id.x;
     if (b >= fluid_params.rigid_count) return;
+    if (fluid_params.active_capacity > 0u) {
+        for (uint i = 0u; i < FLUID_DRAG_STRIDE; ++i) {
+            xpbd_atomic_zero_exact_float(drag_accumulator, b * FLUID_DRAG_STRIDE + i);
+        }
+    }
     XpbdRigidBodyState body = bodies[b];
     if (!body_is_dynamic(body)) {
         body.pred_com_sdf_off.xyz = body.com_inv_mass.xyz;
@@ -172,14 +137,14 @@ void fluid_body_solve(uint3 dispatch_id : SV_DispatchThreadID) {
     uint i = dispatch_id.x;
     if (i >= fluid_params.active_capacity || active[i] == 0u || (particle_meta[i].z & XPBD_PHASE_FLUID) == 0u) return;
     float3 p = particle_predicted[i].xyz;
-    float fluid_r = max(fluid_params.particle_radius, 1e-4);
-    float fluid_mass = max(fluid_params.rest_density, 1e-4) * (8.0 * fluid_r * fluid_r * fluid_r);
+    float fluid_r = fluid_params.particle_radius;
+    float spacing = fluid_spacing();
+    float fluid_mass = fluid_params.rest_density * (spacing * spacing * spacing);
     float wf = 1.0 / max(fluid_mass, 1e-8);
     for (uint b = 0u; b < fluid_params.rigid_count; ++b) {
         XpbdRigidBodyState body = bodies[b];
         float3 body_p = body.pred_com_sdf_off.xyz;
-        float3 local = quat_rotate(float4(-body.pred_rot_xyzw.xyz, body.pred_rot_xyzw.w), p - body_p);
-        float phi = body.shape_type == 0u ? length(local) - body.shape_params.x : sdf_sample(body, local);
+        float phi = fluid_rigid_signed_distance(body, body_p, body.pred_rot_xyzw, p, sdf_pool);
         float depth = fluid_r - phi;
         if (depth <= 0.0) continue;
         float3 n = body_contact_normal_pose(body, body_p, body.pred_rot_xyzw, p);
@@ -284,10 +249,10 @@ void fluid_body_commit(uint3 dispatch_id : SV_DispatchThreadID) {
     float3 old_com = body.com_inv_mass.xyz;
     float4 old_rot = body.rot_xyzw;
     float4 new_rot = quat_normalize(body.pred_rot_xyzw);
-    body.vel_flags.xyz = (body.pred_com_sdf_off.xyz - old_com) * fluid_params.inv_dt;
+    body.vel_flags.xyz = (body.pred_com_sdf_off.xyz - old_com) * (1.0 / fluid_params.dt);
     float4 dq = quat_mul(new_rot, float4(-old_rot.xyz, old_rot.w));
     float sign_w = dq.w < 0.0 ? -1.0 : 1.0;
-    body.omega_shape.xyz = (2.0 * sign_w * fluid_params.inv_dt) * dq.xyz;
+    body.omega_shape.xyz = (2.0 * sign_w * (1.0 / fluid_params.dt)) * dq.xyz;
     body.com_inv_mass.xyz = body.pred_com_sdf_off.xyz;
     body.rot_xyzw = new_rot;
     bodies[b] = body;
@@ -298,37 +263,65 @@ void fluid_body_commit(uint3 dispatch_id : SV_DispatchThreadID) {
 void fluid_body_drag_gather(uint3 dispatch_id : SV_DispatchThreadID) {
     uint i = dispatch_id.x;
     if (i >= fluid_params.active_capacity || active[i] == 0u || (particle_meta[i].z & XPBD_PHASE_FLUID) == 0u) return;
+    bool apply_to_particle = fluid_params.stage == FLUID_APPLY_RIGID_DRAG_PASS;
     float3 p = particle_predicted[i].xyz;
     float3 v = particle_velocities[i].xyz;
-    float fluid_r = max(fluid_params.particle_radius, 1e-4);
-    float fluid_mass = max(fluid_params.rest_density, 1e-4) * (8.0 * fluid_r * fluid_r * fluid_r);
+    float3 dv = float3(0.0);
+    float spacing = fluid_spacing();
+    float fluid_mass = fluid_params.rest_density * (spacing * spacing * spacing);
+    float band = fluid_params.particle_radius + 0.30 * spacing;
+    // Bound the total blend even when a particle overlaps multiple rigid bodies.
+    float drag = min(0.05, 0.5 / float(fluid_params.rigid_count));
     for (uint b = 0u; b < fluid_params.rigid_count; ++b) {
         XpbdRigidBodyState body = bodies[b];
-        float3 local = quat_rotate(float4(-body.rot_xyzw.xyz, body.rot_xyzw.w), p - body.com_inv_mass.xyz);
-        float phi = body.shape_type == 0u ? length(local) - body.shape_params.x : sdf_sample(body, local);
-        if (phi > fluid_r + 0.08) continue;
+        if (!apply_to_particle && !body_is_dynamic(body)) continue;
+        float phi = fluid_rigid_signed_distance(body, body.com_inv_mass.xyz, body.rot_xyzw, p, sdf_pool);
+        if (phi >= band) continue;
         float3 n = body_contact_normal_pose(body, body.com_inv_mass.xyz, body.rot_xyzw, p);
+
+        // Use the particle center on both sides so the linear and angular
+        // reaction represents exactly the impulse applied to the particle.
         float3 r = p - body.com_inv_mass.xyz;
-        float3 body_v = body.vel_flags.xyz + cross(body.omega_shape.xyz, r);
-        float3 rel = v - body_v;
+        float3 body_v = body.vel_flags.xyz;
+        float3 body_w = body.omega_shape.xyz;
+        float scale = 1.0;
+        if (apply_to_particle) {
+            float4 history = drag_history[2u * b];
+            body_v = history.xyz;
+            body_w = drag_history[2u * b + 1u].xyz;
+            scale = history.w;
+        }
+        float3 rel = v - (body_v + cross(body_w, r));
         float3 tangent = rel - n * dot(rel, n);
-        float3 dv_f = -tangent * 0.05;
-        v += dv_f;
-        if (body_is_dynamic(body)) {
-            float3 imp = -dv_f * fluid_mass;
-            float imp_len = length(imp);
-            if (imp_len > 20.0) imp *= 20.0 / imp_len;
-            float3 torque = cross(r, imp);
-            uint base = b * 6u;
-            atomic_add_float(drag_impulse, base + 0u, imp.x);
-            atomic_add_float(drag_impulse, base + 1u, imp.y);
-            atomic_add_float(drag_impulse, base + 2u, imp.z);
-            atomic_add_float(drag_impulse, base + 3u, torque.x);
-            atomic_add_float(drag_impulse, base + 4u, torque.y);
-            atomic_add_float(drag_impulse, base + 5u, torque.z);
+        if (apply_to_particle) {
+            dv -= tangent * (drag * scale);
+        } else {
+            float t2 = dot(tangent, tangent);
+            if (t2 <= 0.0) continue;
+            float3 t0 = tangent * rsqrt(t2);
+            float3 t1 = cross(n, t0);
+            float3 rt0 = cross(r, t0);
+            float3 rt1 = cross(r, t1);
+            // The sum of tangent effective-mass traces bounds the response
+            // of a light body to the simultaneous drag of many particles.
+            float weight = 2.0 * body.com_inv_mass.w
+                         + max(0.0, dot(rt0, world_inv_inertia_rot(body, body.rot_xyzw, rt0)))
+                         + max(0.0, dot(rt1, world_inv_inertia_rot(body, body.rot_xyzw, rt1)));
+            float3 impulse = tangent * (fluid_mass * drag);
+            float3 torque = cross(r, impulse);
+            uint base = b * FLUID_DRAG_STRIDE;
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 6u, fluid_mass * weight);
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 0u, impulse.x);
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 1u, impulse.y);
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 2u, impulse.z);
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 3u, torque.x);
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 4u, torque.y);
+            xpbd_atomic_add_exact_float(drag_accumulator, base + 5u, torque.z);
         }
     }
-    particle_velocities[i].xyz = v;
+    if (apply_to_particle) {
+        particle_velocities[i].xyz = fluid_contact_velocity(grid_positions_and_contacts, i, p, v + dv, false);
+    }
 }
 
 [shader("compute")]
@@ -337,27 +330,21 @@ void fluid_body_drag_apply(uint3 dispatch_id : SV_DispatchThreadID) {
     uint b = dispatch_id.x;
     if (b >= fluid_params.rigid_count) return;
     XpbdRigidBodyState body = bodies[b];
-    uint base = b * 6u;
+    uint base = b * FLUID_DRAG_STRIDE;
+    float scale = 1.0 / (1.0 + xpbd_atomic_decode_exact_float(drag_accumulator, base + 6u));
+    drag_history[2u * b] = float4(body.vel_flags.xyz, scale);
+    drag_history[2u * b + 1u] = float4(body.omega_shape.xyz, 0.0);
     if (body_is_dynamic(body)) {
-        float3 impulse = float3(
-            decode_atomic_float(drag_impulse, base + 0u),
-            decode_atomic_float(drag_impulse, base + 1u),
-            decode_atomic_float(drag_impulse, base + 2u));
-        float3 torque = float3(
-            decode_atomic_float(drag_impulse, base + 3u),
-            decode_atomic_float(drag_impulse, base + 4u),
-            decode_atomic_float(drag_impulse, base + 5u));
-        float3 dv = impulse * body.com_inv_mass.w;
-        float3 dw = world_inv_inertia_rot(body, body.rot_xyzw, torque);
-        float dv_len = length(dv);
-        if (dv_len > 2.0) dv *= 2.0 / dv_len;
-        float dw_len = length(dw);
-        if (dw_len > 5.0) dw *= 5.0 / dw_len;
-        if (all(isfinite(dv)) && all(isfinite(dw))) {
-            body.vel_flags.xyz += dv;
-            body.omega_shape.xyz += dw;
-            bodies[b] = body;
-        }
+        float3 impulse = scale * float3(
+            xpbd_atomic_decode_exact_float(drag_accumulator, base + 0u),
+            xpbd_atomic_decode_exact_float(drag_accumulator, base + 1u),
+            xpbd_atomic_decode_exact_float(drag_accumulator, base + 2u));
+        float3 torque = scale * float3(
+            xpbd_atomic_decode_exact_float(drag_accumulator, base + 3u),
+            xpbd_atomic_decode_exact_float(drag_accumulator, base + 4u),
+            xpbd_atomic_decode_exact_float(drag_accumulator, base + 5u));
+        body.vel_flags.xyz += impulse * body.com_inv_mass.w;
+        body.omega_shape.xyz += world_inv_inertia_rot(body, body.rot_xyzw, torque);
+        bodies[b] = body;
     }
-    for (uint i = 0u; i < 6u; ++i) drag_impulse[base + i] = 0;
 }
