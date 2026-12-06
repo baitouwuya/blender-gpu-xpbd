@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from test_world_phase0 import platform_backends
+
 # Import the real ctypes layouts without importing Blender's bpy-dependent addon.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon/gpu_xpbd_cloth'))
 from core import world_binding as api
@@ -53,8 +55,18 @@ def conjugate(q):
     return q * [-1, -1, -1, 1]
 
 
+_BACKEND_NAMES = {
+    abi_id: name
+    for abi_id, name in (
+        (api.XPBD_BACKEND_METAL, 'METAL'),
+        (api.XPBD_BACKEND_CUDA, 'CUDA'),
+        (api.XPBD_BACKEND_VULKAN, 'VULKAN'),
+    )
+}
+
+
 class ClothHairPhase3Tests(unittest.TestCase):
-    backends = ('CUDA', 'VULKAN')
+    backends = tuple(_BACKEND_NAMES[b] for b in platform_backends())
 
     def test_plastic_unload(self):
         for backend in self.backends:
