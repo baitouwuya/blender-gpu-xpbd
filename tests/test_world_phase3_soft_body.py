@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Integrated Phase 3 acceptance tests. Run after world/registry integration.
 
-CUDA and Vulkan are required, not silently skipped. Only read from mapped
-views: discrete-GPU mappings do not upload user writes on unmap.
+Platform-supported backends (Metal+Vulkan on macOS, CUDA+Vulkan on Windows/CUDA
+hosts) are required, not silently skipped. Only read from mapped views:
+discrete-GPU mappings do not upload user writes on unmap.
 """
 import ctypes as C
 from itertools import permutations, product
@@ -11,6 +12,8 @@ import sys
 import unittest
 
 import numpy as np
+
+from test_world_phase0 import platform_backends
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon' / 'gpu_xpbd_cloth'))
 from core import world_binding as abi
@@ -352,12 +355,19 @@ class SoftBodyCases:
         w.step(); sample(w,e)
 
 
-class TestSoftBodyCUDA(SoftBodyCases, unittest.TestCase):
-    backend = 'CUDA'
+_ACTIVE_BACKENDS = platform_backends()
 
+if abi.XPBD_BACKEND_METAL in _ACTIVE_BACKENDS:
+    class TestSoftBodyMetal(SoftBodyCases, unittest.TestCase):
+        backend = 'METAL'
 
-class TestSoftBodyVulkan(SoftBodyCases, unittest.TestCase):
-    backend = 'VULKAN'
+if abi.XPBD_BACKEND_CUDA in _ACTIVE_BACKENDS:
+    class TestSoftBodyCUDA(SoftBodyCases, unittest.TestCase):
+        backend = 'CUDA'
+
+if abi.XPBD_BACKEND_VULKAN in _ACTIVE_BACKENDS:
+    class TestSoftBodyVulkan(SoftBodyCases, unittest.TestCase):
+        backend = 'VULKAN'
 
 
 if __name__ == '__main__':

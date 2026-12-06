@@ -17,6 +17,10 @@ struct XpbdRigidBodyState {
     uint sdf_ny;
     uint sdf_nz;
     uint shape_type;
+    // Explicit 8-byte tail pad so Slang's MSL natural layout (packed_float4, 4-byte align)
+    // matches the 240-byte C++/SPIR-V/CUDA RigidBodyGpuState stride.
+    uint pad0;
+    uint pad1;
 };
 
 float3 quat_rotate(float4 q, float3 v) {

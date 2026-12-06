@@ -62,6 +62,8 @@ struct alignas(16) RigidBodyGpuState {
     uint32_t sdf_ny = 0;
     uint32_t sdf_nz = 0;
     uint32_t shape_type = 0;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
 };
 static_assert(sizeof(RigidBodyGpuState) == 240);
 
