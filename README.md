@@ -1,6 +1,6 @@
-# GPU XPBD World — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0.4 + RFC Phase 3)
+# GPU XPBD World — Blender 5.3+ 统一多物理场 GPU XPBD 引擎扩展 (v1.0.6 + RFC Phase 3)
 
-专为 **Blender 5.3+** 打造的原生 GPU 统一多物理场物理引擎扩展（Extension），基于单一核心库 **`libgpu_xpbd_world` / `gpu_xpbd_world.dll`（C ABI `v10000`，Phase 3 能力掩码 `0x7F`）**、**薄 Compute RHI（Apple Silicon Metal / NVIDIA CUDA / Vulkan 1.1+）** 与 **Slang 单源着色器管线（80 个统一计算内核 + 31 个 CUDA 直传参数热核 + Apple Silicon 热核覆盖）**，实现**布料（含塑性/撕裂）、毛发（含 Cosserat 扭转）、四面体 Neo-Hookean 软体、PBF 液体与 6-DOF 刚体/关节**的同子步统一求解与双向耦合。
+专为 **Blender 5.3+** 打造的原生 GPU 统一多物理场物理引擎扩展（Extension），基于单一核心库 **`libgpu_xpbd_world` / `gpu_xpbd_world.dll`（C ABI `v10000`，Phase 3 能力掩码 `0x7F`）**、**薄 Compute RHI（Apple Silicon Metal / NVIDIA CUDA / Vulkan 1.1+）** 与 **Slang 单源着色器管线（84 个统一计算内核 + 31 个 CUDA 直传参数热核 + Apple Silicon 热核覆盖）**，实现**布料（含塑性/撕裂）、毛发（含 Cosserat 扭转）、四面体 Neo-Hookean 软体（含 GPU 软体间表面碰撞）、PBF 液体与 6-DOF 刚体/关节**的同子步统一求解与双向耦合。
 
 - **零外部运行时依赖**：构建期通过 `tools/fetch_slang.py` 与 `tools/compile_shaders.py` 从单一 `.slang` 源预编译生成内嵌 **MSL 3.0**、**SPIR-V 1.3** 与 **CUDA C++ / NVRTC `compute_80` PTX + `sm_89` CUBIN**，终端用户安装 `.zip` 扩展包即可开箱运行，无需安装 CUDA Toolkit、Xcode Metal Toolchain、Vulkan SDK 或任何第三方 Python 库。
 - **Apple Silicon（macOS arm64 默认首选）**：原生 `Metal.framework`、单 `MTLLibrary` 运行时编译、验证模式隔离的严格 `MTLBinaryArchive`、Tracked Serial 单 `MTLComputeCommandEncoder`、UMA `MTLResourceStorageModeShared` 零拷贝视图与 M5 专属热核覆盖。
@@ -62,14 +62,14 @@
 ## 目录结构
 
 ```text
-gpu-xpbd-cloth/
+blender-gpu-xpbd/
 ├── build.py                                  # Unified XPBD v1.0 构建与扩展打包脚本（Slang -> MSL/SPIR-V/CUDA）
 ├── tools/
 │   ├── fetch_slang.py                        # 按平台自动下载/校验构建期 slangc（零用户运行时依赖）
 │   └── compile_shaders.py                    # Slang 跨三后端编译、反射布局校验与热核覆盖合并器
 ├── shaders/
 │   ├── common/                               # platform, phase3_contract, bvh, force_fields, spatial_hash, counting_sort, cloth_hair_*
-│   ├── modules/                              # 80 个单源 Slang 计算内核（cloth_hair_*, fluid_*, coupling_*, soft_body_*, rigid_joint_*, cosserat_rods）
+│   ├── modules/                              # 84 个单源 Slang 计算内核（cloth_hair_*, fluid_*, coupling_*, soft_body_*, rigid_joint_*, cosserat_rods）
 │   └── overrides/
 │       ├── cuda/                             # 31 个直传参数 CUDA 热核覆盖（cloth_hair_hot, fluid_hot, phase3_hot）
 │       └── metal/                            # Apple Silicon 热点内核覆盖（distance/bend/pins/fluid_grid/density/post）
@@ -79,7 +79,7 @@ gpu-xpbd-cloth/
 │   ├── core/                                 # world.{h,cpp}, pools.h, shared_bvh.h, counting_sort_grid.h, sdf_inertia.h, topology_prep.h, tet_prep.h, joint_prep.h, phase3_cloth_hair_prep.h
 │   ├── modules/                              # module_interface.h, cloth_hair_module, soft_body_module, fluid_rigid_module, coupling_module, rigid_joint_module
 │   └── generated/                            # 构建期生成的 world_shaders_{msl,spirv,cuda}.h（gitignored）
-├── addon/gpu_xpbd_cloth/                     # Blender 5.3 Extension 包 (v1.0.4 + Phase 3)
+├── addon/gpu_xpbd_world/                     # Blender 5.3 Extension 包 (v1.0.6 + Phase 3, id=gpu_xpbd_world)
 │   ├── blender_manifest.toml
 │   ├── __init__.py
 │   ├── properties.py                         # Scene 级 XPBD World 与 Object 级统一物理角色/软体/关节/塑性撕裂/Cosserat 属性
@@ -111,7 +111,7 @@ gpu-xpbd-cloth/
 python build.py --package
 
 # 2. 安装到 Blender 5.3（Windows 示例）
-blender --command extension install-file -r user_default -e "dist/gpu_xpbd_cloth-1.0.4-windows_x64.zip"
+blender --command extension install-file -r user_default -e "dist/gpu_xpbd_world-1.0.6-windows_x64.zip"
 
 # 3. 运行全部 9 套自动化测试（Windows 自动测 CUDA + Vulkan；macOS 自动测 Metal + MoltenVK）
 python tests/test_world_phase0.py

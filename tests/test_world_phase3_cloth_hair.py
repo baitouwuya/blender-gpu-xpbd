@@ -9,7 +9,7 @@ import numpy as np
 from test_world_phase0 import platform_backends
 
 # Import the real ctypes layouts without importing Blender's bpy-dependent addon.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon/gpu_xpbd_cloth'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon/gpu_xpbd_world'))
 from core import world_binding as api
 sys.path.pop(0)
 

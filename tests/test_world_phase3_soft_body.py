@@ -15,7 +15,7 @@ import numpy as np
 
 from test_world_phase0 import platform_backends
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon' / 'gpu_xpbd_cloth'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon' / 'gpu_xpbd_world'))
 from core import world_binding as abi
 
 TET = np.array([[0, 1, 2, 3]], dtype=np.uint32)

@@ -14,15 +14,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "addon"))
 
-import gpu_xpbd_cloth  # noqa: E402
-from gpu_xpbd_cloth import geonodes as gn  # noqa: E402
-from gpu_xpbd_cloth.core.extractor import (  # noqa: E402
+import gpu_xpbd_world  # noqa: E402
+from gpu_xpbd_world import geonodes as gn  # noqa: E402
+from gpu_xpbd_world.core.extractor import (  # noqa: E402
     HairGuideTopologyError,
     _sample_hair_pins,
     extract_cloth_topology,
     transform_points,
 )
-from gpu_xpbd_cloth.core.hair_guides import (  # noqa: E402
+from gpu_xpbd_world.core.hair_guides import (  # noqa: E402
     ATTR_COHERENT_GROUP,
     ATTR_HAIR_BIND_U,
     ATTR_STRUCTURE_ID,
@@ -34,13 +34,13 @@ from gpu_xpbd_cloth.core.hair_guides import (  # noqa: E402
 )
 
 
-from gpu_xpbd_cloth.core.world_binding import (  # noqa: E402
+from gpu_xpbd_world.core.world_binding import (  # noqa: E402
     XPBD_FORCE_DIRECTIONAL,
     XPBD_FORCE_HAIR_WIND,
     XPBD_FORCE_MASK_CLOTH,
     XPBD_FORCE_MASK_HAIR,
 )
-from gpu_xpbd_cloth.core.world_session import _extract_force_fields  # noqa: E402
+from gpu_xpbd_world.core.world_session import _extract_force_fields  # noqa: E402
 
 
 TOL_M = 1e-5
@@ -725,7 +725,7 @@ def test_invalid_stations():
 def main():
     assert bpy.app.version[:2] == (5, 3), bpy.app.version_string
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    gpu_xpbd_cloth.register()
+    gpu_xpbd_world.register()
     test_invalid_stations()
     test_directional_wind_routing()
     test_stations_and_rigid()

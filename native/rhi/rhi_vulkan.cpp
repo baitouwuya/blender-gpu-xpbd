@@ -2,7 +2,7 @@
 // Unified XPBD Multi-Physics Engine (v1.0) — Vulkan 1.1 Compute RHI
 //
 // Zero-SDK-Dependency dynamic loader reusing native/rhi/vulkan_driver.h (VulkanApiTable):
-//   - macOS: discovers sibling addon/gpu_xpbd_cloth/bin/libMoltenVK.dylib automatically
+//   - macOS: discovers sibling addon/gpu_xpbd_world/bin/libMoltenVK.dylib automatically
 //   - Windows/Linux: discovers system vulkan-1.dll / libvulkan.so.1
 //   - Strictly Vulkan 1.1 Core (SPIR-V 1.3 + Subgroup ops, ZERO float32 atomic extensions)
 
@@ -72,21 +72,21 @@ fs::path vulkan_pipeline_cache_dir() {
 #if defined(_WIN32)
     const std::string local_app_data = environment_value("LOCALAPPDATA");
     if (!local_app_data.empty()) {
-        return fs::path(local_app_data) / "gpu_xpbd_cloth" / "vk_cache";
+        return fs::path(local_app_data) / "gpu_xpbd_world" / "vk_cache";
     }
 #elif defined(__APPLE__)
     const std::string home = environment_value("HOME");
     if (!home.empty()) {
-        return fs::path(home) / "Library" / "Caches" / "gpu_xpbd_cloth" / "vk_cache";
+        return fs::path(home) / "Library" / "Caches" / "gpu_xpbd_world" / "vk_cache";
     }
 #else
     const std::string xdg_cache = environment_value("XDG_CACHE_HOME");
     if (!xdg_cache.empty()) {
-        return fs::path(xdg_cache) / "gpu_xpbd_cloth" / "vk_cache";
+        return fs::path(xdg_cache) / "gpu_xpbd_world" / "vk_cache";
     }
     const std::string home = environment_value("HOME");
     if (!home.empty()) {
-        return fs::path(home) / ".cache" / "gpu_xpbd_cloth" / "vk_cache";
+        return fs::path(home) / ".cache" / "gpu_xpbd_world" / "vk_cache";
     }
 #endif
     return {};

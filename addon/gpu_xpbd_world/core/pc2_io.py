@@ -92,7 +92,7 @@ def default_cache_path_for_object(obj: bpy.types.Object) -> Path:
     if bpy.data.is_saved and bpy.data.filepath:
         base_dir = Path(bpy.path.abspath("//")) / f"blendcache_{Path(bpy.data.filepath).stem}_gpuxpbd"
     else:
-        base_dir = Path(bpy.app.tempdir) / "gpu_xpbd_cloth_cache"
+        base_dir = Path(bpy.app.tempdir) / "gpu_xpbd_world_cache"
     return base_dir / f"{safe_name}.pc2"
 
 

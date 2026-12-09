@@ -1186,7 +1186,7 @@ class GPUXPBD_AddonPreferences(bpy.types.AddonPreferences):
 
     ui_language: EnumProperty(
         name="Interface Language",
-        description="Choose GPU XPBD Cloth UI language (Automatic follows Blender's global Interface > Translation setting)",
+        description="Choose GPU XPBD World UI language (Automatic follows Blender's global Interface > Translation setting)",
         items=LANGUAGE_ENUM_ITEMS,
         default="AUTO",
         update=_on_ui_language_changed,

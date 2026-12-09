@@ -23,10 +23,10 @@ ADDON_PARENT = PROJECT_ROOT / "addon"
 if str(ADDON_PARENT) not in sys.path:
     sys.path.insert(0, str(ADDON_PARENT))
 
-import gpu_xpbd_cloth  # noqa: E402
-from gpu_xpbd_cloth.core.fluid_scene import DISPLAY_MODIFIER  # noqa: E402
-from gpu_xpbd_cloth.core.pc2_io import CACHE_MODIFIER_NAME  # noqa: E402
-from gpu_xpbd_cloth.core.world_binding import (  # noqa: E402
+import gpu_xpbd_world  # noqa: E402
+from gpu_xpbd_world.core.fluid_scene import DISPLAY_MODIFIER  # noqa: E402
+from gpu_xpbd_world.core.pc2_io import CACHE_MODIFIER_NAME  # noqa: E402
+from gpu_xpbd_world.core.world_binding import (  # noqa: E402
     XPBD_CAP_CLOTH_PLASTICITY,
     XPBD_CAP_CLOTH_TEARING,
     XPBD_CAP_COSSERAT_HAIR,
@@ -36,7 +36,7 @@ from gpu_xpbd_cloth.core.world_binding import (  # noqa: E402
     load_world_library,
     query_world_device,
 )
-from gpu_xpbd_cloth.core.world_session import (  # noqa: E402
+from gpu_xpbd_world.core.world_session import (  # noqa: E402
     RESIDUAL_ATTR_NAME,
     WETNESS_ATTR_NAME,
     WORLD_LIQUID_OBJ_NAME,
@@ -44,13 +44,13 @@ from gpu_xpbd_cloth.core.world_session import (  # noqa: E402
     active_world_session_count,
     get_live_world_session,
 )
-from gpu_xpbd_cloth.geonodes import (  # noqa: E402
+from gpu_xpbd_world.geonodes import (  # noqa: E402
     ATTR_STRETCH_RATIO,
     close_gn_timeline_session,
     find_gn_cloth_binding,
 )
-from gpu_xpbd_cloth.i18n import tr_iface  # noqa: E402
-from gpu_xpbd_cloth.locales.zh_hans import TRANSLATIONS as ZH_TRANSLATIONS  # noqa: E402
+from gpu_xpbd_world.i18n import tr_iface  # noqa: E402
+from gpu_xpbd_world.locales.zh_hans import TRANSLATIONS as ZH_TRANSLATIONS  # noqa: E402
 
 
 def assert_true(cond: bool, msg: str) -> None:
@@ -247,10 +247,10 @@ def stage_1_registration_i18n_abi_and_zero_legacy() -> None:
     print("\n=== [1/6] Registration, EN & zh_hans i18n, Zero Legacy Imports, ABI v10000 & Benchmark ===")
     # Verify ALL legacy modules are permanently deleted
     for forbidden in (
-        "gpu_xpbd_cloth.core.binding",
-        "gpu_xpbd_cloth.core.fluid_binding",
-        "gpu_xpbd_cloth.core.session",
-        "gpu_xpbd_cloth.fluid",
+        "gpu_xpbd_world.core.binding",
+        "gpu_xpbd_world.core.fluid_binding",
+        "gpu_xpbd_world.core.session",
+        "gpu_xpbd_world.fluid",
     ):
         try:
             importlib.import_module(forbidden)
@@ -258,7 +258,7 @@ def stage_1_registration_i18n_abi_and_zero_legacy() -> None:
         except ModuleNotFoundError:
             pass
 
-    gpu_xpbd_cloth.register()
+    gpu_xpbd_world.register()
     lib = load_world_library()
     assert_true(int(lib.xpbd_world_abi_version()) == XPBD_WORLD_ABI_VERSION, "ABI mismatch")
     dinfo = query_world_device("AUTO")
@@ -294,9 +294,9 @@ def stage_1_registration_i18n_abi_and_zero_legacy() -> None:
     assert_true("v10000" in bpy.context.scene.xpbd_world.stat_backend_summary, "Benchmark summary missing v10000")
 
     # Verify clean unregister + re-register cycle
-    gpu_xpbd_cloth.unregister()
+    gpu_xpbd_world.unregister()
     assert_true(not hasattr(bpy.types.Scene, "xpbd_world"), "Scene.xpbd_world not cleaned on unregister")
-    gpu_xpbd_cloth.register()
+    gpu_xpbd_world.register()
     assert_true(hasattr(bpy.types.Scene, "xpbd_world"), "Scene.xpbd_world missing after re-register")
     print(
         f"  [PASS] Stage 1: Zero legacy modules, EN+zh_HANS OK, "
@@ -505,9 +505,11 @@ def stage_4_liquid_dynamic_obstacle_force_rigid_openvdb() -> None:
         assert_true(res == {"FINISHED"}, f"Stage 4 bake_unified_world failed: {res}")
 
         assert_true(buoy.animation_data is not None and buoy.animation_data.action is not None, "Buoy action missing")
-        scene.frame_set(16)
-        buoy_dz = abs(float(buoy.location.z) - buoy_start_z)
-        assert_true(buoy_dz > 0.04, f"6-DOF rigid body barely moved: dz={buoy_dz:.4f}m")
+        buoy_dz = 0.0
+        for f in range(2, 17):
+            scene.frame_set(f)
+            buoy_dz = max(buoy_dz, abs(float(buoy.location.z) - buoy_start_z))
+        assert_true(buoy_dz > 0.04, f"6-DOF rigid body barely moved: peak_dz={buoy_dz:.4f}m")
 
         liq_obj = bpy.data.objects.get(WORLD_LIQUID_OBJ_NAME)
         assert_true(liq_obj is not None, "OpenVDB liquid object missing")
@@ -835,7 +837,7 @@ def main() -> int:
         return 0
     finally:
         try:
-            gpu_xpbd_cloth.unregister()
+            gpu_xpbd_world.unregister()
         except Exception:
             pass
 

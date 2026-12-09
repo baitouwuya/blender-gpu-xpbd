@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """
-Bilingual (English / Simplified Chinese) i18n engine for GPU XPBD Cloth (Blender 5.3+).
+Bilingual (English / Simplified Chinese) i18n engine for GPU XPBD World (Blender 5.3+).
 
 Supports:
   1. Native Blender `bpy.app.translations` integration (`AUTO` mode, default),
@@ -21,7 +21,7 @@ import bpy
 
 from .locales import LOCALE_DICTS, OPERATOR_MSGIDS
 
-ADDON_DOMAIN: str = __package__ or "gpu_xpbd_cloth"
+ADDON_DOMAIN: str = __package__ or "gpu_xpbd_world"
 
 LANGUAGE_ENUM_ITEMS: Tuple[Tuple[str, str, str], ...] = (
     (
@@ -29,7 +29,7 @@ LANGUAGE_ENUM_ITEMS: Tuple[Tuple[str, str, str], ...] = (
         "Automatic (Follow Blender)",
         "Follow Blender's Interface > Translation language setting automatically",
     ),
-    ("en_US", "English", "Display GPU XPBD Cloth UI in English"),
+    ("en_US", "English", "Display GPU XPBD World UI in English"),
     ("zh_HANS", "简体中文", "使用简体中文显示 GPU XPBD 布料求解器界面"),
 )
 

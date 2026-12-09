@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Bilingual (English / Simplified Chinese) translation catalog for GPU XPBD Cloth."""
+"""Bilingual (English / Simplified Chinese) translation catalog for GPU XPBD World."""
 
 from __future__ import annotations
 

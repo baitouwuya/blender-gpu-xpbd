@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN_DIR = ROOT / "addon" / "gpu_xpbd_cloth" / "bin"
+BIN_DIR = ROOT / "addon" / "gpu_xpbd_world" / "bin"
 
 XPBD_WORLD_ABI_VERSION = 10000
 

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Simplified Chinese (zh_HANS) translations for GPU XPBD Cloth."""
+"""Simplified Chinese (zh_HANS) translations for GPU XPBD World."""
 
 from __future__ import annotations
 
 TRANSLATIONS = {
     # Language & Preferences
     "Interface Language": "界面语言",
-    "Choose GPU XPBD Cloth UI language (Automatic follows Blender's global Interface > Translation setting)": "选择 GPU XPBD 布料求解器界面语言（“自动”将跟随 Blender 全局“界面 > 翻译”语言设置）",
+    "Choose GPU XPBD World UI language (Automatic follows Blender's global Interface > Translation setting)": "选择 GPU XPBD World 界面语言（“自动”将跟随 Blender 全局“界面 > 翻译”语言设置）",
     "Automatic (Follow Blender)": "自动（跟随 Blender）",
     "Follow Blender's Interface > Translation language setting automatically": "自动跟随 Blender 全局“界面 > 翻译”中的语言设置",
-    "Display GPU XPBD Cloth UI in English": "以英文显示 GPU XPBD 布料求解器界面",
+    "Display GPU XPBD World UI in English": "以英文显示 GPU XPBD World 界面",
     "Select UI Language": "选择界面语言",
-    "Switch GPU XPBD Cloth interface language": "切换 GPU XPBD 布料求解器界面语言",
+    "Switch GPU XPBD World interface language": "切换 GPU XPBD World 界面语言",
     "Language": "语言",
     "Apply to Blender Global Language": "同步应用至 Blender 全局语言",
     "Apply the selected language to Blender's global Interface & Tooltip translation settings": "将所选语言同步应用到 Blender 全局界面与工具提示翻译设置",

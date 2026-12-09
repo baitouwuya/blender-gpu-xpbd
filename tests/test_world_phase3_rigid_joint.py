@@ -10,7 +10,7 @@ import numpy as np
 from test_world_phase0 import platform_backends
 
 # Import the real ctypes definitions without importing Blender's bpy-dependent add-on.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon' / 'gpu_xpbd_cloth'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'addon' / 'gpu_xpbd_world'))
 try:
     from core import world_binding as abi
 finally:

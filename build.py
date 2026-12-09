@@ -8,7 +8,7 @@ Unified XPBD Multi-Physics Engine (v1.0) — Cross-Platform Build & Packaging Sc
    plus compute_80 PTX into `native/generated/world_shaders_cuda.h` so end users require zero CUDA Toolkit.
 3. Compiles the single Unified XPBD World native library (`libgpu_xpbd_world.{dylib,dll,so}`)
    with Metal + Vulkan + CUDA Compute RHI and verifies C ABI v1.0 (10000).
-4. Packages a clean Blender 5.3+ extension zip archive (`dist/gpu_xpbd_cloth-<version>-<platform>.zip`).
+4. Packages a clean Blender 5.3+ extension zip archive (`dist/gpu_xpbd_world-<version>-<platform>.zip`).
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ except ModuleNotFoundError:  # macOS Command Line Tools can ship Python 3.9.
 ROOT = Path(__file__).resolve().parent
 NATIVE_DIR = ROOT / "native"
 GENERATED_DIR = NATIVE_DIR / "generated"
-ADDON_DIR = ROOT / "addon" / "gpu_xpbd_cloth"
+ADDON_DIR = ROOT / "addon" / "gpu_xpbd_world"
 BIN_DIR = ADDON_DIR / "bin"
 BUILD_TMP = ROOT / "build"
 
@@ -593,5 +593,5 @@ if __name__ == "__main__":
         manifest = _parse_manifest((ADDON_DIR / "blender_manifest.toml").read_text(encoding="utf-8"))
         ver = manifest["version"]
         plat_tag = "macos_arm64" if sys.platform == "darwin" else ("linux_x64" if sys.platform != "win32" else "windows_x64")
-        zip_path = ROOT / "dist" / f"gpu_xpbd_cloth-{ver}-{plat_tag}.zip"
+        zip_path = ROOT / "dist" / f"gpu_xpbd_world-{ver}-{plat_tag}.zip"
         package_extension_zip(zip_path)

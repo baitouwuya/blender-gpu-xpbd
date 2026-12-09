@@ -1,10 +1,10 @@
 schema_version = "1.0.0"
 
-id = "gpu_xpbd_cloth"
-version = "1.0.4"
-name = "GPU XPBD Cloth"
-tagline = "GPU physics for hair, cloth, fluids and rigid bodies"
-maintainer = "GPU XPBD Cloth Contributors"
+id = "gpu_xpbd_world"
+version = "1.0.6"
+name = "GPU XPBD World"
+tagline = "GPU multi-physics: cloth, hair, soft bodies, fluids & rigids"
+maintainer = "GPU XPBD World Contributors"
 type = "add-on"
 
 blender_version_min = "5.3.0"
