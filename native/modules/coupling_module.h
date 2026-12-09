@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Phase 2A substep two-way multi-physics coupling module.
 #pragma once
 

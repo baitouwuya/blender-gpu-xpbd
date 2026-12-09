@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // The post TU includes these declarations/helpers, not these entry points.
 #include "../common/phase3_contract.slang"
 [[vk::push_constant]] ConstantBuffer<XpbdRigidJointParams> jp;

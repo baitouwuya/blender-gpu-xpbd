@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Operators and live timeline handlers for Unified XPBD Multi-Physics World (v1.0)."""
 
 from __future__ import annotations

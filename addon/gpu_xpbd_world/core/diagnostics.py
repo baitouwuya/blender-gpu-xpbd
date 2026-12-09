@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 Collider Topology Diagnostics & GPU-Assisted Streaming Stability Self-Check
 for GPU XPBD Garment Solver (Blender 5.3+).

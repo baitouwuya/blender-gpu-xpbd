@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Unified XPBD Multi-Physics World Session for Blender 5.3+ (Cloth, Hair, Fluid, 6-DOF Rigid, Colliders)."""
 
 from __future__ import annotations

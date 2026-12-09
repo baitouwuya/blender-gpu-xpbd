@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Unified XPBD Multi-Physics Engine (v1.0) — Vulkan 1.1 Compute RHI
 //
 // Zero-SDK-Dependency dynamic loader reusing native/rhi/vulkan_driver.h (VulkanApiTable):

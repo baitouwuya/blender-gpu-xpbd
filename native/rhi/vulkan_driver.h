@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Zero-SDK-Dependency Cross-Platform Dynamic Vulkan 1.1 Compute Loader & Arena Allocator
 // Supports Windows (vulkan-1.dll), Linux (libvulkan.so.1), and macOS (MoltenVK portability).
 

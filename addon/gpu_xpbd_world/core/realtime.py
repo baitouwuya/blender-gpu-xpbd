@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 Real-Time Viewport Acceleration Utilities:
   1. `AdaptiveStepController`: Hysteresis-stabilized frame-rate budget controller that preserves

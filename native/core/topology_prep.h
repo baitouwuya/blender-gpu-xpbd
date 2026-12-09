@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Host Cloth and Strand Topology Preprocessor:
 //   - Per-Garment Spatial UV-Seam Welding
 //   - Degree-Ordered Graph Coloring (2-Vertex Distance & 4-Vertex Dihedral Hinges)

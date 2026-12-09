@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Unified XPBD Multi-Physics Engine (v1.0) — Pluggable Physics Module Interface
 //
 // Phase 1+ modules (Cloth, Hair, PBF-Fluid, Rigid, Coupling, SoftBody Tet FEM,

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 GPU XPBD World — Unified Multi-Physics GPU Solver for Blender 5.3+ (v1.0.6)
 Supports NVIDIA CUDA, Apple Silicon Metal, and Cross-Platform Vulkan Compute via Slang (`libgpu_xpbd_world`).

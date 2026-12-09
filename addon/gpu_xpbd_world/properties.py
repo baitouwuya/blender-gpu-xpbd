@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 Blender 5.3 RNA PropertyGroups for Unified GPU XPBD World Solver (v1.0.0).
 """

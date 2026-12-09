@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Shared multi-collider Dynamic SAH BVH used by Cloth, Hair, Fluid and Rigid.
 #pragma once
 

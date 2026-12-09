@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 Cross-platform library discovery & macOS Apple Silicon (MoltenVK / Metal) adapter hooks.
 """

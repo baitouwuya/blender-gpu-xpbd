@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Comprehensive 6-Stage Headless Blender 5.3 E2E Verification for Unified GPU XPBD World v1.0.
 
 Run via:

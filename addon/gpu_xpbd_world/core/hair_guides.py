@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Bind a fixed Curves topology to a fixed-width guide mesh."""
 
 from dataclasses import dataclass

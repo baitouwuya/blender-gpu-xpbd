@@ -124,3 +124,9 @@ python tests/test_world_phase3_cloth_hair.py
 blender -b --factory-startup --python-exit-code 1 --python tests/test_blender53_hair_guide_proxy.py
 blender -b --factory-startup --python-exit-code 1 --python tests/test_blender53_unified_world_e2e.py
 ```
+
+---
+
+## 开源协议 / License
+
+本项目采用 **[Apache License 2.0](LICENSE)** 开源发布。

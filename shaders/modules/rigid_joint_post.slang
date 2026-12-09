@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 #define XPBD_JOINT_POST 1
 #include "rigid_joint_constraints.slang"
 

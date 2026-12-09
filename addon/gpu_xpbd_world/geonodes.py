@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 Blender 5.3+ Native-Style Geometry Nodes Integration for GPU XPBD Cloth.
 

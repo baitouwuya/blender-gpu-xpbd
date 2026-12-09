@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Deterministic Blender-side extraction helpers for Unified XPBD Phase 3.
 
 The soft-body fallback deliberately uses a regular Kuhn decomposition of an

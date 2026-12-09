@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 #include "../common/phase3_contract.slang"
 #include "../common/force_fields.slang"
 [[vk::push_constant]] ConstantBuffer<XpbdSoftBodyParams> sb;

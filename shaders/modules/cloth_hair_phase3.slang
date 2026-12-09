@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 #include "../common/cloth_hair_contract.slang"
 [[vk::binding(0,0)]] StructuredBuffer<float4> predicted;
 [[vk::binding(1,0)]] StructuredBuffer<uint4> indices;

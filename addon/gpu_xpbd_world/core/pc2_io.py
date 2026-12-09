@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 High-speed Point Cache 2 (.pc2) binary streamer and non-destructive Blender 5.3
 MeshCacheModifier stack manager.

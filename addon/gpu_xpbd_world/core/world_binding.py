@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Cross-platform ctypes binding for the Unified XPBD Multi-Physics World C ABI v1.0."""
 
 from __future__ import annotations

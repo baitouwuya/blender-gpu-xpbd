@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Cross-Platform Dynamic Library Loader & Vulkan Calling Conventions (Windows / macOS / Linux)
 
 #pragma once

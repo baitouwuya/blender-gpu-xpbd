@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """
 Physically calibrated fabric presets for garments & cloth in Blender 5.3.
 """

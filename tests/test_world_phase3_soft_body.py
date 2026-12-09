@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Integrated Phase 3 acceptance tests. Run after world/registry integration.
 
 Platform-supported backends (Metal+Vulkan on macOS, CUDA+Vulkan on Windows/CUDA

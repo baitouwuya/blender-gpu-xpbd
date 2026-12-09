@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 """Bilingual (English / Simplified Chinese) translation catalog for GPU XPBD World."""
 
 from __future__ import annotations

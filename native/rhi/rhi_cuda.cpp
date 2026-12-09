@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Unified XPBD Multi-Physics Engine (v1.0) — NVIDIA CUDA Driver API Compute RHI
 //
 // Zero CUDA Toolkit runtime dependency:

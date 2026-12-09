@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Unified XPBD Multi-Physics Engine (v1.0) — Dynamic 2x-Growable GPU State Pools
 //
 // Eliminates all v0.2.6 hard limits (300k particles, 16 rigid bodies, 16 outflows):
